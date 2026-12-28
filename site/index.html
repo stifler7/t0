@@ -26,7 +26,7 @@
     "alternateName": "Terminal Zero",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Windows, Linux, macOS",
-    "softwareVersion": "0.2.0",
+    "softwareVersion": "0.3.0",
     "license": "https://opensource.org/licenses/MIT",
     "url": "https://stifler7.github.io/t0/",
     "codeRepository": "https://github.com/STiFLeR7/t0",
@@ -793,7 +793,7 @@
     <section class="sec" id="ui">
       <div class="wrap">
         <h2>Inside <span>the control plane.</span></h2>
-        <p class="sec-lead">Inspect the four live views shared across the terminal sidebar and Mobile PWA.</p>
+        <p class="sec-lead">Inspect the live views shared across the 5-tab terminal sidebar and 6-tab Mobile PWA.</p>
 
         <div class="ui-tabs" role="tablist" aria-label="t0 interface showcase">
           <button class="ui-tab" type="button" role="tab" id="tab-agents" aria-selected="true" aria-controls="panel-ui-agents" tabindex="0">
@@ -806,7 +806,10 @@
             <span class="ui-tab-num">03</span> Usage &amp; Quotas
           </button>
           <button class="ui-tab" type="button" role="tab" id="tab-orch" aria-selected="false" aria-controls="panel-ui-orch" tabindex="-1">
-            <span class="ui-tab-num">04</span> Orchestrator + 2 Sub-Agents (A2A)
+            <span class="ui-tab-num">04</span> Fan-out, Review &amp; A2A
+          </button>
+          <button class="ui-tab" type="button" role="tab" id="tab-bots" aria-selected="false" aria-controls="panel-ui-bots" tabindex="-1">
+            <span class="ui-tab-num">05</span> Bots, Access &amp; MCP
           </button>
         </div>
 
@@ -823,6 +826,10 @@
                   <div class="ui-row selected">
                     <span><span class="ui-key">c</span>payments-api</span>
                     <span class="mono" style="color:var(--ink-2);">main</span>
+                  </div>
+                  <div class="ui-row">
+                    <span><span class="ui-key">m</span>access</span>
+                    <span class="ui-badge mint">Supervised</span>
                   </div>
                   <div class="ui-row">
                     <span><span class="ui-key">1</span>codex</span>
@@ -877,7 +884,7 @@
                   </div>
                 </div>
                 <div class="ui-note">
-                  Zero-wrapper spawn: <code>t0</code> sets <code>T0_PROFILE</code> and <code>CODEX_HOME</code> / <code>CLAUDE_CONFIG_DIR</code> directly on the child process and never wraps CLI flags or prompts.
+                  Zero-wrapper spawn: <code>t0</code> sets <code>T0_PROFILE</code>, <code>T0_ACCESS_MODE</code>, and <code>CODEX_HOME</code> / <code>CLAUDE_CONFIG_DIR</code> directly on the child process. Cycle <code>[m]</code> Access Mode or target remote peers with <code>--host</code>.
                 </div>
               </div>
             </div>
@@ -987,30 +994,30 @@
             </div>
           </div>
 
-          <!-- Tab 4: Orchestrator + 2 Sub-Agents (A2A) -->
+          <!-- Tab 4: Orchestrator + Fan-out + Review Loop (A2A) -->
           <div class="ui-panel" role="tabpanel" id="panel-ui-orch" aria-labelledby="tab-orch" hidden>
             <div class="orch-grid">
               <div class="ui-card">
                 <div class="ui-card-head">
-                  <strong>1 Orchestrator → 2 Sub-Agents</strong>
+                  <strong>Fan-out &amp; Review Loop</strong>
                   <span class="mono">run: auth-refactor</span>
                 </div>
                 <div class="orch-node">
                   <div class="orch-node-head">
-                    <strong>Sub-Agent 1 · jwt-claims</strong>
+                    <strong>builder · jwt-claims</strong>
                     <span class="ui-badge mint">running</span>
                   </div>
-                  <div class="orch-node-meta">pane #14 · claude-work · wt/auth-jwt</div>
+                  <div class="orch-node-meta">pane #14 · claude-work · wt/auth-jwt · [sup]</div>
                 </div>
                 <div class="orch-node">
                   <div class="orch-node-head">
-                    <strong>Sub-Agent 2 · auth-tests</strong>
-                    <span class="ui-badge mint">running</span>
+                    <strong>↳ reviewer · jwt-review</strong>
+                    <span class="ui-badge">ready</span>
                   </div>
-                  <div class="orch-node-meta">pane #19 · codex-plus · wt/auth-tests</div>
+                  <div class="orch-node-meta">t0 orch review-loop · diff &amp; comment</div>
                 </div>
                 <div class="ui-note">
-                  Each sub-agent runs in its own terminal pane and isolated git worktree with a SQLite lease.
+                  <code>t0 orch fanout</code> dispatches ready tasks in a batch (default 4, max 8) in parallel git worktrees. Inspect worktree diffs with <code>diff</code> and send inline review comments directly to worker panes.
                 </div>
               </div>
 
@@ -1050,6 +1057,63 @@
               </div>
             </div>
           </div>
+
+          <!-- Tab 5: Bots, Access & MCP -->
+          <div class="ui-panel" role="tabpanel" id="panel-ui-bots" aria-labelledby="tab-bots" hidden>
+            <div class="orch-grid">
+              <div class="ui-card">
+                <div class="ui-card-head">
+                  <strong>Bots &amp; Alerts</strong>
+                  <span class="mono">[B] Bots · Telegram · Webhooks</span>
+                </div>
+                <div class="orch-node">
+                  <div class="orch-node-head">
+                    <strong>triage</strong>
+                    <span class="ui-badge mint">enabled</span>
+                  </div>
+                  <div class="orch-node-meta">codex-plus · */15 * * * * · SOUL.md + MEMORY.md</div>
+                </div>
+                <div class="orch-node">
+                  <div class="orch-node-head">
+                    <strong>run #12 · triage (cron)</strong>
+                    <span class="ui-badge mint">ok</span>
+                  </div>
+                  <div class="orch-node-meta">pane #17 · Checked open PRs; 1 needs review</div>
+                </div>
+                <div class="ui-note">
+                  TUI <code>[B]</code> displays discovered bots and SQLite run history; trigger bots via <code>t0 bot run</code>, the 6-tab PWA, or Telegram allowlist commands, with outbound <code>[hooks.notify]</code> webhook alerts.
+                </div>
+              </div>
+
+              <div class="ui-card">
+                <div class="ui-card-head">
+                  <strong>Access Modes, MCP &amp; Tools</strong>
+                  <span class="mono">v0.3</span>
+                </div>
+                <div class="ui-list">
+                  <div class="ui-row">
+                    <span><span class="ui-key">m</span>Read-Only / Supervised</span>
+                    <span class="ui-badge mint">default</span>
+                  </div>
+                  <div class="ui-row">
+                    <span><span class="ui-key">m</span>Full Access (bypasses prompts)</span>
+                    <span class="ui-badge coral">caution</span>
+                  </div>
+                  <div class="ui-row">
+                    <span><code>t0 mcp</code> · local stdio MCP server</span>
+                    <span class="ui-badge">stdio</span>
+                  </div>
+                  <div class="ui-row">
+                    <span><code>t0 browser inspect &lt;url&gt;</code> · headless page</span>
+                    <span class="ui-badge">local</span>
+                  </div>
+                </div>
+                <div class="ui-note">
+                  Manage multi-machine peers with <code>t0 host</code> and route CLI commands remotely with <code>--host &lt;name&gt;</code>.
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -1057,7 +1121,7 @@
     <section class="sec" id="onboarding">
       <div class="wrap">
         <h2>How to use <span>t0 in 5 steps.</span></h2>
-        <p class="sec-lead">From discovery to parallel git worktrees and phone pairing. See <a class="link-plain" href="https://github.com/STiFLeR7/t0/blob/master/docs/getting-started.md">docs/getting-started.md</a> for full examples.</p>
+        <p class="sec-lead">From discovery to parallel git worktrees, diff review, bots, and phone pairing. See <a class="link-plain" href="https://github.com/STiFLeR7/t0/blob/master/docs/getting-started.md">docs/getting-started.md</a> for full examples.</p>
         <div class="steps-grid">
           <div class="step-card">
             <span class="step-num">01</span>
@@ -1067,29 +1131,32 @@
           </div>
           <div class="step-card">
             <span class="step-num">02</span>
-            <h3>Launch by project</h3>
-            <p>Open the sidebar, pick a dir with <code>[c]</code>, launch <code>1-6</code>, switch tabs (<code>[L]</code>/<code>[P]</code>/<code>[U]</code>/<code>[O]</code> or <code>[Tab]</code>), adopt pane dir with <code>[p]</code>, or open <code>[?]</code> guide.</p>
+            <h3>Launch &amp; set Access Mode</h3>
+            <p>Pick a dir with <code>[c]</code>, cycle <code>[m]</code> Access Mode (<code>Read-Only</code> / <code>Supervised</code> / <code>Full</code>), launch <code>1-6</code>, switch tabs <code>[L]</code>/<code>[P]</code>/<code>[U]</code>/<code>[O]</code>/<code>[B]</code>, or open <code>[?]</code>.</p>
             <pre class="step-cmd">t0 ui</pre>
           </div>
           <div class="step-card">
             <span class="step-num">03</span>
-            <h3>Watch usage &amp; quotas</h3>
-            <p>Inspect deduplicated 14-day SQLite token totals and live <code>80% warn / 95% pause</code> quotas.</p>
-            <pre class="step-cmd">t0 usage --quotas</pre>
+            <h3>Usage, Bots &amp; MCP</h3>
+            <p>Watch <code>80% warn / 95% pause</code> quotas, trigger scheduled bots with outbound <code>[hooks.notify]</code> alerts, and expose tools over local <code>t0 mcp</code>.</p>
+            <pre class="step-cmd">t0 usage --quotas
+t0 bot run triage
+t0 mcp</pre>
           </div>
           <div class="step-card">
             <span class="step-num">04</span>
-            <h3>Orchestrate A2A sub-agents</h3>
-            <p>Create a run and tasks, spawn worktree sub-agents, exchange <code>ask/reply/done</code>, and watch <code>[O]</code>.</p>
-            <pre class="step-cmd">t0 orch run-create ...
-t0 orch task-create ...
-t0 orch spawn --worktree</pre>
+            <h3>Fan-out &amp; Review Loop</h3>
+            <p>Spawn ready tasks in a batch (default 4, max 8) with <code>fanout</code>, pair builders and reviewers via <code>review-loop</code>, and post <code>diff</code> / <code>comment</code> reviews.</p>
+            <pre class="step-cmd">t0 orch fanout ...
+t0 orch review-loop ...
+t0 orch diff ...</pre>
           </div>
           <div class="step-card">
             <span class="step-num">05</span>
-            <h3>Pair over Tailscale</h3>
-            <p>Start the daemon with an instant terminal QR code to control all 5 PWA tabs from your phone.</p>
-            <pre class="step-cmd">t0 daemon --qr</pre>
+            <h3>6-Tab PWA &amp; Federation</h3>
+            <p>Start the daemon QR for the 6-tab PWA (<code>Agents/Chat/Orch/Bots/Term/Usage</code>), federate via <code>--host</code>, or run <code>t0 browser inspect &lt;url&gt;</code>.</p>
+            <pre class="step-cmd">t0 daemon --qr
+t0 host list</pre>
           </div>
         </div>
       </div>

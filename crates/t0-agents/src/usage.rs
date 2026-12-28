@@ -902,6 +902,8 @@ mod tests {
             general: GeneralConfig::default(),
             server: ServerConfig::default(),
             hooks: HooksConfig::default(),
+            telegram: Default::default(),
+            hosts: BTreeMap::new(),
             profiles: vec![ProfileConfig {
                 key: "1".into(),
                 group: "CLAUDE".into(),
@@ -911,6 +913,7 @@ mod tests {
                 spawn_args: vec!["claude".into()],
                 home: Some(claude_home.to_string_lossy().to_string()),
                 env: BTreeMap::new(),
+                access_mode: Default::default(),
             }],
             shells: Vec::new(),
         };
@@ -979,6 +982,7 @@ mod tests {
                 spawn_args: vec!["codex-a".into()],
                 home: None,
                 env: BTreeMap::new(),
+                access_mode: Default::default(),
             },
             ProfileConfig {
                 key: "2".into(),
@@ -989,6 +993,7 @@ mod tests {
                 spawn_args: vec!["codex-b".into()],
                 home: None,
                 env: BTreeMap::new(),
+                access_mode: Default::default(),
             },
             ProfileConfig {
                 key: "3".into(),
@@ -999,6 +1004,7 @@ mod tests {
                 spawn_args: vec!["codex-c".into()],
                 home: None,
                 env: BTreeMap::new(),
+                access_mode: Default::default(),
             },
         ];
 
@@ -1079,6 +1085,8 @@ mod tests {
             general: GeneralConfig::default(),
             server: ServerConfig::default(),
             hooks: HooksConfig::default(),
+            telegram: Default::default(),
+            hosts: BTreeMap::new(),
             profiles: vec![
                 ProfileConfig {
                     key: "1".into(),
@@ -1089,6 +1097,7 @@ mod tests {
                     spawn_args: vec!["codex".into()],
                     home: Some(shared_home.to_string_lossy().to_string()),
                     env: BTreeMap::new(),
+                    access_mode: Default::default(),
                 },
                 ProfileConfig {
                     key: "2".into(),
@@ -1099,6 +1108,7 @@ mod tests {
                     spawn_args: vec!["codex-plus".into()],
                     home: Some(aliased_home.to_string_lossy().to_string()),
                     env: BTreeMap::new(),
+                    access_mode: Default::default(),
                 },
             ],
             shells: Vec::new(),
@@ -1158,6 +1168,8 @@ mod tests {
             general: GeneralConfig::default(),
             server: ServerConfig::default(),
             hooks: HooksConfig::default(),
+            telegram: Default::default(),
+            hosts: BTreeMap::new(),
             profiles: vec![ProfileConfig {
                 key: "1".into(),
                 group: "CODEX".into(),
@@ -1167,6 +1179,7 @@ mod tests {
                 spawn_args: vec!["codex".into()],
                 home: Some(codex_home.to_string_lossy().to_string()),
                 env: BTreeMap::new(),
+                access_mode: Default::default(),
             }],
             shells: Vec::new(),
         };
@@ -1230,6 +1243,8 @@ mod tests {
             general: GeneralConfig::default(),
             server: ServerConfig::default(),
             hooks: HooksConfig::default(),
+            telegram: Default::default(),
+            hosts: BTreeMap::new(),
             profiles: vec![ProfileConfig {
                 key: "1".into(),
                 group: "CODEX".into(),
@@ -1239,6 +1254,7 @@ mod tests {
                 spawn_args: vec!["codex".into()],
                 home: Some(codex_home.to_string_lossy().to_string()),
                 env: BTreeMap::new(),
+                access_mode: Default::default(),
             }],
             shells: Vec::new(),
         };

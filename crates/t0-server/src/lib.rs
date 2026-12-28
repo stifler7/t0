@@ -1,9 +1,11 @@
 pub mod assets;
 pub mod bridge;
+pub mod mcp;
 pub mod qr;
 pub mod security;
 
 use anyhow::{Context, Result};
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -14,12 +16,15 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
+use std::str::FromStr;
 use std::sync::Arc;
+use t0_core::AccessMode;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
 pub use assets::{WebAssets, sanitize_asset_path, serve_embedded_asset};
 pub use bridge::{DaemonBridge, TerminalDaemonBridge, cwd_project_leaf, profiles_to_json};
+pub use mcp::handle_mcp_jsonrpc;
 pub use qr::{pairing_url, render_pairing_qr};
 pub use security::{
     constant_time_token_eq, extract_bearer_token, load_or_create_token, resolve_bind_addr,
@@ -32,6 +37,7 @@ pub struct ServerState {
     pub bridge: Arc<dyn DaemonBridge>,
     pub auth_token: String,
     pub events_tx: broadcast::Sender<Value>,
+    pub mcp_ceiling: AccessMode,
 }
 
 impl ServerState {
@@ -41,12 +47,19 @@ impl ServerState {
             bridge,
             auth_token,
             events_tx,
+            mcp_ceiling: AccessMode::Supervised,
         }
+    }
+
+    pub fn with_mcp_ceiling(mut self, ceiling: AccessMode) -> Self {
+        self.mcp_ceiling = ceiling;
+        self
     }
 }
 
 /// Builds the full `t0-server` Axum router with:
 /// - Bearer-authenticated `/api/*` endpoints (`Cache-Control: no-store`)
+/// - Bearer-authenticated `/mcp` JSON-RPC 2.0 endpoint (`Cache-Control: no-store`)
 /// - Origin + token validated `/ws/state` live stream
 /// - Loopback-only `/internal/hook` ingest endpoint
 /// - Embedded Mobile PWA static assets at `/` and `/{*path}`
@@ -61,12 +74,28 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             post(api_send_pane_text).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/panes/{id}/approve", post(api_approve_pane))
-        .route("/panes/{id}/deny", post(api_deny_pane))
+        .route(
+            "/panes/{id}/deny",
+            post(api_deny_pane).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/profiles", get(api_list_profiles))
         .route("/spawn", post(api_spawn_profile))
         .route("/chat/{pane_id}", get(api_get_chat))
         .route("/usage", get(api_get_usage))
         .route("/orch", get(api_get_orch))
+        .route("/orch/diff/{dispatch_id}", get(api_orch_diff))
+        .route(
+            "/orch/comment",
+            post(api_orch_comment).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/orch/workers/{dispatch_id}/stop",
+            post(api_orch_stop_worker),
+        )
+        .route(
+            "/orch/fanout",
+            post(api_orch_fanout).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route(
             "/orch/reply",
             post(api_orch_reply).layer(DefaultBodyLimit::max(64 * 1024)),
@@ -81,6 +110,17 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         )
         .route("/bots", get(api_get_bots))
         .route("/bots/{name}/run", post(api_trigger_bot))
+        .route("/hosts", get(api_list_hosts))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_auth,
+        ));
+
+    let mcp_route = Router::new()
+        .route(
+            "/mcp",
+            post(mcp_http_handler).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer_auth,
@@ -88,6 +128,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
 
     Router::new()
         .nest("/api", api_routes)
+        .merge(mcp_route)
         .route("/ws/state", get(ws_state_handler))
         .route(
             "/internal/hook",
@@ -122,7 +163,8 @@ async fn apply_security_headers(req: Request, next: Next) -> Response {
         .unwrap_or(false);
     let is_sensitive = query_has_token
         || req.uri().path().starts_with("/api/")
-        || req.uri().path().starts_with("/internal/");
+        || req.uri().path().starts_with("/internal/")
+        || req.uri().path() == "/mcp";
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
 
@@ -196,6 +238,8 @@ async fn static_asset_handler(Path(path): Path<String>) -> Response {
     // Never fall through to static assets for reserved namespaces
     if path.starts_with("api/")
         || path == "api"
+        || path.starts_with("mcp/")
+        || path == "mcp"
         || path.starts_with("ws/")
         || path == "ws"
         || path.starts_with("internal/")
@@ -311,20 +355,49 @@ async fn api_approve_pane(
     }
 }
 
-async fn api_deny_pane(State(state): State<Arc<ServerState>>, Path(id): Path<String>) -> Response {
+#[derive(Debug, Default, Deserialize)]
+struct DenyBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn api_deny_pane(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
     if let Err(err) = validate_safe_id(&id) {
         return json_error(StatusCode::BAD_REQUEST, err.to_string());
     }
+    let reason = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        None
+    } else {
+        match serde_json::from_slice::<DenyBody>(&body) {
+            Ok(parsed) => parsed
+                .reason
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty()),
+            Err(err) => {
+                return json_error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {err}"));
+            }
+        }
+    };
     let bridge = state.bridge.clone();
     let id_clone = id.clone();
-    match tokio::task::spawn_blocking(move || bridge.approve_pane(&id_clone, false)).await {
+    let reason_clone = reason.clone();
+    match tokio::task::spawn_blocking(move || {
+        bridge.deny_pane_with_reason(&id_clone, reason_clone.as_deref())
+    })
+    .await
+    {
         Ok(Ok(())) => {
             let _ = state.events_tx.send(json!({
                 "type": "approval",
                 "pane_id": id,
-                "allowed": false
+                "allowed": false,
+                "reason": reason,
             }));
-            Json(json!({ "ok": true, "allowed": false })).into_response()
+            Json(json!({ "ok": true, "allowed": false, "reason": reason })).into_response()
         }
         Ok(Err(err)) => map_bridge_error(err),
         Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
@@ -338,6 +411,10 @@ struct SpawnBody {
     workdir: Option<String>,
     #[serde(default)]
     prompt: Option<String>,
+    #[serde(default)]
+    access_mode: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 async fn api_spawn_profile(
@@ -347,10 +424,38 @@ async fn api_spawn_profile(
     if let Err(err) = validate_safe_id(&body.profile) {
         return json_error(StatusCode::BAD_REQUEST, format!("invalid profile: {err}"));
     }
+    let access_mode = match body
+        .access_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match AccessMode::from_str(raw) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid access_mode: {err}"),
+                );
+            }
+        },
+        None => None,
+    };
+    let model = body
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let bridge = state.bridge.clone();
     let events_tx = state.events_tx.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let res = bridge.spawn_profile(&body.profile, body.workdir.as_deref())?;
+        let res = bridge.spawn_profile_with_options(
+            &body.profile,
+            body.workdir.as_deref(),
+            access_mode,
+            model.as_deref(),
+        )?;
         if let (Some(prompt), Some(pane_id)) = (
             body.prompt.as_deref().filter(|p| !p.trim().is_empty()),
             res.get("pane_id").and_then(|v| v.as_str()),
@@ -494,6 +599,12 @@ struct OrchSpawnBody {
     repo: Option<String>,
     #[serde(default)]
     worktree: bool,
+    #[serde(default)]
+    access_mode: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
 }
 
 async fn api_orch_spawn(
@@ -506,15 +617,227 @@ async fn api_orch_spawn(
     if let Err(err) = validate_safe_id(&body.profile) {
         return json_error(StatusCode::BAD_REQUEST, format!("invalid profile: {err}"));
     }
+    let access_mode = match body
+        .access_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match AccessMode::from_str(raw) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid access_mode: {err}"),
+                );
+            }
+        },
+        None => None,
+    };
+    let model = body
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let effort = body
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let bridge = state.bridge.clone();
     let events_tx = state.events_tx.clone();
     let repo = body.repo.filter(|s| !s.trim().is_empty());
     let result = tokio::task::spawn_blocking(move || {
-        let res = bridge.spawn_orch_worker(
+        let res = bridge.spawn_orch_worker_with_options(
             &body.task_id,
             &body.profile,
             repo.as_deref(),
             body.worktree,
+            access_mode,
+            model.as_deref(),
+            effort.as_deref(),
+        )?;
+        let _ = events_tx.send(json!({ "type": "orch" }));
+        if let Ok(panes) = bridge.list_panes() {
+            let _ = events_tx.send(json!({ "type": "panes", "panes": panes }));
+        }
+        Ok::<_, anyhow::Error>(res)
+    })
+    .await;
+    match result {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
+    }
+}
+
+async fn api_orch_diff(
+    State(state): State<Arc<ServerState>>,
+    Path(dispatch_id): Path<String>,
+) -> Response {
+    if let Err(err) = validate_safe_id(&dispatch_id) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid dispatch_id: {err}"),
+        );
+    }
+    let bridge = state.bridge.clone();
+    match tokio::task::spawn_blocking(move || bridge.get_orch_diff(&dispatch_id)).await {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct OrchCommentBody {
+    dispatch_id: String,
+    file_path: String,
+    #[serde(default)]
+    line_num: Option<i64>,
+    #[serde(default)]
+    severity: Option<String>,
+    body: String,
+    #[serde(default)]
+    send_to_pane: bool,
+}
+
+async fn api_orch_comment(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<OrchCommentBody>,
+) -> Response {
+    if let Err(err) = validate_safe_id(&body.dispatch_id) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid dispatch_id: {err}"),
+        );
+    }
+    let file_path = body.file_path.trim().to_string();
+    if file_path.is_empty() || file_path.contains('\0') {
+        return json_error(StatusCode::BAD_REQUEST, "invalid file_path");
+    }
+    let comment_body = body.body.trim().to_string();
+    if comment_body.is_empty() || comment_body.len() > 8192 {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "comment body must be 1..=8192 bytes",
+        );
+    }
+    let severity = body
+        .severity
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("note")
+        .to_string();
+    let bridge = state.bridge.clone();
+    let dispatch_id = body.dispatch_id;
+    let line_num = body.line_num;
+    let send_to_pane = body.send_to_pane;
+    match tokio::task::spawn_blocking(move || {
+        bridge.comment_orch_dispatch(
+            &dispatch_id,
+            &file_path,
+            line_num,
+            &severity,
+            &comment_body,
+            send_to_pane,
+        )
+    })
+    .await
+    {
+        Ok(Ok(val)) => {
+            let _ = state.events_tx.send(json!({ "type": "orch" }));
+            Json(val).into_response()
+        }
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
+    }
+}
+
+async fn api_orch_stop_worker(
+    State(state): State<Arc<ServerState>>,
+    Path(dispatch_id): Path<String>,
+) -> Response {
+    if let Err(err) = validate_safe_id(&dispatch_id) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid dispatch_id: {err}"),
+        );
+    }
+    let bridge = state.bridge.clone();
+    let events_tx = state.events_tx.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let res = bridge.stop_orch_worker(&dispatch_id)?;
+        let _ = events_tx.send(json!({ "type": "orch" }));
+        if let Ok(panes) = bridge.list_panes() {
+            let _ = events_tx.send(json!({ "type": "panes", "panes": panes }));
+        }
+        Ok::<_, anyhow::Error>(res)
+    })
+    .await;
+    match result {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct OrchFanoutBody {
+    run_id: String,
+    profile: String,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    worktree: bool,
+    #[serde(default)]
+    max_workers: Option<usize>,
+    #[serde(default)]
+    access_mode: Option<String>,
+}
+
+async fn api_orch_fanout(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<OrchFanoutBody>,
+) -> Response {
+    if let Err(err) = validate_safe_id(&body.run_id) {
+        return json_error(StatusCode::BAD_REQUEST, format!("invalid run_id: {err}"));
+    }
+    if let Err(err) = validate_safe_id(&body.profile) {
+        return json_error(StatusCode::BAD_REQUEST, format!("invalid profile: {err}"));
+    }
+    let access_mode = match body
+        .access_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match AccessMode::from_str(raw) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid access_mode: {err}"),
+                );
+            }
+        },
+        None => None,
+    };
+    let max_workers = body.max_workers.unwrap_or(4).clamp(1, 8);
+    let repo = body.repo.filter(|s| !s.trim().is_empty());
+    let bridge = state.bridge.clone();
+    let events_tx = state.events_tx.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let res = bridge.fanout_orch(
+            &body.run_id,
+            &body.profile,
+            repo.as_deref(),
+            body.worktree,
+            max_workers,
+            access_mode,
         )?;
         let _ = events_tx.send(json!({ "type": "orch" }));
         if let Ok(panes) = bridge.list_panes() {
@@ -540,7 +863,7 @@ async fn api_get_bots(State(state): State<Arc<ServerState>>) -> Response {
 }
 
 async fn api_trigger_bot(
-    State(_state): State<Arc<ServerState>>,
+    State(state): State<Arc<ServerState>>,
     Path(name): Path<String>,
 ) -> Response {
     if let Err(err) = validate_safe_id(&name) {
@@ -549,10 +872,78 @@ async fn api_trigger_bot(
     if name.contains('.') || name.contains(':') || name.starts_with('%') {
         return json_error(StatusCode::BAD_REQUEST, "invalid bot name");
     }
-    json_error(
-        StatusCode::NOT_IMPLEMENTED,
-        "bot execution runner is not yet enabled in t0 daemon",
-    )
+    let bridge = state.bridge.clone();
+    let events_tx = state.events_tx.clone();
+    match tokio::task::spawn_blocking(move || bridge.trigger_bot(&name)).await {
+        Ok(Ok(val)) => {
+            let _ = events_tx.send(json!({ "type": "bots" }));
+            Json(val).into_response()
+        }
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
+    }
+}
+
+async fn api_list_hosts(State(state): State<Arc<ServerState>>) -> Response {
+    let bridge = state.bridge.clone();
+    match tokio::task::spawn_blocking(move || bridge.list_hosts()).await {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
+    }
+}
+
+async fn mcp_http_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let requested = match headers.get("x-t0-access-mode") {
+        Some(hdr) => {
+            let Ok(raw) = hdr.to_str() else {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid X-T0-Access-Mode header encoding",
+                );
+            };
+            match AccessMode::from_str(raw) {
+                Ok(mode) => mode,
+                Err(err) => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid X-T0-Access-Mode: {err}"),
+                    );
+                }
+            }
+        }
+        None => AccessMode::Supervised,
+    };
+    let req: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("Parse error: {err}"),
+                    }
+                })),
+            )
+                .into_response();
+        }
+    };
+    let effective_scope = requested.cap(state.mcp_ceiling);
+    let bridge = state.bridge.clone();
+    match tokio::task::spawn_blocking(move || handle_mcp_jsonrpc(&*bridge, effective_scope, req))
+        .await
+    {
+        Ok(Some(resp)) => Json(resp).into_response(),
+        Ok(None) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
+    }
 }
 
 // --- Loopback-only internal hook ingestion ---
@@ -697,12 +1088,14 @@ mod tests {
 
     struct MockBridge {
         hooks: Mutex<Vec<Value>>,
+        denied_reasons: Mutex<Vec<(String, Option<String>)>>,
     }
 
     impl MockBridge {
         fn new() -> Self {
             Self {
                 hooks: Mutex::new(Vec::new()),
+                denied_reasons: Mutex::new(Vec::new()),
             }
         }
     }
@@ -827,6 +1220,46 @@ mod tests {
                 .map_err(|_| anyhow::anyhow!("poisoned lock"))?
                 .push(payload);
             Ok(())
+        }
+
+        fn deny_pane_with_reason(&self, pane_id: &str, reason: Option<&str>) -> Result<()> {
+            self.denied_reasons
+                .lock()
+                .map_err(|_| anyhow::anyhow!("poisoned lock"))?
+                .push((pane_id.to_string(), reason.map(str::to_string)));
+            Ok(())
+        }
+
+        fn get_orch_diff(&self, dispatch_id: &str) -> Result<Value> {
+            Ok(json!({
+                "dispatch_id": dispatch_id,
+                "status_short": " M src/main.rs",
+                "diff": "diff --git a/src/main.rs b/src/main.rs",
+                "truncated": false,
+                "comments": []
+            }))
+        }
+
+        fn fanout_orch(
+            &self,
+            run_id: &str,
+            profile: &str,
+            repo: Option<&str>,
+            worktree: bool,
+            max_workers: usize,
+            access_mode: Option<AccessMode>,
+        ) -> Result<Value> {
+            Ok(json!({
+                "run_id": run_id,
+                "profile": profile,
+                "repo": repo,
+                "worktree": worktree,
+                "max_workers": max_workers,
+                "access_mode": access_mode.map(|m| m.as_str()),
+                "spawned": [
+                    { "dispatch_id": "d-1", "task_id": "t-1", "pane_id": "5" }
+                ]
+            }))
         }
     }
 
@@ -1127,5 +1560,259 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(rx.try_recv().unwrap()["type"], "orch");
         assert_eq!(rx.try_recv().unwrap()["type"], "panes");
+    }
+
+    #[tokio::test]
+    async fn test_mcp_endpoint_auth_capability_guard_and_tool_dispatch() {
+        let (state, _) = test_state();
+        let app = build_router(state.clone());
+        let auth = format!("Bearer {}", state.auth_token);
+
+        // Unauthenticated POST /mcp -> 401
+        let unauth_req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(unauth_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // initialize
+        let init_req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(init_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let init_json: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(init_json["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(init_json["result"]["serverInfo"]["name"], "t0-mcp");
+
+        // tools/list returns all 11 tools
+        let list_req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(list_req).await.unwrap();
+        let list_json: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 11);
+
+        // read_only session MUST block mutating tool t0_orch_spawn with -32001 capability_denied
+        let ro_spawn_req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, &auth)
+            .header("X-T0-Access-Mode", "read_only")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"t0_orch_spawn","arguments":{"task_id":"t-1","profile":"claude-work"}}}"#,
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(ro_spawn_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let ro_spawn_json: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(ro_spawn_json["error"]["code"], -32001);
+        assert!(
+            ro_spawn_json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("capability_denied")
+        );
+
+        // read_only session allows read-safe t0_list_panes
+        let ro_panes_req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, &auth)
+            .header("X-T0-Access-Mode", "read_only")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"t0_list_panes","arguments":{}}}"#,
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(ro_panes_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let ro_panes_json: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(ro_panes_json.get("error").is_none());
+        let text = ro_panes_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("\"pane_id\":\"1\""));
+
+        // Server ceiling ReadOnly cannot be escalated by X-T0-Access-Mode: full_access
+        let ro_state = Arc::new(
+            ServerState::new(state.bridge.clone(), state.auth_token.clone())
+                .with_mcp_ceiling(AccessMode::ReadOnly),
+        );
+        let ro_app = build_router(ro_state);
+        let escalate_req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, &auth)
+            .header("X-T0-Access-Mode", "full_access")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"t0_bot_run","arguments":{"name":"triage"}}}"#,
+            ))
+            .unwrap();
+        let res = ro_app.oneshot(escalate_req).await.unwrap();
+        let esc_json: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(esc_json["error"]["code"], -32001);
+
+        // Malformed JSON body -> JSON-RPC -32700 Parse error
+        let bad_json_req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{not-valid-json"))
+            .unwrap();
+        let res = app.clone().oneshot(bad_json_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bad_json: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(bad_json["error"]["code"], -32700);
+
+        // Missing "jsonrpc": "2.0" (even without id) and invalid id types -> -32600 Invalid Request
+        for invalid_rpc in [
+            r#"{"method":"tools/list"}"#,
+            r#"{"jsonrpc":"1.0","id":1,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":true,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":[1],"method":"tools/list"}"#,
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, &auth)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(invalid_rpc))
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let rpc_err: Value =
+                serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(
+                rpc_err["error"]["code"], -32600,
+                "expected -32600 for {invalid_rpc}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_v3_bot_run_diff_fanout_and_deny_with_and_without_body() {
+        let (state, bridge) = test_state();
+        let mut rx = state.events_tx.subscribe();
+        let app = build_router(state.clone());
+        let auth = format!("Bearer {}", state.auth_token);
+
+        // 1. Live POST /api/bots/{name}/run triggers bridge and broadcasts "bots"
+        let bot_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/bots/ci-watcher/run")
+            .header(header::AUTHORIZATION, &auth)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(bot_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bot_json: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(bot_json["triggered"], "ci-watcher");
+        assert_eq!(rx.try_recv().unwrap()["type"], "bots");
+
+        // 2. GET /api/orch/diff/{dispatch_id}
+        let diff_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/orch/diff/d-123")
+            .header(header::AUTHORIZATION, &auth)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(diff_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let diff_json: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(diff_json["dispatch_id"], "d-123");
+        assert_eq!(diff_json["status_short"], " M src/main.rs");
+
+        // 3. POST /api/orch/fanout validates access_mode and broadcasts orch + panes
+        let bad_fanout = Request::builder()
+            .method(Method::POST)
+            .uri("/api/orch/fanout")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"run_id":"run-1","profile":"claude-work","access_mode":"invalid_mode"}"#,
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(bad_fanout).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        let good_fanout = Request::builder()
+            .method(Method::POST)
+            .uri("/api/orch/fanout")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"run_id":"run-1","profile":"claude-work","worktree":true,"max_workers":2,"access_mode":"read_only"}"#,
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(good_fanout).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let fanout_json: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(fanout_json["access_mode"], "read_only");
+        assert_eq!(fanout_json["max_workers"], 2);
+        assert_eq!(rx.try_recv().unwrap()["type"], "orch");
+        assert_eq!(rx.try_recv().unwrap()["type"], "panes");
+
+        // 4. POST /api/panes/{id}/deny works with empty body AND with { reason }
+        let deny_empty = Request::builder()
+            .method(Method::POST)
+            .uri("/api/panes/1/deny")
+            .header(header::AUTHORIZATION, &auth)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(deny_empty).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let deny_reason = Request::builder()
+            .method(Method::POST)
+            .uri("/api/panes/1/deny")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"reason":"use read-only first"}"#))
+            .unwrap();
+        let res = app.oneshot(deny_reason).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let recorded = bridge.denied_reasons.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], ("1".to_string(), None));
+        assert_eq!(
+            recorded[1],
+            ("1".to_string(), Some("use read-only first".to_string()))
+        );
     }
 }

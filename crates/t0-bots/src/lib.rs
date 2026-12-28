@@ -1,6 +1,8 @@
+pub mod notify;
 pub mod persona;
 pub mod telegram;
 
+pub use notify::{send_webhook_notification, validate_webhook_url};
 pub use persona::{
     BotConfig, BotPersona, default_bots_dir, discover_bots, init_sample_bot, parse_cron_schedule,
     validate_bot_name,
@@ -195,5 +197,114 @@ mod tests {
         assert_eq!(bots.len(), 1);
         assert_eq!(bots[0].config.name, "ci-watcher");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_bot_config_backwards_compat_toml_parse() {
+        let legacy_toml = r#"
+name = "triage"
+profile = "claude"
+cwd = "~/repo"
+schedule = "0 */15 * * * *"
+enabled = true
+heartbeat_only = true
+"#;
+        let cfg: BotConfig = toml::from_str(legacy_toml).expect("parse legacy BotConfig");
+        assert_eq!(cfg.name, "triage");
+        assert_eq!(cfg.precheck_cmd, None);
+        assert!(!cfg.headless);
+        assert_eq!(cfg.access_mode, None);
+        assert_eq!(cfg.notify_webhook_env, None);
+
+        let v3_toml = r#"
+name = "watcher"
+profile = "codex"
+cwd = "."
+precheck_cmd = "git status --short"
+headless = true
+access_mode = "read-only"
+notify_webhook_env = "T0_BOT_WEBHOOK"
+"#;
+        let cfg3: BotConfig = toml::from_str(v3_toml).expect("parse v0.3 BotConfig");
+        assert!(cfg3.headless);
+        assert_eq!(cfg3.precheck_cmd.as_deref(), Some("git status --short"));
+        assert_eq!(cfg3.access_mode.as_deref(), Some("read-only"));
+        assert_eq!(cfg3.notify_webhook_env.as_deref(), Some("T0_BOT_WEBHOOK"));
+    }
+
+    #[test]
+    fn test_build_prompt_sanitizes_and_references_persona_paths_without_inlining_blobs() {
+        let persona = BotPersona {
+            config: BotConfig {
+                name: "ci-bot".into(),
+                profile: "claude".into(),
+                cwd: ".".into(),
+                schedule: None,
+                watch_dir: None,
+                enabled: true,
+                heartbeat_only: true,
+                precheck_cmd: None,
+                headless: false,
+                access_mode: None,
+                notify_webhook_env: None,
+            },
+            soul_md: "UNIQUE_SOUL_BLOB_SHOULD_NOT_BE_INLINED".repeat(50),
+            memory_md: "UNIQUE_MEMORY_BLOB_SHOULD_NOT_BE_INLINED".repeat(50),
+            dir: std::path::PathBuf::from("/tmp/bots/ci-bot"),
+        };
+
+        let prompt = persona.build_prompt(Some("check\nfailed\r\njob\t#42\x00"));
+        assert!(!prompt.chars().any(|c| c.is_control()));
+        assert!(prompt.contains("SOUL.md"));
+        assert!(prompt.contains("MEMORY.md"));
+        assert!(prompt.contains("Trigger: check failed job #42"));
+        assert!(!prompt.contains("UNIQUE_SOUL_BLOB_SHOULD_NOT_BE_INLINED"));
+        assert!(!prompt.contains("UNIQUE_MEMORY_BLOB_SHOULD_NOT_BE_INLINED"));
+
+        let no_trigger = persona.build_prompt(Some("   \n\t  "));
+        assert!(!no_trigger.contains("Trigger:"));
+    }
+
+    #[test]
+    fn test_validate_webhook_url_ssrf_boundaries() {
+        // Accepted URLs
+        for ok in [
+            "https://hooks.slack.com/services/T000/B000/XXXX",
+            "https://discord.com/api/webhooks/12345/abcdef",
+            "http://localhost:8080/hook",
+            "http://127.0.0.1:9000/notify",
+            "http://[::1]:9000/notify",
+            "http://100.100.100.50:8080/hook",
+            "http://[fd7a:115c:a1e0::1]:8080/hook",
+        ] {
+            assert!(
+                validate_webhook_url(ok).is_ok(),
+                "expected webhook URL to be accepted: {ok}"
+            );
+        }
+
+        // Rejected URLs
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "ftp://example.com/hook",
+            "http://example.com/hook",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/latest/meta-data",
+            "http://192.168.1.5/hook",
+            "https://192.168.1.5/hook",
+            "https://10.0.0.1/hook",
+            "https://172.16.0.1/hook",
+            "https://0.0.0.0/hook",
+            "https://[::]/hook",
+            "https://[::ffff:169.254.169.254]/hook",
+            "https://user:pass@hooks.slack.com/services/T000/B000/XXXX",
+            "https://hooks.slack.com/services/T000\n/B000",
+        ] {
+            assert!(
+                validate_webhook_url(bad).is_err(),
+                "expected webhook URL to be rejected: {bad}"
+            );
+        }
     }
 }

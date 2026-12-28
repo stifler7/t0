@@ -4,10 +4,14 @@ use anyhow::{Result, bail};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
-use t0_core::ProfileConfig;
-use t0_store::{DecisionGateRecord, DispatchRecord, RunRecord, Store, TaskRecord};
+use t0_core::{AccessMode, ProfileConfig};
+use t0_store::{
+    DecisionGateRecord, DispatchRecord, ReviewCommentRecord, RunRecord, Store, TaskRecord,
+};
+use t0_terminal::launch::{LaunchOptions, build_profile_spawn_args_with_options};
 use t0_terminal::{SplitDirection, TerminalBackend};
 
 #[derive(Debug, Clone)]
@@ -18,6 +22,10 @@ pub struct SpawnWorkerRequest {
     pub use_worktree: bool,
     pub lease_secs: i64,
     pub split_dir: Option<SplitDirection>,
+    pub access_mode: Option<AccessMode>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub parent_dispatch_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,12 +61,41 @@ impl<'a> OrchEngine<'a> {
         spec: &str,
         deps: &[String],
     ) -> Result<TaskRecord> {
+        self.add_task_extended(id, run_id, name, spec, deps, None, None, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_task_extended(
+        &self,
+        id: &str,
+        run_id: &str,
+        name: &str,
+        spec: &str,
+        deps: &[String],
+        parent_task_id: Option<&str>,
+        role: Option<&str>,
+        verify_cmd: Option<&str>,
+        spec_file: Option<&str>,
+    ) -> Result<TaskRecord> {
         validate_safe_identifier(id)?;
         validate_safe_identifier(run_id)?;
         for dep in deps {
             validate_safe_identifier(dep)?;
         }
-        self.store.create_task(id, run_id, name, spec, deps)
+        if let Some(parent_id) = parent_task_id {
+            validate_safe_identifier(parent_id)?;
+        }
+        self.store.create_task_extended(
+            id,
+            run_id,
+            name,
+            spec,
+            deps,
+            parent_task_id,
+            role,
+            verify_cmd,
+            spec_file,
+        )
     }
 
     /// Acquires the atomic SQLite single-owner lease, optionally prepares an isolated git worktree,
@@ -66,6 +103,9 @@ impl<'a> OrchEngine<'a> {
     /// safe task preamble to the spawned pane.
     pub fn spawn_worker(&self, req: &SpawnWorkerRequest) -> Result<SpawnWorkerResult> {
         validate_safe_identifier(&req.task_id)?;
+        if let Some(ref parent_dispatch_id) = req.parent_dispatch_id {
+            validate_safe_identifier(parent_dispatch_id)?;
+        }
 
         let caps = self.terminal.capabilities();
         if !caps.can_spawn || !caps.can_send {
@@ -121,7 +161,14 @@ impl<'a> OrchEngine<'a> {
         };
 
         // Spawn unmodified CLI via TerminalBackend (zero harness wrapper).
-        let spawn_args = t0_terminal::launch::build_profile_spawn_args(&req.profile);
+        let access_mode = req.access_mode.unwrap_or(req.profile.access_mode);
+        let launch_opts = LaunchOptions {
+            access_mode: Some(access_mode),
+            model: req.model.clone(),
+            effort: req.effort.clone(),
+            ..Default::default()
+        };
+        let spawn_args = build_profile_spawn_args_with_options(&req.profile, &launch_opts);
         let spawn_result = match req.split_dir {
             Some(dir) => {
                 let own = self.terminal.self_pane_id();
@@ -153,6 +200,7 @@ impl<'a> OrchEngine<'a> {
         };
 
         let now = now_secs();
+        let access_mode_str = Some(access_mode.as_str().to_string());
         if let Err(err) = self.store.record_dispatch(&DispatchRecord {
             id: dispatch_id.clone(),
             task_id: req.task_id.clone(),
@@ -163,6 +211,8 @@ impl<'a> OrchEngine<'a> {
             status: "running".to_string(),
             started_at: now,
             finished_at: None,
+            parent_dispatch_id: req.parent_dispatch_id.clone(),
+            access_mode: access_mode_str.clone(),
         }) {
             rollback_wt(&worktree_path);
             let _ = self
@@ -183,6 +233,8 @@ impl<'a> OrchEngine<'a> {
                 status: "failed".to_string(),
                 started_at: now,
                 finished_at: Some(now_secs()),
+                parent_dispatch_id: req.parent_dispatch_id.clone(),
+                access_mode: access_mode_str,
             });
             rollback_wt(&worktree_path);
             let _ = self
@@ -228,6 +280,393 @@ impl<'a> OrchEngine<'a> {
         }
         self.store
             .reply_to_ask_atomic(run_id, task_id, reply_to, body)
+    }
+
+    pub fn reply_and_wake(
+        &self,
+        run_id: &str,
+        task_id: Option<&str>,
+        reply_to: i64,
+        body: &str,
+        wake: bool,
+    ) -> Result<(i64, bool)> {
+        validate_safe_identifier(run_id)?;
+        if let Some(tid) = task_id {
+            validate_safe_identifier(tid)?;
+        }
+        let msg_id = self
+            .store
+            .reply_to_ask_atomic(run_id, task_id, reply_to, body)?;
+        let mut woke = false;
+        if wake && self.terminal.capabilities().can_send {
+            let resolved_task_id = self
+                .store
+                .list_messages(run_id, false)?
+                .into_iter()
+                .find(|m| m.id == msg_id)
+                .and_then(|m| m.task_id)
+                .or_else(|| task_id.map(str::to_string));
+            if let Some(tid) = resolved_task_id
+                && let Some(pane_id) = self
+                    .store
+                    .list_dispatches(run_id)?
+                    .into_iter()
+                    .rev()
+                    .find(|d| d.task_id == tid && d.status == "running" && d.pane_id.is_some())
+                    .and_then(|d| d.pane_id)
+            {
+                let msg = format!(
+                    "[t0 reply #{msg_id}] {}{}",
+                    sanitize_single_line(body),
+                    line_ending()
+                );
+                if self.terminal.send_text(&pane_id, &msg).is_ok() {
+                    woke = true;
+                }
+            }
+        }
+        Ok((msg_id, woke))
+    }
+
+    pub fn deny_pane(&self, pane_id: &str, reason: Option<&str>) -> Result<()> {
+        if !self.terminal.capabilities().can_send {
+            bail!(
+                "terminal adapter '{}' does not support sending input",
+                self.terminal.name()
+            );
+        }
+        let deny_line = format!("n{}", line_ending());
+        self.terminal.send_text(pane_id, &deny_line)?;
+        if let Some(r) = reason {
+            let trimmed = r.trim();
+            if !trimmed.is_empty() {
+                let clean = sanitize_single_line(trimmed);
+                if !clean.is_empty() {
+                    let line = format!("Reason: {clean}{}", line_ending());
+                    self.terminal.send_text(pane_id, &line)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn worker_read(&self, dispatch_id: &str, lines: Option<i32>) -> Result<String> {
+        validate_safe_identifier(dispatch_id)?;
+        let Some(dispatch) = self.store.get_dispatch(dispatch_id)? else {
+            bail!("dispatch '{dispatch_id}' not found");
+        };
+        let Some(pane_id) = dispatch.pane_id else {
+            bail!("dispatch '{dispatch_id}' has no associated pane_id");
+        };
+        if !self.terminal.capabilities().can_read {
+            bail!(
+                "terminal adapter '{}' does not support reading pane output",
+                self.terminal.name()
+            );
+        }
+        self.terminal
+            .get_text(&pane_id, lines.map(|n| -n.clamp(1, 5000)), false)
+    }
+
+    pub fn worker_stop(&self, dispatch_id: &str) -> Result<()> {
+        validate_safe_identifier(dispatch_id)?;
+        let Some(dispatch) = self.store.get_dispatch(dispatch_id)? else {
+            bail!("dispatch '{dispatch_id}' not found");
+        };
+        if dispatch.status != "running" {
+            bail!(
+                "cannot stop dispatch '{dispatch_id}' with status '{}' (must be 'running')",
+                dispatch.status
+            );
+        }
+        if !self.terminal.capabilities().can_kill {
+            bail!(
+                "terminal adapter '{}' does not support killing worker panes",
+                self.terminal.name()
+            );
+        }
+        let Some(ref pane_id) = dispatch.pane_id else {
+            bail!("dispatch '{dispatch_id}' has no associated pane_id to kill");
+        };
+        self.terminal.kill_pane(pane_id)?;
+        self.store.update_dispatch_status(dispatch_id, "stopped")?;
+        self.store
+            .release_task_lease_if_owner(&dispatch.task_id, dispatch_id)?;
+        Ok(())
+    }
+
+    pub fn worker_release(&self, dispatch_id: &str, repo_root: &Path, force: bool) -> Result<()> {
+        validate_safe_identifier(dispatch_id)?;
+        let Some(dispatch) = self.store.get_dispatch(dispatch_id)? else {
+            bail!("dispatch '{dispatch_id}' not found");
+        };
+        if dispatch.status == "running" && !force {
+            bail!("cannot release running worker; stop it first or pass force=true");
+        }
+        if let Some(ref wt_str) = dispatch.worktree_path {
+            let wt_path = Path::new(wt_str);
+            if wt_path.exists() {
+                worktree::remove_worktree(repo_root, wt_path, force)?;
+            }
+        }
+        self.store.update_dispatch_status(dispatch_id, "released")?;
+        self.store
+            .release_task_lease_if_owner(&dispatch.task_id, dispatch_id)?;
+        Ok(())
+    }
+
+    pub fn lease_renew(&self, task_id: &str, dispatch_id: &str, lease_secs: i64) -> Result<bool> {
+        validate_safe_identifier(task_id)?;
+        validate_safe_identifier(dispatch_id)?;
+        self.store
+            .renew_task_lease(task_id, dispatch_id, lease_secs.max(1))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fanout_ready(
+        &self,
+        run_id: &str,
+        profile: &ProfileConfig,
+        repo_root: &Path,
+        use_worktree: bool,
+        max_workers: usize,
+        access_mode: Option<AccessMode>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        lease_secs: i64,
+    ) -> Result<Vec<SpawnWorkerResult>> {
+        validate_safe_identifier(run_id)?;
+        let cap = max_workers.clamp(1, 8);
+        let ready_tasks: Vec<TaskRecord> = self
+            .store
+            .list_tasks(run_id)?
+            .into_iter()
+            .filter(|t| t.status == "ready")
+            .take(cap)
+            .collect();
+
+        let mut results = Vec::with_capacity(ready_tasks.len());
+        for task in ready_tasks {
+            let res = self.spawn_worker(&SpawnWorkerRequest {
+                task_id: task.id,
+                profile: profile.clone(),
+                repo_root: repo_root.to_path_buf(),
+                use_worktree,
+                lease_secs,
+                split_dir: None,
+                access_mode,
+                model: model.map(str::to_string),
+                effort: effort.map(str::to_string),
+                parent_dispatch_id: None,
+            })?;
+            results.push(res);
+        }
+        Ok(results)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_review_loop(
+        &self,
+        run_id: &str,
+        base_name: &str,
+        spec: &str,
+        spec_file: Option<&str>,
+        verify_cmd: Option<&str>,
+        rounds: u32,
+    ) -> Result<Vec<TaskRecord>> {
+        validate_safe_identifier(run_id)?;
+        validate_safe_identifier(base_name)?;
+        let rounds = rounds.clamp(1, 3);
+
+        let mut created = Vec::with_capacity(1 + (rounds as usize) * 2);
+        let build_id = format!("{base_name}-build");
+        let build_task = self.add_task_extended(
+            &build_id,
+            run_id,
+            &format!("{base_name} build"),
+            spec,
+            &[],
+            None,
+            Some("builder"),
+            verify_cmd,
+            spec_file,
+        )?;
+        created.push(build_task);
+
+        let mut prev_id = build_id;
+        for r in 1..=rounds {
+            let review_id = format!("{base_name}-review-{r}");
+            let review_spec = format!("Review round {r} for {base_name}: {spec}");
+            let review_task = self.add_task_extended(
+                &review_id,
+                run_id,
+                &format!("{base_name} review {r}"),
+                &review_spec,
+                std::slice::from_ref(&prev_id),
+                Some(&prev_id),
+                Some("reviewer"),
+                None,
+                spec_file,
+            )?;
+            created.push(review_task);
+
+            let fix_id = format!("{base_name}-fix-{r}");
+            let fix_spec = format!("Fix round {r} findings for {base_name}: {spec}");
+            let fix_task = self.add_task_extended(
+                &fix_id,
+                run_id,
+                &format!("{base_name} fix {r}"),
+                &fix_spec,
+                std::slice::from_ref(&review_id),
+                Some(&review_id),
+                Some("builder"),
+                verify_cmd,
+                spec_file,
+            )?;
+            created.push(fix_task);
+
+            prev_id = fix_id;
+        }
+
+        Ok(created)
+    }
+
+    pub fn verify_task(&self, task_id: &str, work_dir: &Path) -> Result<(bool, String)> {
+        validate_safe_identifier(task_id)?;
+        let Some(task) = self.store.get_task(task_id)? else {
+            bail!("task '{task_id}' not found");
+        };
+        let Some(cmd) = task
+            .verify_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok((true, "no verify_cmd configured".to_string()));
+        };
+        if cmd.contains('\0') {
+            bail!("verify_cmd must not contain NUL bytes");
+        }
+        if !work_dir.exists() {
+            bail!("work directory does not exist: {}", work_dir.display());
+        }
+
+        #[cfg(windows)]
+        let out = match Command::new("pwsh")
+            .args(["-NoProfile", "-Command", cmd])
+            .current_dir(work_dir)
+            .output()
+        {
+            Ok(output) => output,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Command::new("powershell")
+                .args(["-NoProfile", "-Command", cmd])
+                .current_dir(work_dir)
+                .output()
+                .map_err(|e| {
+                    anyhow::anyhow!("running verify_cmd in {}: {e}", work_dir.display())
+                })?,
+            Err(err) => {
+                bail!("running verify_cmd in {}: {err}", work_dir.display());
+            }
+        };
+
+        #[cfg(not(windows))]
+        let out = Command::new("sh")
+            .args(["-lc", cmd])
+            .current_dir(work_dir)
+            .output()
+            .map_err(|e| anyhow::anyhow!("running verify_cmd in {}: {e}", work_dir.display()))?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let combined = match (stdout.trim_end().is_empty(), stderr.trim_end().is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => stdout.into_owned(),
+            (true, false) => stderr.into_owned(),
+            (false, false) => format!("{stdout}\n{stderr}"),
+        };
+        let output = truncate_utf8_owned(&combined, 64 * 1024);
+        Ok((out.status.success(), output))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn comment_dispatch(
+        &self,
+        dispatch_id: &str,
+        file_path: &str,
+        line_num: Option<i64>,
+        severity: &str,
+        body: &str,
+        send_to_pane: bool,
+    ) -> Result<ReviewCommentRecord> {
+        let (record, _) = self.comment_dispatch_with_delivery(
+            dispatch_id,
+            file_path,
+            line_num,
+            severity,
+            body,
+            send_to_pane,
+        )?;
+        Ok(record)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn comment_dispatch_with_delivery(
+        &self,
+        dispatch_id: &str,
+        file_path: &str,
+        line_num: Option<i64>,
+        severity: &str,
+        body: &str,
+        send_to_pane: bool,
+    ) -> Result<(ReviewCommentRecord, bool)> {
+        validate_safe_identifier(dispatch_id)?;
+        let file_trimmed = file_path.trim();
+        if file_trimmed.is_empty() || file_trimmed.contains('\0') {
+            bail!("file_path must be non-empty and valid");
+        }
+        let body_trimmed = body.trim();
+        if body_trimmed.is_empty() {
+            bail!("review comment body must not be empty");
+        }
+        let norm_sev = match severity.trim().to_ascii_lowercase().as_str() {
+            "critical" => "critical",
+            "major" => "major",
+            "minor" => "minor",
+            "note" => "note",
+            _ => "note",
+        };
+        let Some(dispatch) = self.store.get_dispatch(dispatch_id)? else {
+            bail!("dispatch '{dispatch_id}' not found");
+        };
+        let record = self.store.add_review_comment(
+            dispatch_id,
+            file_trimmed,
+            line_num,
+            norm_sev,
+            body_trimmed,
+        )?;
+        let mut delivered = false;
+        if send_to_pane
+            && dispatch.status == "running"
+            && self.terminal.capabilities().can_send
+            && let Some(ref pane_id) = dispatch.pane_id
+        {
+            let clean_file = sanitize_single_line(file_trimmed);
+            let loc = match line_num {
+                Some(line) => format!("{clean_file}:{line}"),
+                None => clean_file,
+            };
+            let msg = format!(
+                "[t0 review {norm_sev} {loc}] {}{}",
+                sanitize_single_line(body_trimmed),
+                line_ending()
+            );
+            if self.terminal.send_text(pane_id, &msg).is_ok() {
+                delivered = true;
+            }
+        }
+        Ok((record, delivered))
     }
 
     pub fn done(
@@ -290,20 +729,35 @@ fn sanitize_single_line(s: &str) -> String {
         .join(" ")
 }
 
+fn line_ending() -> &'static str {
+    #[cfg(windows)]
+    {
+        "\r"
+    }
+    #[cfg(not(windows))]
+    {
+        "\n"
+    }
+}
+
+fn truncate_utf8_owned(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
 fn format_task_preamble(task: &TaskRecord, dispatch_id: &str) -> String {
     let spec = sanitize_single_line(&task.spec);
     let line = format!(
         "Task {} (run {}, dispatch {}): {}. Report questions via `t0 orch ask --run {} --task {} --question \"...\"` and settle when complete via `t0 orch done --task {} --dispatch {} --summary \"...\"`.",
         task.id, task.run_id, dispatch_id, spec, task.run_id, task.id, task.id, dispatch_id
     );
-    #[cfg(windows)]
-    {
-        format!("{line}\r")
-    }
-    #[cfg(not(windows))]
-    {
-        format!("{line}\n")
-    }
+    format!("{line}{}", line_ending())
 }
 
 fn now_secs() -> i64 {
@@ -319,11 +773,31 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use t0_terminal::{Capabilities, PaneInfo};
 
     struct MockTerminal {
         fail_spawn: bool,
+        fail_kill: bool,
+        can_kill: bool,
+        next_pane: AtomicUsize,
         spawn_calls: Mutex<Vec<Vec<String>>>,
+        sent_texts: Mutex<Vec<(String, String)>>,
+        killed_panes: Mutex<Vec<String>>,
+    }
+
+    impl MockTerminal {
+        fn new(fail_spawn: bool) -> Self {
+            Self {
+                fail_spawn,
+                fail_kill: false,
+                can_kill: true,
+                next_pane: AtomicUsize::new(77),
+                spawn_calls: Mutex::new(Vec::new()),
+                sent_texts: Mutex::new(Vec::new()),
+                killed_panes: Mutex::new(Vec::new()),
+            }
+        }
     }
 
     impl TerminalBackend for MockTerminal {
@@ -338,7 +812,7 @@ mod tests {
                 can_read: true,
                 can_send: true,
                 can_focus: true,
-                can_kill: true,
+                can_kill: self.can_kill,
             }
         }
 
@@ -352,14 +826,18 @@ mod tests {
 
         fn get_text(
             &self,
-            _pane_id: &str,
-            _start_line: Option<i32>,
+            pane_id: &str,
+            start_line: Option<i32>,
             _escapes: bool,
         ) -> Result<String> {
-            Ok(String::new())
+            Ok(format!("pane={pane_id} start={start_line:?}"))
         }
 
-        fn send_text(&self, _pane_id: &str, _text: &str) -> Result<()> {
+        fn send_text(&self, pane_id: &str, text: &str) -> Result<()> {
+            self.sent_texts
+                .lock()
+                .unwrap()
+                .push((pane_id.to_string(), text.to_string()));
             Ok(())
         }
 
@@ -368,7 +846,8 @@ mod tests {
             if self.fail_spawn {
                 bail!("spawn failed");
             }
-            Ok(Some("77".to_string()))
+            let pid = self.next_pane.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(pid.to_string()))
         }
 
         fn split_pane(
@@ -390,7 +869,11 @@ mod tests {
             Ok(())
         }
 
-        fn kill_pane(&self, _pane_id: &str) -> Result<()> {
+        fn kill_pane(&self, pane_id: &str) -> Result<()> {
+            if self.fail_kill {
+                bail!("kill_pane failed");
+            }
+            self.killed_panes.lock().unwrap().push(pane_id.to_string());
             Ok(())
         }
     }
@@ -407,16 +890,14 @@ mod tests {
             spawn_args: vec!["codex".into()],
             home: Some("/tmp/codex-plus".into()),
             env,
+            access_mode: AccessMode::Supervised,
         }
     }
 
     #[test]
     fn spawn_worker_injects_profile_env_and_releases_lease_on_failure() {
         let store = Store::open_in_memory().unwrap();
-        let term = MockTerminal {
-            fail_spawn: false,
-            spawn_calls: Mutex::new(Vec::new()),
-        };
+        let term = MockTerminal::new(false);
         let engine = OrchEngine::new(&store, &term);
         engine.create_run("run1", "Run 1", "Test").unwrap();
         engine
@@ -431,9 +912,17 @@ mod tests {
                 use_worktree: false,
                 lease_secs: 60,
                 split_dir: Some(SplitDirection::Right),
+                access_mode: Some(AccessMode::ReadOnly),
+                model: Some("gpt-5".into()),
+                effort: Some("high".into()),
+                parent_dispatch_id: None,
             })
             .unwrap();
         assert_eq!(res.pane_id.as_deref(), Some("88"));
+
+        let dispatch = store.get_dispatch(&res.dispatch_id).unwrap().unwrap();
+        assert_eq!(dispatch.access_mode.as_deref(), Some("read_only"));
+        assert_eq!(dispatch.parent_dispatch_id, None);
 
         let calls = term.spawn_calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
@@ -480,18 +969,23 @@ mod tests {
             "missing T0_PROFILE in {joined}"
         );
         assert!(
+            joined.contains("T0_ACCESS_MODE='read_only'"),
+            "missing T0_ACCESS_MODE in {joined}"
+        );
+        assert!(
             joined.contains("CODEX_HOME="),
             "missing CODEX_HOME in {joined}"
+        );
+        assert!(
+            joined.contains("--model") && joined.contains("gpt-5"),
+            "missing model in {joined}"
         );
 
         // Failure path: lease must be released if spawn fails.
         engine
             .add_task("task2", "run1", "Task 2", "Do work", &[])
             .unwrap();
-        let failing_term = MockTerminal {
-            fail_spawn: true,
-            spawn_calls: Mutex::new(Vec::new()),
-        };
+        let failing_term = MockTerminal::new(true);
         let failing_engine = OrchEngine::new(&store, &failing_term);
         let err = failing_engine
             .spawn_worker(&SpawnWorkerRequest {
@@ -501,6 +995,10 @@ mod tests {
                 use_worktree: false,
                 lease_secs: 60,
                 split_dir: None,
+                access_mode: None,
+                model: None,
+                effort: None,
+                parent_dispatch_id: None,
             })
             .unwrap_err();
         assert!(err.to_string().contains("spawn failed"));
@@ -508,5 +1006,305 @@ mod tests {
         let task2 = store.get_task("task2").unwrap().unwrap();
         assert_eq!(task2.status, "ready");
         assert_eq!(task2.owner_dispatch_id, None);
+    }
+
+    #[test]
+    fn reply_and_wake_forwards_to_running_dispatch_pane() {
+        let store = Store::open_in_memory().unwrap();
+        let term = MockTerminal::new(false);
+        let engine = OrchEngine::new(&store, &term);
+        engine.create_run("run1", "Run 1", "Test").unwrap();
+        engine
+            .add_task("t1", "run1", "Task 1", "Do work", &[])
+            .unwrap();
+        let spawned = engine
+            .spawn_worker(&SpawnWorkerRequest {
+                task_id: "t1".into(),
+                profile: codex_profile(),
+                repo_root: PathBuf::from("."),
+                use_worktree: false,
+                lease_secs: 60,
+                split_dir: None,
+                access_mode: None,
+                model: None,
+                effort: None,
+                parent_dispatch_id: None,
+            })
+            .unwrap();
+        let ask_id = engine.ask("run1", Some("t1"), "Proceed?", None).unwrap();
+
+        let (reply_id, woke) = engine
+            .reply_and_wake("run1", None, ask_id, "yes\nplease\tdo", true)
+            .unwrap();
+        assert!(woke);
+
+        let sent = term.sent_texts.lock().unwrap();
+        let (pane, body) = sent.last().unwrap();
+        assert_eq!(pane, spawned.pane_id.as_deref().unwrap());
+        assert_eq!(
+            body,
+            &format!("[t0 reply #{reply_id}] yes please do{}", line_ending())
+        );
+    }
+
+    #[test]
+    fn worker_stop_kills_pane_marks_stopped_and_releases_lease() {
+        let store = Store::open_in_memory().unwrap();
+        let term = MockTerminal::new(false);
+        let engine = OrchEngine::new(&store, &term);
+        engine.create_run("run1", "Run 1", "Test").unwrap();
+        engine
+            .add_task("t1", "run1", "Task 1", "Do work", &[])
+            .unwrap();
+        let spawned = engine
+            .spawn_worker(&SpawnWorkerRequest {
+                task_id: "t1".into(),
+                profile: codex_profile(),
+                repo_root: PathBuf::from("."),
+                use_worktree: false,
+                lease_secs: 60,
+                split_dir: None,
+                access_mode: None,
+                model: None,
+                effort: None,
+                parent_dispatch_id: None,
+            })
+            .unwrap();
+
+        assert!(engine.lease_renew("t1", &spawned.dispatch_id, 120).unwrap());
+        let read_out = engine.worker_read(&spawned.dispatch_id, Some(50)).unwrap();
+        assert!(read_out.contains("start=Some(-50)"));
+
+        // Running worker cannot be released without force=true.
+        assert!(
+            engine
+                .worker_release(&spawned.dispatch_id, Path::new("."), false)
+                .is_err()
+        );
+
+        // If kill_pane fails, worker_stop must fail closed without releasing the lease.
+        let mut failing_kill_term = MockTerminal::new(false);
+        failing_kill_term.fail_kill = true;
+        let failing_kill_engine = OrchEngine::new(&store, &failing_kill_term);
+        assert!(
+            failing_kill_engine
+                .worker_stop(&spawned.dispatch_id)
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .get_dispatch(&spawned.dispatch_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "running"
+        );
+        assert_eq!(
+            store
+                .get_task("t1")
+                .unwrap()
+                .unwrap()
+                .owner_dispatch_id
+                .as_deref(),
+            Some(spawned.dispatch_id.as_str())
+        );
+
+        // If backend cannot kill, worker_stop must fail closed.
+        let mut no_kill_term = MockTerminal::new(false);
+        no_kill_term.can_kill = false;
+        let no_kill_engine = OrchEngine::new(&store, &no_kill_term);
+        assert!(no_kill_engine.worker_stop(&spawned.dispatch_id).is_err());
+
+        engine.worker_stop(&spawned.dispatch_id).unwrap();
+
+        let killed = term.killed_panes.lock().unwrap();
+        assert_eq!(killed.as_slice(), &[spawned.pane_id.unwrap()]);
+        let dispatch = store.get_dispatch(&spawned.dispatch_id).unwrap().unwrap();
+        assert_eq!(dispatch.status, "stopped");
+        assert!(dispatch.finished_at.is_some());
+        let task = store.get_task("t1").unwrap().unwrap();
+        assert_eq!(task.status, "ready");
+        assert_eq!(task.owner_dispatch_id, None);
+
+        // Stopping an already stopped dispatch must fail.
+        assert!(engine.worker_stop(&spawned.dispatch_id).is_err());
+
+        // Releasing a stopped dispatch succeeds without force.
+        engine
+            .worker_release(&spawned.dispatch_id, Path::new("."), false)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_dispatch(&spawned.dispatch_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "released"
+        );
+    }
+
+    #[test]
+    fn fanout_ready_respects_max_workers_cap() {
+        let store = Store::open_in_memory().unwrap();
+        let term = MockTerminal::new(false);
+        let engine = OrchEngine::new(&store, &term);
+        engine.create_run("run1", "Run 1", "Test").unwrap();
+        for i in 1..=5 {
+            engine
+                .add_task(&format!("t{i}"), "run1", &format!("Task {i}"), "Work", &[])
+                .unwrap();
+        }
+        // Dependent task must remain pending and not be fanned out.
+        engine
+            .add_task("t6", "run1", "Task 6", "Blocked", &[String::from("t1")])
+            .unwrap();
+
+        let spawned = engine
+            .fanout_ready(
+                "run1",
+                &codex_profile(),
+                Path::new("."),
+                false,
+                2,
+                Some(AccessMode::FullAccess),
+                None,
+                None,
+                60,
+            )
+            .unwrap();
+        assert_eq!(spawned.len(), 2);
+
+        let dispatches = store.list_dispatches("run1").unwrap();
+        assert_eq!(dispatches.len(), 2);
+        assert!(
+            dispatches
+                .iter()
+                .all(|d| d.access_mode.as_deref() == Some("full_access"))
+        );
+        assert_eq!(store.get_task("t6").unwrap().unwrap().status, "pending");
+    }
+
+    #[test]
+    fn create_review_loop_builds_dag_deps_and_parent_lineage_across_two_rounds() {
+        let store = Store::open_in_memory().unwrap();
+        let term = MockTerminal::new(false);
+        let engine = OrchEngine::new(&store, &term);
+        engine.create_run("run1", "Run 1", "Test").unwrap();
+
+        let tasks = engine
+            .create_review_loop(
+                "run1",
+                "auth",
+                "Implement auth",
+                Some("SPEC.md"),
+                Some("cargo test"),
+                2,
+            )
+            .unwrap();
+
+        assert_eq!(tasks.len(), 5);
+        assert_eq!(tasks[0].id, "auth-build");
+        assert_eq!(tasks[0].role.as_deref(), Some("builder"));
+        assert!(tasks[0].deps.is_empty());
+        assert_eq!(tasks[0].parent_task_id, None);
+        assert_eq!(tasks[0].status, "ready");
+        assert_eq!(tasks[0].verify_cmd.as_deref(), Some("cargo test"));
+        assert_eq!(tasks[0].spec_file.as_deref(), Some("SPEC.md"));
+
+        assert_eq!(tasks[1].id, "auth-review-1");
+        assert_eq!(tasks[1].role.as_deref(), Some("reviewer"));
+        assert_eq!(tasks[1].deps, vec!["auth-build"]);
+        assert_eq!(tasks[1].parent_task_id.as_deref(), Some("auth-build"));
+        assert_eq!(tasks[1].status, "pending");
+
+        assert_eq!(tasks[2].id, "auth-fix-1");
+        assert_eq!(tasks[2].role.as_deref(), Some("builder"));
+        assert_eq!(tasks[2].deps, vec!["auth-review-1"]);
+        assert_eq!(tasks[2].parent_task_id.as_deref(), Some("auth-review-1"));
+        assert_eq!(tasks[2].verify_cmd.as_deref(), Some("cargo test"));
+
+        assert_eq!(tasks[3].id, "auth-review-2");
+        assert_eq!(tasks[3].role.as_deref(), Some("reviewer"));
+        assert_eq!(tasks[3].deps, vec!["auth-fix-1"]);
+        assert_eq!(tasks[3].parent_task_id.as_deref(), Some("auth-fix-1"));
+
+        assert_eq!(tasks[4].id, "auth-fix-2");
+        assert_eq!(tasks[4].role.as_deref(), Some("builder"));
+        assert_eq!(tasks[4].deps, vec!["auth-review-2"]);
+        assert_eq!(tasks[4].parent_task_id.as_deref(), Some("auth-review-2"));
+        assert_eq!(tasks[4].verify_cmd.as_deref(), Some("cargo test"));
+    }
+
+    #[test]
+    fn comment_dispatch_stores_normalized_comment_and_forwards_to_pane() {
+        let store = Store::open_in_memory().unwrap();
+        let term = MockTerminal::new(false);
+        let engine = OrchEngine::new(&store, &term);
+        engine.create_run("run1", "Run 1", "Test").unwrap();
+        engine
+            .add_task("t1", "run1", "Task 1", "Do work", &[])
+            .unwrap();
+        let spawned = engine
+            .spawn_worker(&SpawnWorkerRequest {
+                task_id: "t1".into(),
+                profile: codex_profile(),
+                repo_root: PathBuf::from("."),
+                use_worktree: false,
+                lease_secs: 60,
+                split_dir: None,
+                access_mode: None,
+                model: None,
+                effort: None,
+                parent_dispatch_id: None,
+            })
+            .unwrap();
+
+        let (rec, delivered) = engine
+            .comment_dispatch_with_delivery(
+                &spawned.dispatch_id,
+                "src/lib.rs",
+                Some(42),
+                "MAJOR",
+                "check\nerror handling",
+                true,
+            )
+            .unwrap();
+        assert!(delivered);
+        assert_eq!(rec.severity, "major");
+        assert_eq!(rec.line_num, Some(42));
+        assert_eq!(rec.file_path, "src/lib.rs");
+
+        let stored = store.list_review_comments(&spawned.dispatch_id).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, rec.id);
+
+        let sent_count_before = term.sent_texts.lock().unwrap().len();
+        {
+            let sent = term.sent_texts.lock().unwrap();
+            let (pane, body) = sent.last().unwrap();
+            assert_eq!(pane, spawned.pane_id.as_deref().unwrap());
+            assert_eq!(
+                body,
+                &format!(
+                    "[t0 review major src/lib.rs:42] check error handling{}",
+                    line_ending()
+                )
+            );
+        }
+
+        // Stopped dispatch must record comment in DB without sending to pane.
+        engine.worker_stop(&spawned.dispatch_id).unwrap();
+        let (_rec2, delivered2) = engine
+            .comment_dispatch_with_delivery(
+                &spawned.dispatch_id,
+                "src/lib.rs",
+                None,
+                "minor",
+                "echo pwned",
+                true,
+            )
+            .unwrap();
+        assert!(!delivered2);
+        assert_eq!(term.sent_texts.lock().unwrap().len(), sent_count_before);
     }
 }

@@ -29,25 +29,42 @@ t0 init
 t0 ui
 ```
 
-`t0 init` discovers local profiles (`~/.codex*`, `~/.claude*`, `~/.gemini/antigravity-cli`), your host terminal, and Tailscale IP, then writes `~/.config/t0/config.toml`. `t0 ui` opens the interactive sidebar (`[?]` for the built-in guide, `[c]` to change directory, `[p]` for project switching across panes, `[U]` for usage, `[O]` for orchestration).
+`t0 init` discovers local profiles (`~/.codex*`, `~/.claude*`, `~/.gemini/antigravity-cli`), your host terminal, and Tailscale IP, then writes `~/.config/t0/config.toml`. `t0 ui` opens the interactive 5-tab sidebar (`[?]` for the built-in guide, `[c]` to change directory, `[m]` to cycle Access Mode, `[p]` for project switching across panes, `[U]` for usage, `[O]` for orchestration, `[B]` for bots).
 
 See the full walkthrough in [`docs/getting-started.md`](docs/getting-started.md).
+
+## What's new in v0.3
+
+- **Access Modes (`[m]` / `--access`)**: Launch agents in `read_only`, `supervised`, or `full_access` across `t0 ui`, CLI (`--access`), and the Mobile PWA.
+- **Orchestrator Fan-out & Diff Review**: Run `t0 orch fanout` (batch cap: default 4, max 8), pair builders and reviewers with `t0 orch review-loop`, inspect worktree diffs (`t0 orch diff`), post inline review comments (`t0 orch comment`), and manage worker lifecycles (`verify`, `worktree`, `deny`, `worker-read`, `worker-stop`, `worker-release`, `lease-renew`).
+- **Bots, Telegram & Outbound Webhooks**: View discovered `SOUL.md` / `MEMORY.md` bots and SQLite run history in `t0 ui` (`[B]`), trigger runs via `t0 bot run`, the **Bots** PWA tab, or Telegram allowlist commands, and send outbound `[hooks.notify]` webhook alerts.
+- **Local MCP, Host Federation & Browser Inspect**: Expose panes, orchestration, and `t0_bot_run` over `t0 mcp [--access <mode>]`, federate across Tailscale peers via `t0 host` / `--host`, and inspect `http(s)://` pages with `t0 browser inspect <url>`.
 
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
 | `t0 info` | Show config, detected terminal, and Tailscale address |
-| `t0 panes` | List panes (`--json` for scripts) |
+| `t0 panes` | List panes (`--json` for scripts; supports `--host`) |
 | `t0 usage` | Scan session logs and show token totals (`--quotas` for live quotas, `--reset` to rebuild checkpoints and daily totals) |
 | `t0 chat <profile>` | Read the latest JSONL transcript without attaching to the PTY |
-| `t0 orch --help` | Manage runs, tasks, leases, gates, and worktrees |
+| `t0 mcp [--access <mode>]` | Run the local stdio MCP server exposing `t0_list_panes`, `t0_orch_status`, `t0_orch_diff`, `t0_worker_read`, `t0_orch_task_create`, `t0_orch_spawn`, `t0_orch_ask`, `t0_orch_reply`, `t0_orch_done`, `t0_gate_resolve`, and `t0_bot_run` |
+| `t0 host` | Manage remote `t0 daemon` peers (`add`, `list`, `remove`) for `--host` federation |
+| `t0 browser inspect <url>` | Inspect an `http://` or `https://` page with a local headless browser from the CLI |
+| `t0 orch --help` | Manage runs, tasks, leases, gates, and worktrees (supports `--access` on `spawn` / `fanout`) |
+| `t0 orch fanout` | Spawn `ready` tasks in a batch (default 4, max 8) across parallel panes/worktrees |
+| `t0 orch review-loop` | Pair a builder task with a reviewer child task and diff loop |
+| `t0 orch diff` / `comment` | Inspect a dispatch's git worktree diff and post inline review comments (optionally sent to pane) |
+| `t0 orch verify` / `worktree` | Run task `verify_cmd` or inspect a dispatch's git worktree status |
+| `t0 orch deny` / `worker-read` | Deny a worker prompt or read recent worker pane output |
+| `t0 orch worker-stop` / `worker-release` / `lease-renew` | Stop a worker pane, release a task lease, or extend a lease |
 | `t0 orch dispatches` | List active and historical sub-agent pane/worktree dispatches |
 | `t0 orch messages` | Inspect the A2A (`ask` / `reply` / `done` / `failed`) message log |
-| `t0 bot list` | List configured bot definitions under `~/.t0/bots/` |
+| `t0 bot list` / `init` | List or initialize persistent bot definitions under `~/.t0/bots/` |
+| `t0 bot run` / `runs` | Trigger a configured bot live or list recent bot run history |
 | `t0 hooks install` | Add optional report-only hooks with `.t0.bak` backups |
 | `t0 hooks uninstall` | Remove t0-managed hooks |
-| `t0 daemon` | Run the local + Tailscale HTTP/WebSocket server (`--qr` for 1-command mobile pairing; serves the 5-tab Mobile PWA: **Agents**, **Chat**, **Orch (A2A)**, **Terminal**, **Usage** plus `?` guide) |
+| `t0 daemon` | Run the local + Tailscale HTTP/WebSocket server (`--qr` for 1-command mobile pairing; serves the 6-tab Mobile PWA: **Agents**, **Chat**, **Orch**, **Bots**, **Term**, **Usage** plus `?` guide) |
 | `t0 pair` | Print a pairing QR code (run in a second terminal while `t0 daemon` runs) |
 
 ## Terminal support

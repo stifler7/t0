@@ -3,18 +3,26 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use t0_agents::{
     HookEnvelope, fetch_live_quotas, normalize_hook_event, read_recent_transcript,
     read_transcript_file_confined, recommend_next_profile, scan_all_profiles,
 };
-use t0_bots::{default_bots_dir, discover_bots, validate_bot_name};
-use t0_core::{T0Config, expand_tilde};
+use t0_bots::{
+    BotPersona, TelegramBridge, TelegramCommand, TelegramConfig, authorize_sender,
+    default_bots_dir, discover_bots, parse_callback_data, parse_telegram_command,
+    send_webhook_notification, validate_bot_name, validate_webhook_url,
+};
+use t0_core::{AccessMode, ProfileConfig, T0Config, expand_tilde};
+use t0_orch::OrchEngine;
 use t0_server::{
     DaemonBridge, ServerState, cwd_project_leaf, load_or_create_token, pairing_url,
     profiles_to_json, render_pairing_qr, resolve_bind_addr, serve,
 };
 use t0_store::Store;
+use t0_terminal::launch::{LaunchOptions, build_profile_spawn_args_with_options};
 use t0_terminal::{SplitDirection, TerminalBackend};
 
 pub struct FullDaemonBridge {
@@ -47,6 +55,352 @@ impl FullDaemonBridge {
             "n\n"
         }
     }
+
+    fn resolve_profile(&self, profile: &str) -> Result<ProfileConfig> {
+        self.config
+            .profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(profile) || p.key == profile)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown profile '{profile}'"))
+    }
+
+    pub fn execute_bot(
+        &self,
+        name: &str,
+        trigger: &str,
+        slot_key: Option<&str>,
+        trigger_message: Option<&str>,
+    ) -> Result<Value> {
+        self.execute_bot_capped(name, trigger, slot_key, trigger_message, None)
+    }
+
+    pub fn execute_bot_capped(
+        &self,
+        name: &str,
+        trigger: &str,
+        slot_key: Option<&str>,
+        trigger_message: Option<&str>,
+        ceiling: Option<AccessMode>,
+    ) -> Result<Value> {
+        self.execute_bot_in_dir_capped(
+            &default_bots_dir(),
+            name,
+            trigger,
+            slot_key,
+            trigger_message,
+            ceiling,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn execute_bot_in_dir(
+        &self,
+        bots_dir: &Path,
+        name: &str,
+        trigger: &str,
+        slot_key: Option<&str>,
+        trigger_message: Option<&str>,
+    ) -> Result<Value> {
+        self.execute_bot_in_dir_capped(bots_dir, name, trigger, slot_key, trigger_message, None)
+    }
+
+    pub(crate) fn execute_bot_in_dir_capped(
+        &self,
+        bots_dir: &Path,
+        name: &str,
+        trigger: &str,
+        slot_key: Option<&str>,
+        trigger_message: Option<&str>,
+        ceiling: Option<AccessMode>,
+    ) -> Result<Value> {
+        validate_bot_name(name)?;
+        let bots = discover_bots(bots_dir)?;
+        let bot = bots
+            .into_iter()
+            .find(|b| b.config.name == name)
+            .ok_or_else(|| anyhow!("bot '{name}' not found"))?;
+
+        if trigger == "cron" && !bot.config.enabled {
+            return Ok(json!({
+                "skipped": true,
+                "bot": name,
+                "reason": "bot disabled"
+            }));
+        }
+
+        let explicit_mode = match bot
+            .config
+            .access_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(AccessMode::from_str(raw)?),
+            None => None,
+        };
+        let base_mode = explicit_mode.unwrap_or(self.config.general.default_access_mode);
+        let access_mode = if let Some(ceil) = ceiling {
+            let capped = base_mode.cap(ceil);
+            if capped != base_mode {
+                return Err(anyhow!(
+                    "access denied: bot '{}' access mode '{}' exceeds MCP ceiling '{}'",
+                    bot.config.name,
+                    base_mode,
+                    ceil
+                ));
+            }
+            capped
+        } else {
+            base_mode
+        };
+
+        let Some(run_id) = self.store.claim_bot_run(name, trigger, slot_key)? else {
+            return Ok(json!({
+                "skipped": true,
+                "bot": name,
+                "reason": "slot already claimed"
+            }));
+        };
+
+        let precheck_ok = match bot.run_precheck() {
+            Ok(ok) => ok,
+            Err(err) => {
+                let msg = truncate_utf8_owned(&err.to_string(), 1024);
+                let _ = self
+                    .store
+                    .finish_bot_run(run_id, "failed", None, Some(&msg));
+                return Err(err);
+            }
+        };
+        if !precheck_ok {
+            let reason = "precheck returned empty/nonzero";
+            self.store
+                .finish_bot_run(run_id, "skipped", None, Some(reason))?;
+            return Ok(json!({
+                "bot_run_id": run_id,
+                "bot": name,
+                "status": "skipped",
+                "skipped": true,
+                "reason": reason,
+            }));
+        }
+
+        let prof = match self.resolve_profile(&bot.config.profile) {
+            Ok(p) => p,
+            Err(err) => {
+                let msg = truncate_utf8_owned(&err.to_string(), 1024);
+                let _ = self
+                    .store
+                    .finish_bot_run(run_id, "failed", None, Some(&msg));
+                return Err(err);
+            }
+        };
+
+        let cwd = bot.resolved_cwd();
+        if !cwd.is_dir() {
+            let msg = format!("bot cwd does not exist: {}", cwd.display());
+            let _ = self
+                .store
+                .finish_bot_run(run_id, "failed", None, Some(&msg));
+            return Err(anyhow!(msg));
+        }
+
+        let prompt = bot.build_prompt(trigger_message);
+
+        if bot.config.headless {
+            let (program, mut base_args) = resolve_headless_argv(&prof);
+            base_args.extend(access_mode.cli_flags(&prof.provider));
+            match prof.provider.trim().to_ascii_lowercase().as_str() {
+                "claude" => {
+                    base_args.push("-p".to_string());
+                    base_args.push(prompt.clone());
+                }
+                "codex" => {
+                    base_args.push("exec".to_string());
+                    base_args.push(prompt.clone());
+                }
+                _ => {
+                    base_args.push(prompt.clone());
+                }
+            }
+
+            let mut cmd = std::process::Command::new(&program);
+            cmd.args(&base_args)
+                .current_dir(&cwd)
+                .envs(&prof.env)
+                .env("T0_PROFILE", &prof.name)
+                .env("T0_ACCESS_MODE", access_mode.as_str());
+            scrub_daemon_secret_env(&mut cmd, &self.config);
+
+            let output = match cmd.output() {
+                Ok(out) => out,
+                Err(err) => {
+                    let msg = format!("failed to run headless bot '{name}' ({program}): {err}");
+                    let _ = self
+                        .store
+                        .finish_bot_run(run_id, "failed", None, Some(&msg));
+                    return Err(anyhow!(msg));
+                }
+            };
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+                (true, true) => format!("exit {}", output.status),
+                (false, true) => stdout.trim().to_string(),
+                (true, false) => stderr.trim().to_string(),
+                (false, false) => format!("{}\n{}", stdout.trim(), stderr.trim()),
+            };
+            let summary = truncate_utf8_owned(&combined, 2048);
+            let status = if output.status.success() {
+                "completed"
+            } else {
+                "failed"
+            };
+            self.store
+                .finish_bot_run(run_id, status, None, Some(&summary))?;
+
+            return Ok(json!({
+                "bot_run_id": run_id,
+                "triggered": bot.config.name,
+                "profile": prof.name,
+                "headless": true,
+                "status": status,
+                "summary": summary,
+                "cwd": cwd.to_string_lossy(),
+            }));
+        }
+
+        // Pane mode: spawn into a split pane using LaunchOptions + send single-line prompt
+        let launch_opts = LaunchOptions {
+            access_mode: Some(access_mode),
+            ..Default::default()
+        };
+        let spawn_args = build_profile_spawn_args_with_options(&prof, &launch_opts);
+        let pane_id =
+            match self
+                .backend
+                .split_pane(None, SplitDirection::Right, 50, &cwd, &spawn_args)
+            {
+                Ok(Some(pid)) => pid,
+                Ok(None) => {
+                    let msg = "terminal backend did not return a pane_id for bot";
+                    let _ = self.store.finish_bot_run(run_id, "failed", None, Some(msg));
+                    return Err(anyhow!(msg));
+                }
+                Err(err) => {
+                    let msg = truncate_utf8_owned(&err.to_string(), 1024);
+                    let _ = self
+                        .store
+                        .finish_bot_run(run_id, "failed", None, Some(&msg));
+                    return Err(err);
+                }
+            };
+
+        let line_end = if cfg!(windows) { "\r" } else { "\n" };
+        if let Err(err) = self
+            .backend
+            .send_text(&pane_id, &format!("{prompt}{line_end}"))
+        {
+            let msg = truncate_utf8_owned(&err.to_string(), 1024);
+            let _ = self
+                .store
+                .finish_bot_run(run_id, "failed", Some(&pane_id), Some(&msg));
+            return Err(err);
+        }
+
+        let summary = format!("dispatched to pane #{pane_id}");
+        self.store
+            .finish_bot_run(run_id, "running", Some(&pane_id), Some(&summary))?;
+
+        Ok(json!({
+            "bot_run_id": run_id,
+            "triggered": bot.config.name,
+            "profile": prof.name,
+            "headless": false,
+            "status": "running",
+            "pane_id": pane_id,
+            "cwd": cwd.to_string_lossy(),
+        }))
+    }
+
+    fn has_pending_approval(&self, pane_id: &str) -> bool {
+        self.store
+            .list_pane_states()
+            .unwrap_or_default()
+            .into_iter()
+            .any(|s| s.pane_id == pane_id && s.state == "waiting_approval")
+    }
+}
+
+fn scrub_daemon_secret_env(cmd: &mut std::process::Command, cfg: &T0Config) {
+    for key in [
+        "T0_TELEGRAM_BOT_TOKEN",
+        "T0_NOTIFY_WEBHOOK_URL",
+        "T0_HOST_TOKEN",
+        cfg.telegram.bot_token_env.as_str(),
+        cfg.hooks.notify.webhook_url_env.as_str(),
+    ] {
+        if !key.trim().is_empty() {
+            cmd.env_remove(key);
+        }
+    }
+    for host in cfg.hosts.values() {
+        if !host.token_env.trim().is_empty() {
+            cmd.env_remove(&host.token_env);
+        }
+    }
+}
+
+fn resolve_headless_argv(prof: &ProfileConfig) -> (String, Vec<String>) {
+    let args = &prof.spawn_args;
+    if !args.is_empty() {
+        let first_lower = args[0].to_ascii_lowercase();
+        let is_shell_wrapper = first_lower.contains("pwsh")
+            || first_lower.contains("powershell")
+            || matches!(
+                args[0]
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "sh" | "bash" | "zsh" | "dash"
+            );
+        if !is_shell_wrapper {
+            return (args[0].clone(), args[1..].to_vec());
+        }
+    }
+    let tokens: Vec<String> = prof
+        .shell_command
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    if let Some((prog, rest)) = tokens.split_first() {
+        return (prog.clone(), rest.to_vec());
+    }
+    (prof.provider.clone(), Vec::new())
+}
+
+fn truncate_utf8_owned(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn sanitize_single_line(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn resolve_safe_dir(raw_opt: Option<&str>, label: &str) -> Result<PathBuf> {
@@ -156,16 +510,25 @@ impl DaemonBridge for FullDaemonBridge {
     }
 
     fn spawn_profile(&self, profile: &str, workdir: Option<&str>) -> Result<Value> {
-        let prof = self
-            .config
-            .profiles
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(profile) || p.key == profile)
-            .ok_or_else(|| anyhow!("unknown profile '{profile}'"))?;
+        self.spawn_profile_with_options(profile, workdir, None, None)
+    }
 
+    fn spawn_profile_with_options(
+        &self,
+        profile: &str,
+        workdir: Option<&str>,
+        access_mode: Option<AccessMode>,
+        model: Option<&str>,
+    ) -> Result<Value> {
+        let prof = self.resolve_profile(profile)?;
         let cwd = resolve_safe_dir(workdir, "workdir")?;
-
-        let spawn_args = t0_terminal::launch::build_profile_spawn_args(prof);
+        let effective_mode = access_mode.unwrap_or(prof.access_mode);
+        let opts = LaunchOptions {
+            access_mode: Some(effective_mode),
+            model: model.map(str::to_string),
+            ..Default::default()
+        };
+        let spawn_args = build_profile_spawn_args_with_options(&prof, &opts);
         let pane_id =
             self.backend
                 .split_pane(None, SplitDirection::Right, 50, &cwd, &spawn_args)?;
@@ -173,9 +536,32 @@ impl DaemonBridge for FullDaemonBridge {
         Ok(json!({
             "profile": prof.name,
             "provider": prof.provider,
+            "access_mode": effective_mode.as_str(),
             "cwd": cwd.to_string_lossy(),
             "pane_id": pane_id,
         }))
+    }
+
+    fn deny_pane_with_reason(&self, pane_id: &str, reason: Option<&str>) -> Result<()> {
+        let seq = self.approval_seq_for_pane(pane_id, false);
+        self.send_pane_text(pane_id, seq)?;
+        if let Some(r) = reason {
+            let clean = sanitize_single_line(r.trim());
+            if !clean.is_empty() {
+                let line_end = if cfg!(windows) { "\r" } else { "\n" };
+                let _ = self.send_pane_text(pane_id, &format!("Reason: {clean}{line_end}"));
+            }
+        }
+        let _ = self.store.upsert_pane_state(
+            pane_id,
+            None,
+            None,
+            None,
+            "idle",
+            reason.map(str::trim).filter(|s| !s.is_empty()),
+            None,
+        );
+        Ok(())
     }
 
     fn get_chat(&self, pane_id: &str) -> Result<Value> {
@@ -317,15 +703,22 @@ impl DaemonBridge for FullDaemonBridge {
         repo: Option<&str>,
         worktree: bool,
     ) -> Result<Value> {
-        let prof = self
-            .config
-            .profiles
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(profile) || p.key == profile)
-            .ok_or_else(|| anyhow!("unknown profile '{profile}'"))?
-            .clone();
+        self.spawn_orch_worker_with_options(task_id, profile, repo, worktree, None, None, None)
+    }
+
+    fn spawn_orch_worker_with_options(
+        &self,
+        task_id: &str,
+        profile: &str,
+        repo: Option<&str>,
+        worktree: bool,
+        access_mode: Option<AccessMode>,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<Value> {
+        let prof = self.resolve_profile(profile)?;
         let repo_root = resolve_safe_dir(repo, "repo")?;
-        let res = t0_orch::OrchEngine::new(&self.store, self.backend.as_ref()).spawn_worker(
+        let res = OrchEngine::new(&self.store, self.backend.as_ref()).spawn_worker(
             &t0_orch::SpawnWorkerRequest {
                 task_id: task_id.to_string(),
                 profile: prof,
@@ -333,9 +726,211 @@ impl DaemonBridge for FullDaemonBridge {
                 use_worktree: worktree,
                 lease_secs: 1800,
                 split_dir: Some(SplitDirection::Right),
+                access_mode,
+                model: model.map(str::to_string),
+                effort: effort.map(str::to_string),
+                parent_dispatch_id: None,
             },
         )?;
         Ok(serde_json::to_value(res)?)
+    }
+
+    fn spawn_orch_worker_capped(
+        &self,
+        task_id: &str,
+        profile: &str,
+        repo: Option<&str>,
+        worktree: bool,
+        access_mode: Option<AccessMode>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        ceiling: AccessMode,
+    ) -> Result<Value> {
+        let prof = self.resolve_profile(profile)?;
+        let desired = access_mode.unwrap_or(prof.access_mode);
+        let effective = desired.cap(ceiling);
+        if effective != desired {
+            return Err(anyhow!(
+                "access denied: profile '{}' access mode '{}' exceeds MCP ceiling '{}'",
+                prof.name,
+                desired,
+                ceiling
+            ));
+        }
+        self.spawn_orch_worker_with_options(
+            task_id,
+            profile,
+            repo,
+            worktree,
+            Some(effective),
+            model,
+            effort,
+        )
+    }
+
+    fn get_orch_diff(&self, dispatch_id: &str) -> Result<Value> {
+        t0_orch::validate_safe_identifier(dispatch_id)?;
+        let Some(dispatch) = self.store.get_dispatch(dispatch_id)? else {
+            return Err(anyhow!("dispatch '{dispatch_id}' not found"));
+        };
+        let comments = self.store.list_review_comments(dispatch_id)?;
+        if let Some(ref wt_path) = dispatch.worktree_path {
+            let diff = t0_orch::diff_worktree(Path::new(wt_path), 64 * 1024)?;
+            Ok(json!({
+                "dispatch_id": dispatch_id,
+                "worktree_path": wt_path,
+                "branch": dispatch.branch,
+                "status_short": diff.status_short,
+                "diff": diff.diff,
+                "truncated": diff.truncated,
+                "comments": comments,
+            }))
+        } else {
+            Ok(json!({
+                "dispatch_id": dispatch_id,
+                "worktree_path": null,
+                "branch": dispatch.branch,
+                "status_short": "",
+                "diff": "",
+                "truncated": false,
+                "comments": comments,
+            }))
+        }
+    }
+
+    fn comment_orch_dispatch(
+        &self,
+        dispatch_id: &str,
+        file_path: &str,
+        line_num: Option<i64>,
+        severity: &str,
+        body: &str,
+        send_to_pane: bool,
+    ) -> Result<Value> {
+        let (record, delivered) = OrchEngine::new(&self.store, self.backend.as_ref())
+            .comment_dispatch_with_delivery(
+                dispatch_id,
+                file_path,
+                line_num,
+                severity,
+                body,
+                send_to_pane,
+            )?;
+        Ok(json!({
+            "ok": true,
+            "comment": record,
+            "delivered": delivered,
+        }))
+    }
+
+    fn stop_orch_worker(&self, dispatch_id: &str) -> Result<Value> {
+        OrchEngine::new(&self.store, self.backend.as_ref()).worker_stop(dispatch_id)?;
+        Ok(json!({
+            "ok": true,
+            "dispatch_id": dispatch_id,
+            "status": "stopped"
+        }))
+    }
+
+    fn fanout_orch(
+        &self,
+        run_id: &str,
+        profile: &str,
+        repo: Option<&str>,
+        worktree: bool,
+        max_workers: usize,
+        access_mode: Option<AccessMode>,
+    ) -> Result<Value> {
+        let prof = self.resolve_profile(profile)?;
+        let repo_root = resolve_safe_dir(repo, "repo")?;
+        let spawned = OrchEngine::new(&self.store, self.backend.as_ref()).fanout_ready(
+            run_id,
+            &prof,
+            &repo_root,
+            worktree,
+            max_workers,
+            access_mode,
+            None,
+            None,
+            1800,
+        )?;
+        Ok(json!({ "spawned": spawned }))
+    }
+
+    fn create_orch_task(
+        &self,
+        id: &str,
+        run_id: &str,
+        name: &str,
+        spec: &str,
+        deps: &[String],
+        parent_task_id: Option<&str>,
+    ) -> Result<Value> {
+        let task = OrchEngine::new(&self.store, self.backend.as_ref()).add_task_extended(
+            id,
+            run_id,
+            name,
+            spec,
+            deps,
+            parent_task_id,
+            None,
+            None,
+            None,
+        )?;
+        Ok(serde_json::to_value(task)?)
+    }
+
+    fn settle_orch_done(
+        &self,
+        task_id: &str,
+        dispatch_id: &str,
+        ok: bool,
+        summary: &str,
+    ) -> Result<Value> {
+        let promoted = OrchEngine::new(&self.store, self.backend.as_ref()).done(
+            task_id,
+            dispatch_id,
+            ok,
+            summary,
+        )?;
+        Ok(json!({
+            "settled": task_id,
+            "ok": ok,
+            "promoted": promoted,
+        }))
+    }
+
+    fn post_orch_ask(
+        &self,
+        run_id: &str,
+        task_id: Option<&str>,
+        question: &str,
+        options: Option<&[String]>,
+    ) -> Result<Value> {
+        let message_id = OrchEngine::new(&self.store, self.backend.as_ref())
+            .ask(run_id, task_id, question, options)?;
+        Ok(json!({ "message_id": message_id }))
+    }
+
+    fn worker_read(&self, dispatch_id: &str, lines: Option<i32>) -> Result<String> {
+        OrchEngine::new(&self.store, self.backend.as_ref()).worker_read(dispatch_id, lines)
+    }
+
+    fn list_hosts(&self) -> Result<Value> {
+        let hosts: Vec<Value> = self
+            .config
+            .hosts
+            .iter()
+            .map(|(name, h)| {
+                json!({
+                    "name": name,
+                    "url": h.url,
+                    "token_env": h.token_env,
+                    "ssh": h.ssh,
+                })
+            })
+            .collect();
+        Ok(json!({ "hosts": hosts }))
     }
 
     fn get_bots(&self) -> Result<Value> {
@@ -349,6 +944,8 @@ impl DaemonBridge for FullDaemonBridge {
                     "profile": b.config.profile,
                     "schedule": b.config.schedule,
                     "enabled": b.config.enabled,
+                    "headless": b.config.headless,
+                    "access_mode": b.config.access_mode,
                     "next_run": b
                         .next_run(chrono::Utc::now())
                         .ok()
@@ -357,25 +954,20 @@ impl DaemonBridge for FullDaemonBridge {
                 })
             })
             .collect();
+        let runs = self.store.list_bot_runs(None, 20).unwrap_or_default();
         Ok(json!({
             "bots": items,
+            "runs": runs,
             "asks": [],
         }))
     }
 
     fn trigger_bot(&self, name: &str) -> Result<Value> {
-        validate_bot_name(name)?;
-        let dir = default_bots_dir();
-        let bots = discover_bots(&dir)?;
-        let bot = bots
-            .into_iter()
-            .find(|b| b.config.name == name)
-            .ok_or_else(|| anyhow!("bot '{name}' not found"))?;
-        Ok(json!({
-            "triggered": bot.config.name,
-            "profile": bot.config.profile,
-            "cwd": bot.resolved_cwd().to_string_lossy(),
-        }))
+        self.execute_bot(name, "manual", None, None)
+    }
+
+    fn trigger_bot_capped(&self, name: &str, ceiling: AccessMode) -> Result<Value> {
+        self.execute_bot_capped(name, "manual", None, None, Some(ceiling))
     }
 
     fn ingest_hook(&self, payload: Value) -> Result<()> {
@@ -463,14 +1055,18 @@ pub fn run_daemon(
         None
     };
 
-    let bridge = Arc::new(FullDaemonBridge::new(backend, store, cfg));
-    let state = Arc::new(ServerState::new(bridge, token));
+    let bridge = Arc::new(FullDaemonBridge::new(backend, store, cfg.clone()));
+    let state = Arc::new(ServerState::new(bridge.clone(), token));
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
 
     rt.block_on(async move {
+        spawn_bot_scheduler(bridge.clone(), state.events_tx.clone());
+        spawn_telegram_poller(&cfg, bridge.clone(), state.events_tx.clone());
+        spawn_webhook_notifier(&cfg, state.events_tx.clone());
+
         if primary_addr == local_addr {
             println!("t0 daemon listening on http://{local_addr} (loopback only)");
             if print_qr {
@@ -512,12 +1108,439 @@ pub fn run_daemon(
     })
 }
 
+fn bot_matches_current_minute(bot: &BotPersona, now: chrono::DateTime<chrono::Utc>) -> bool {
+    if !bot.config.enabled || bot.config.schedule.is_none() {
+        return false;
+    }
+    let slot = now.format("%Y-%m-%dT%H:%M").to_string();
+    let before_minute = now - chrono::Duration::seconds(now.timestamp().rem_euclid(60) + 1);
+    match bot.next_run(before_minute) {
+        Ok(Some(next)) => next.format("%Y-%m-%dT%H:%M").to_string() == slot,
+        _ => false,
+    }
+}
+
+fn spawn_bot_scheduler(
+    bridge: Arc<FullDaemonBridge>,
+    events_tx: tokio::sync::broadcast::Sender<Value>,
+) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            ticker.tick().await;
+            let due_bots = tokio::task::spawn_blocking(|| {
+                let bots = discover_bots(&default_bots_dir()).unwrap_or_default();
+                let now = chrono::Utc::now();
+                let slot = now.format("%Y-%m-%dT%H:%M").to_string();
+                bots.into_iter()
+                    .filter(|bot| bot_matches_current_minute(bot, now))
+                    .map(|bot| (bot.config.name, slot.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+
+            for (bot_name, slot) in due_bots {
+                let bridge_ref = bridge.clone();
+                let events_tx_ref = events_tx.clone();
+                tokio::spawn(async move {
+                    let name_for_evt = bot_name.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        bridge_ref.execute_bot(&bot_name, "cron", Some(&slot), None)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(val)) => {
+                            if !val.get("skipped").and_then(Value::as_bool).unwrap_or(false) {
+                                let _ = events_tx_ref.send(json!({
+                                    "type": "bots",
+                                    "triggered": [name_for_evt],
+                                }));
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            eprintln!("t0 bot scheduler error for '{name_for_evt}': {err}");
+                        }
+                        Err(err) => {
+                            eprintln!("t0 bot scheduler task error for '{name_for_evt}': {err}");
+                        }
+                    }
+                });
+            }
+        }
+    });
+}
+
+fn is_private_dm_authorized(allowed: &[i64], sender_id: i64, chat_id: i64) -> bool {
+    authorize_sender(allowed, sender_id) && chat_id == sender_id
+}
+
+fn spawn_telegram_poller(
+    cfg: &T0Config,
+    bridge: Arc<FullDaemonBridge>,
+    events_tx: tokio::sync::broadcast::Sender<Value>,
+) {
+    if !cfg.telegram.enabled {
+        return;
+    }
+    let token = match std::env::var(&cfg.telegram.bot_token_env) {
+        Ok(val) if !val.trim().is_empty() => val,
+        _ => {
+            eprintln!(
+                "t0 telegram: enabled = true, but env '{}' is unset or empty; Telegram poller disabled.",
+                cfg.telegram.bot_token_env
+            );
+            return;
+        }
+    };
+    let tg_cfg = TelegramConfig {
+        enabled: cfg.telegram.enabled,
+        bot_token_env: cfg.telegram.bot_token_env.clone(),
+        allowed_user_ids: cfg.telegram.allowed_user_ids.clone(),
+    };
+    let allowed = tg_cfg.allowed_user_ids.clone();
+    let mut tg = match TelegramBridge::new(tg_cfg, token) {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("t0 telegram: failed to initialize bridge: {err}");
+            return;
+        }
+    };
+    let mut events_rx = events_tx.subscribe();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                res = tg.get_updates(25) => {
+                    match res {
+                        Ok(updates) => {
+                            for upd in updates {
+                                if let Some(msg) = upd.message {
+                                    let sender_id = msg.from.as_ref().map(|u| u.id).unwrap_or(0);
+                                    if !authorize_sender(&allowed, sender_id) {
+                                        continue;
+                                    }
+                                    if !is_private_dm_authorized(&allowed, sender_id, msg.chat.id) {
+                                        eprintln!(
+                                            "t0 telegram: ignoring non-private chat {} from sender {}",
+                                            msg.chat.id, sender_id
+                                        );
+                                        continue;
+                                    }
+                                    if let Some(ref text) = msg.text
+                                        && text.trim_start().starts_with('/')
+                                    {
+                                        let reply = handle_telegram_text(&bridge, text).await;
+                                        if let Err(err) = tg.send_message(msg.chat.id, &reply, None).await {
+                                            eprintln!("t0 telegram send_message error: {err}");
+                                        }
+                                    }
+                                }
+                                if let Some(cq) = upd.callback_query {
+                                    if !authorize_sender(&allowed, cq.from.id) {
+                                        continue;
+                                    }
+                                    if let Some(ref m) = cq.message
+                                        && !is_private_dm_authorized(&allowed, cq.from.id, m.chat.id)
+                                    {
+                                        eprintln!(
+                                            "t0 telegram: ignoring callback in non-private chat {} from sender {}",
+                                            m.chat.id, cq.from.id
+                                        );
+                                        let _ = tg
+                                            .answer_callback_query(&cq.id, Some("Private DM only."))
+                                            .await;
+                                        continue;
+                                    }
+                                    let ack = if let Some(ref data) = cq.data {
+                                        let (toast, extra_msg) = handle_telegram_callback(&bridge, data).await;
+                                        if let (Some(body), Some(m)) = (extra_msg, cq.message.as_ref()) {
+                                            let _ = tg.send_message(m.chat.id, &body, None).await;
+                                        }
+                                        toast
+                                    } else {
+                                        "No callback payload".to_string()
+                                    };
+                                    let _ = tg.answer_callback_query(&cq.id, Some(&ack)).await;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("t0 telegram getUpdates error: {err}");
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                }
+                evt = events_rx.recv() => {
+                    if let Ok(val) = evt
+                        && let Some((pane_id, summary)) = extract_waiting_approval(&val)
+                    {
+                        for &uid in &allowed {
+                            if let Err(err) = tg.send_approval_prompt(uid, &pane_id, &summary).await {
+                                eprintln!("t0 telegram approval prompt error: {err}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn handle_telegram_text(bridge: &Arc<FullDaemonBridge>, text: &str) -> String {
+    let cmd = match parse_telegram_command(text) {
+        Ok(c) => c,
+        Err(err) => return format!("Error: {err}"),
+    };
+    let b = bridge.clone();
+    tokio::task::spawn_blocking(move || execute_telegram_command(&b, cmd))
+        .await
+        .unwrap_or_else(|e| format!("Internal error: {e}"))
+}
+
+async fn handle_telegram_callback(
+    bridge: &Arc<FullDaemonBridge>,
+    data: &str,
+) -> (String, Option<String>) {
+    let cmd = match parse_callback_data(data) {
+        Ok(c) => c,
+        Err(err) => return (format!("Invalid action: {err}"), None),
+    };
+    let is_tail = matches!(cmd, TelegramCommand::Tail { .. });
+    let b = bridge.clone();
+    let res = tokio::task::spawn_blocking(move || execute_telegram_command(&b, cmd))
+        .await
+        .unwrap_or_else(|e| format!("Internal error: {e}"));
+    if is_tail {
+        ("Fetched pane tail".to_string(), Some(res))
+    } else {
+        (res, None)
+    }
+}
+
+fn execute_telegram_command(bridge: &FullDaemonBridge, cmd: TelegramCommand) -> String {
+    match cmd {
+        TelegramCommand::Agents => match bridge.list_panes() {
+            Ok(panes) if panes.is_empty() => "No panes running.".to_string(),
+            Ok(panes) => panes
+                .iter()
+                .map(|p| {
+                    format!(
+                        "#{} [{}] {} ({})",
+                        p["pane_id"].as_str().unwrap_or("?"),
+                        p["status"].as_str().unwrap_or("?"),
+                        p["title"].as_str().unwrap_or(""),
+                        p["project"].as_str().unwrap_or("~")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Err(err) => format!("Error listing panes: {err}"),
+        },
+        TelegramCommand::Usage => match bridge.get_usage() {
+            Ok(u) => {
+                let files = u["summary"]["files_scanned"].as_u64().unwrap_or(0);
+                let in_tok = u["summary"]["input_tokens"].as_u64().unwrap_or(0);
+                let out_tok = u["summary"]["output_tokens"].as_u64().unwrap_or(0);
+                let mut lines = vec![format!("Usage: files={files} in={in_tok} out={out_tok}")];
+                if let Some(arr) = u["profiles"].as_array() {
+                    for q in arr {
+                        lines.push(format!(
+                            "  {} {}: {:.1}%",
+                            q["profile"].as_str().unwrap_or("?"),
+                            q["window_name"].as_str().unwrap_or("?"),
+                            q["used_percent"].as_f64().unwrap_or(0.0)
+                        ));
+                    }
+                }
+                lines.join("\n")
+            }
+            Err(err) => format!("Error reading usage: {err}"),
+        },
+        TelegramCommand::Tail { pane_id } => {
+            match bridge.get_pane_text(&pane_id, Some(40), false) {
+                Ok(text) => truncate_utf8_owned(text.trim(), 3800),
+                Err(err) => format!("Error reading #{pane_id}: {err}"),
+            }
+        }
+        TelegramCommand::Send { pane_id, text } => {
+            let line_end = if cfg!(windows) { "\r" } else { "\n" };
+            match bridge.send_pane_text(&pane_id, &format!("{text}{line_end}")) {
+                Ok(()) => format!("Sent to #{pane_id}."),
+                Err(err) => format!("Error sending to #{pane_id}: {err}"),
+            }
+        }
+        TelegramCommand::Approve { pane_id } => {
+            if !bridge.has_pending_approval(&pane_id) {
+                return format!("No pending approval on pane #{pane_id}.");
+            }
+            match bridge.approve_pane(&pane_id, true) {
+                Ok(()) => format!("Approved #{pane_id}."),
+                Err(err) => format!("Error approving #{pane_id}: {err}"),
+            }
+        }
+        TelegramCommand::Deny { pane_id } => {
+            if !bridge.has_pending_approval(&pane_id) {
+                return format!("No pending approval on pane #{pane_id}.");
+            }
+            match bridge.approve_pane(&pane_id, false) {
+                Ok(()) => format!("Denied #{pane_id}."),
+                Err(err) => format!("Error denying #{pane_id}: {err}"),
+            }
+        }
+        TelegramCommand::Spawn { profile, dir } => {
+            match bridge.spawn_profile(&profile, Some(&dir)) {
+                Ok(val) => format!(
+                    "Spawned {} in pane #{}",
+                    val["profile"].as_str().unwrap_or(&profile),
+                    val["pane_id"].as_str().unwrap_or("?")
+                ),
+                Err(err) => format!("Error spawning {profile}: {err}"),
+            }
+        }
+        TelegramCommand::Bot { name, message } => {
+            match bridge.execute_bot(&name, "telegram", None, Some(&message)) {
+                Ok(val) => format!(
+                    "Bot '{name}': {}",
+                    truncate_utf8_owned(&val.to_string(), 1500)
+                ),
+                Err(err) => format!("Error running bot '{name}': {err}"),
+            }
+        }
+    }
+}
+
+fn extract_waiting_approval(evt: &Value) -> Option<(String, String)> {
+    if evt.get("type").and_then(Value::as_str) != Some("hook") {
+        return None;
+    }
+    let payload = evt.get("event")?;
+    if let Ok(env) = serde_json::from_value::<HookEnvelope>(payload.clone()) {
+        if env.state == t0_agents::AgentState::WaitingApproval {
+            let pid = env.pane_id?;
+            let reason = env
+                .reason
+                .unwrap_or_else(|| "Agent is waiting for approval".to_string());
+            let msg = format!("Pane #{pid} needs approval: {reason}");
+            return Some((pid, msg));
+        }
+        return None;
+    }
+    let provider = payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let (state, reason) = normalize_hook_event(provider, payload);
+    if state == t0_agents::AgentState::WaitingApproval {
+        let pid = payload.get("pane_id").and_then(Value::as_str)?.to_string();
+        let why = reason.unwrap_or_else(|| "Agent is waiting for approval".to_string());
+        return Some((pid.clone(), format!("Pane #{pid} needs approval: {why}")));
+    }
+    None
+}
+
+fn spawn_webhook_notifier(cfg: &T0Config, events_tx: tokio::sync::broadcast::Sender<Value>) {
+    if !cfg.hooks.notify.enabled {
+        return;
+    }
+    let url = match std::env::var(&cfg.hooks.notify.webhook_url_env) {
+        Ok(val) if !val.trim().is_empty() => val.trim().to_string(),
+        _ => {
+            eprintln!(
+                "t0 notify: hooks.notify.enabled = true, but env '{}' is unset; webhook notifier disabled.",
+                cfg.hooks.notify.webhook_url_env
+            );
+            return;
+        }
+    };
+    if let Err(err) = validate_webhook_url(&url) {
+        eprintln!(
+            "t0 notify: invalid webhook URL in '{}': {err}",
+            cfg.hooks.notify.webhook_url_env
+        );
+        return;
+    }
+    let subscribed: Vec<String> = if cfg.hooks.notify.events.is_empty() {
+        vec![
+            "waiting_approval".to_string(),
+            "ask".to_string(),
+            "done".to_string(),
+            "failed".to_string(),
+        ]
+    } else {
+        cfg.hooks.notify.events.clone()
+    };
+    let mut rx = events_tx.subscribe();
+
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(evt) => {
+                    if let Some((kind, title, body)) = classify_notify_event(&evt)
+                        && subscribed.iter().any(|e| e.eq_ignore_ascii_case(kind))
+                        && let Err(err) = send_webhook_notification(&url, &title, &body).await
+                    {
+                        eprintln!("t0 notify webhook error: {err}");
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+fn classify_notify_event(evt: &Value) -> Option<(&'static str, String, String)> {
+    let evt_type = evt.get("type").and_then(Value::as_str)?;
+    match evt_type {
+        "hook" => {
+            let payload = evt.get("event")?;
+            let (state, reason) =
+                if let Ok(env) = serde_json::from_value::<HookEnvelope>(payload.clone()) {
+                    (env.state, env.reason)
+                } else {
+                    let provider = payload
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    normalize_hook_event(provider, payload)
+                };
+            let kind = match state {
+                t0_agents::AgentState::WaitingApproval => "waiting_approval",
+                t0_agents::AgentState::WaitingQuestion => "ask",
+                t0_agents::AgentState::Done => "done",
+                t0_agents::AgentState::Error => "failed",
+                _ => return None,
+            };
+            let pid = payload
+                .get("pane_id")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let title = format!("[t0] Pane #{pid}: {kind}");
+            let body = reason.unwrap_or_else(|| "Agent state transition".to_string());
+            Some((kind, title, body))
+        }
+        "orch" => {
+            let kind = match evt.get("kind").and_then(Value::as_str) {
+                Some("ask") => "ask",
+                Some("done") => "done",
+                Some("failed") => "failed",
+                _ => return None,
+            };
+            let title = format!("[t0] Orchestration: {kind}");
+            let body = evt.to_string();
+            Some((kind, title, body))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
-    use t0_core::{GeneralConfig, HooksConfig, ProfileConfig, ServerConfig};
+    use t0_core::{GeneralConfig, HooksConfig, ProfileConfig, ServerConfig, TelegramSection};
     use t0_terminal::{Capabilities, PaneInfo};
 
     #[derive(Default)]
@@ -600,6 +1623,8 @@ mod tests {
             general: GeneralConfig::default(),
             server: ServerConfig::default(),
             hooks: HooksConfig::default(),
+            telegram: TelegramSection::default(),
+            hosts: BTreeMap::new(),
             profiles: vec![ProfileConfig {
                 key: "1".into(),
                 group: "CLAUDE".into(),
@@ -609,6 +1634,7 @@ mod tests {
                 spawn_args: vec!["claude".into()],
                 home: Some(home_dir.to_string_lossy().to_string()),
                 env,
+                access_mode: AccessMode::default(),
             }],
             shells: Vec::new(),
         }
@@ -806,6 +1832,7 @@ mod tests {
             spawn_args: vec!["codex".into()],
             home: Some(temp.to_string_lossy().to_string()),
             env: codex_env,
+            access_mode: AccessMode::default(),
         });
 
         let store = Arc::new(Store::open_in_memory().unwrap());
@@ -883,5 +1910,240 @@ mod tests {
         assert_eq!(gates[0]["resolution"], "approve");
 
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn execute_bot_slot_dedup_precheck_skip_and_pane_dispatch() {
+        let temp = std::env::temp_dir().join(format!("t0-daemon-bot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let bots_dir = temp.join("bots");
+        let work_dir = temp.join("repo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let bot_dir = t0_bots::init_sample_bot(&bots_dir, "watcher", "claude-work").unwrap();
+        let bot_toml = format!(
+            "name = \"watcher\"\nprofile = \"claude-work\"\ncwd = \"{}\"\nschedule = \"0 */5 * * * *\"\nenabled = true\nheartbeat_only = true\naccess_mode = \"read_only\"\n",
+            work_dir.to_string_lossy().replace('\\', "\\\\")
+        );
+        std::fs::write(bot_dir.join("bot.toml"), bot_toml).unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let backend = Arc::new(MockBackend::default());
+        let bridge = FullDaemonBridge::new(backend.clone(), store.clone(), test_config(&temp));
+
+        // 1. First cron slot claim succeeds and dispatches to a pane
+        let first = bridge
+            .execute_bot_in_dir(
+                &bots_dir,
+                "watcher",
+                "cron",
+                Some("2026-12-28T11:30"),
+                Some("check CI"),
+            )
+            .unwrap();
+        assert_eq!(first["status"], "running");
+        assert_eq!(first["pane_id"], "11");
+
+        // 2. Duplicate cron slot MUST be skipped atomically
+        let dup = bridge
+            .execute_bot_in_dir(&bots_dir, "watcher", "cron", Some("2026-12-28T11:30"), None)
+            .unwrap();
+        assert_eq!(dup["skipped"], true);
+        assert_eq!(dup["reason"], "slot already claimed");
+
+        // 3. Precheck returning empty output skips cleanly without spawning a pane
+        let skip_dir = t0_bots::init_sample_bot(&bots_dir, "quiet-bot", "claude-work").unwrap();
+        let skip_toml = format!(
+            "name = \"quiet-bot\"\nprofile = \"claude-work\"\ncwd = \"{}\"\nenabled = true\nprecheck_cmd = \"echo \"\n",
+            work_dir.to_string_lossy().replace('\\', "\\\\")
+        );
+        std::fs::write(skip_dir.join("bot.toml"), skip_toml).unwrap();
+        let skipped = bridge
+            .execute_bot_in_dir(&bots_dir, "quiet-bot", "manual", None, None)
+            .unwrap();
+        assert_eq!(skipped["skipped"], true);
+        assert_eq!(skipped["status"], "skipped");
+
+        let runs = store.list_bot_runs(None, 10).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(backend.spawned.lock().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn mcp_ceiling_rejects_full_access_profile_and_bot_before_precheck() {
+        let temp = std::env::temp_dir().join(format!("t0-daemon-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let bots_dir = temp.join("bots");
+        let work_dir = temp.join("repo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let mut cfg = test_config(&temp);
+        cfg.profiles.push(ProfileConfig {
+            key: "2".into(),
+            group: "CODEX".into(),
+            name: "codex-yolo".into(),
+            provider: "codex".into(),
+            shell_command: "codex".into(),
+            spawn_args: vec!["codex".into()],
+            home: Some(temp.to_string_lossy().to_string()),
+            env: BTreeMap::new(),
+            access_mode: AccessMode::FullAccess,
+        });
+
+        let marker = temp.join("precheck-ran.txt");
+        let bot_dir = t0_bots::init_sample_bot(&bots_dir, "yolo-bot", "claude-work").unwrap();
+        let precheck_cmd = format!("echo ran > \"{}\" && echo dirty", marker.to_string_lossy());
+        let bot_toml = format!(
+            "name = \"yolo-bot\"\nprofile = \"claude-work\"\ncwd = \"{}\"\nenabled = true\naccess_mode = \"full_access\"\nprecheck_cmd = '{}'\n",
+            work_dir.to_string_lossy().replace('\\', "\\\\"),
+            precheck_cmd
+        );
+        std::fs::write(bot_dir.join("bot.toml"), bot_toml).unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let backend = Arc::new(MockBackend::default());
+        let bridge = FullDaemonBridge::new(backend.clone(), store.clone(), cfg);
+
+        let engine = t0_orch::OrchEngine::new(&store, backend.as_ref());
+        engine.create_run("r1", "Run", "Obj").unwrap();
+        engine.add_task("t1", "r1", "Task", "Spec", &[]).unwrap();
+
+        // Supervised MCP session cannot launch a FullAccess profile.
+        let spawn_err = bridge
+            .spawn_orch_worker_capped(
+                "t1",
+                "codex-yolo",
+                Some(&work_dir.to_string_lossy()),
+                false,
+                None,
+                None,
+                None,
+                AccessMode::Supervised,
+            )
+            .unwrap_err();
+        assert!(spawn_err.to_string().contains("exceeds MCP ceiling"));
+        assert!(backend.spawned.lock().unwrap().is_empty());
+
+        // Supervised MCP session cannot launch a FullAccess bot (and precheck MUST NOT run).
+        let bot_err = bridge
+            .execute_bot_in_dir_capped(
+                &bots_dir,
+                "yolo-bot",
+                "manual",
+                None,
+                None,
+                Some(AccessMode::Supervised),
+            )
+            .unwrap_err();
+        assert!(
+            bot_err.to_string().contains("exceeds MCP ceiling"),
+            "unexpected error: {bot_err}"
+        );
+        assert!(!marker.exists());
+        assert!(store.list_bot_runs(None, 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn telegram_private_dm_and_pending_approval_checks() {
+        let allowed = [12345_i64];
+        assert!(is_private_dm_authorized(&allowed, 12345, 12345));
+        assert!(!is_private_dm_authorized(&allowed, 12345, -100999));
+        assert!(!is_private_dm_authorized(&allowed, 99999, 99999));
+
+        let temp = std::env::temp_dir().join(format!("t0-daemon-tg-{}", std::process::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let backend = Arc::new(MockBackend::default());
+        let bridge = FullDaemonBridge::new(backend, store.clone(), test_config(&temp));
+
+        // Pane not in waiting_approval -> refused cleanly.
+        let idle_resp = execute_telegram_command(
+            &bridge,
+            TelegramCommand::Approve {
+                pane_id: "42".into(),
+            },
+        );
+        assert_eq!(idle_resp, "No pending approval on pane #42.");
+
+        store
+            .upsert_pane_state(
+                "42",
+                Some("claude-work"),
+                Some("claude"),
+                None,
+                "working",
+                None,
+                None,
+            )
+            .unwrap();
+        let working_resp = execute_telegram_command(
+            &bridge,
+            TelegramCommand::Deny {
+                pane_id: "42".into(),
+            },
+        );
+        assert_eq!(working_resp, "No pending approval on pane #42.");
+
+        // Pane in waiting_approval -> allowed.
+        store
+            .upsert_pane_state(
+                "42",
+                Some("claude-work"),
+                Some("claude"),
+                None,
+                "waiting_approval",
+                Some("Run command?"),
+                None,
+            )
+            .unwrap();
+        let ok_resp = execute_telegram_command(
+            &bridge,
+            TelegramCommand::Approve {
+                pane_id: "42".into(),
+            },
+        );
+        assert_eq!(ok_resp, "Approved #42.");
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn headless_bot_env_scrubbing_removes_daemon_secrets() {
+        let mut cfg = test_config(Path::new("."));
+        cfg.telegram.bot_token_env = "CUSTOM_TG_ENV".into();
+        cfg.hooks.notify.webhook_url_env = "CUSTOM_WH_ENV".into();
+        cfg.hosts.insert(
+            "box".into(),
+            t0_core::HostConfig {
+                url: "http://127.0.0.1:7420".into(),
+                token_env: "CUSTOM_HOST_ENV".into(),
+                ssh: None,
+            },
+        );
+
+        let mut cmd = std::process::Command::new("echo");
+        scrub_daemon_secret_env(&mut cmd, &cfg);
+        let removed: Vec<String> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().to_string())
+            .collect();
+        for expected in [
+            "T0_TELEGRAM_BOT_TOKEN",
+            "T0_NOTIFY_WEBHOOK_URL",
+            "T0_HOST_TOKEN",
+            "CUSTOM_TG_ENV",
+            "CUSTOM_WH_ENV",
+            "CUSTOM_HOST_ENV",
+        ] {
+            assert!(
+                removed.iter().any(|k| k == expected),
+                "expected {expected} to be scrubbed, got {removed:?}"
+            );
+        }
     }
 }

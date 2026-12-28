@@ -1,18 +1,22 @@
+mod browser;
 mod daemon;
+mod host;
+mod mcp_stdio;
 
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use t0_agents::{
     GuardrailLevel, fetch_live_quotas, handle_hook_stdin, install_hooks, read_recent_transcript,
     recommend_next_profile, scan_all_profiles, uninstall_hooks,
 };
 use t0_bots::{default_bots_dir, discover_bots, init_sample_bot};
-use t0_core::{T0Config, expand_tilde, tailscale_ip};
+use t0_core::{AccessMode, T0Config, expand_tilde, tailscale_ip};
 use t0_orch::{OrchEngine, SpawnWorkerRequest};
-use t0_server::{load_or_create_token, pairing_url, render_pairing_qr};
+use t0_server::{DaemonBridge, load_or_create_token, pairing_url, render_pairing_qr};
 use t0_store::{PaneStateRecord, Store};
 use t0_terminal::{PaneInfo, PaneKind, SplitDirection, detect_backend};
 
@@ -26,6 +30,10 @@ struct Cli {
     /// Override path to config.toml (default: ~/.config/t0/config.toml)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+
+    /// Query a federated remote t0 daemon configured in [hosts.<name>]
+    #[arg(long, global = true)]
+    host: Option<String>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -110,6 +118,53 @@ enum Commands {
     },
     /// Print resolved config, adapter capabilities, and Tailscale status
     Info,
+    /// Run an MCP JSON-RPC 2.0 server over stdio
+    Mcp {
+        /// Capability ceiling: read_only | supervised | full_access
+        #[arg(long, default_value = "supervised")]
+        access: String,
+    },
+    /// Manage federated remote t0 hosts
+    Host {
+        #[command(subcommand)]
+        action: HostAction,
+    },
+    /// Inspect web pages with a local headless browser
+    Browser {
+        #[command(subcommand)]
+        action: BrowserAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum HostAction {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Add {
+        name: String,
+        #[arg(long)]
+        url: String,
+        #[arg(long, default_value = "T0_HOST_TOKEN")]
+        token_env: String,
+        #[arg(long)]
+        ssh: Option<String>,
+    },
+    Ping {
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum BrowserAction {
+    Inspect {
+        url: String,
+        #[arg(long)]
+        screenshot: Option<PathBuf>,
+        #[arg(long)]
+        pane: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -144,6 +199,14 @@ enum OrchAction {
         /// Comma-separated task dependency IDs
         #[arg(long, default_value = "")]
         deps: String,
+        #[arg(long)]
+        parent: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        verify_cmd: Option<String>,
+        #[arg(long)]
+        spec_file: Option<String>,
     },
     Tasks {
         #[arg(long)]
@@ -162,6 +225,14 @@ enum OrchAction {
         worktree: bool,
         #[arg(long, default_value_t = 1800)]
         lease_secs: i64,
+        #[arg(long)]
+        access: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long)]
+        parent_dispatch: Option<String>,
     },
     Ask {
         #[arg(long)]
@@ -180,6 +251,104 @@ enum OrchAction {
         id: i64,
         #[arg(long)]
         body: String,
+        #[arg(long)]
+        wake: bool,
+    },
+    Deny {
+        #[arg(long)]
+        pane: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    WorkerRead {
+        #[arg(long)]
+        dispatch: String,
+        #[arg(long)]
+        lines: Option<i32>,
+    },
+    WorkerStop {
+        #[arg(long)]
+        dispatch: String,
+    },
+    WorkerRelease {
+        #[arg(long)]
+        dispatch: String,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
+    },
+    LeaseRenew {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        dispatch: String,
+        #[arg(long, default_value_t = 1800)]
+        lease_secs: i64,
+    },
+    Fanout {
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        worktree: bool,
+        #[arg(long, default_value_t = 4)]
+        max_workers: usize,
+        #[arg(long)]
+        access: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long, default_value_t = 1800)]
+        lease_secs: i64,
+    },
+    ReviewLoop {
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        spec: String,
+        #[arg(long)]
+        spec_file: Option<String>,
+        #[arg(long)]
+        verify_cmd: Option<String>,
+        #[arg(long, default_value_t = 1)]
+        rounds: u32,
+    },
+    Diff {
+        #[arg(long)]
+        dispatch: String,
+        #[arg(long, default_value_t = 65536)]
+        max_bytes: usize,
+    },
+    Comment {
+        #[arg(long)]
+        dispatch: String,
+        #[arg(long)]
+        file: String,
+        #[arg(long)]
+        line: Option<i64>,
+        #[arg(long, default_value = "note")]
+        severity: String,
+        #[arg(long)]
+        body: String,
+        #[arg(long)]
+        send: bool,
+    },
+    Verify {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        workdir: Option<PathBuf>,
+    },
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeAction,
     },
     Done {
         #[arg(long)]
@@ -226,6 +395,22 @@ enum OrchAction {
 }
 
 #[derive(Subcommand)]
+enum WorktreeAction {
+    List {
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Sweep {
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        run: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum BotAction {
     List {
         #[arg(long)]
@@ -235,6 +420,19 @@ enum BotAction {
         name: String,
         #[arg(long, default_value = "codex")]
         profile: String,
+    },
+    Run {
+        name: String,
+        #[arg(long)]
+        message: Option<String>,
+    },
+    Runs {
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -246,6 +444,7 @@ fn open_store(cfg: &T0Config) -> Result<Store> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg_override = cli.config.as_deref();
+    let host_name = cli.host.as_deref();
     match cli.command.unwrap_or(Commands::Ui { workdir: None }) {
         Commands::Init { force } => cmd_init(cfg_override, force),
         Commands::Ui { workdir } => cmd_ui(cfg_override, workdir),
@@ -257,17 +456,20 @@ fn main() -> Result<()> {
             json,
             quotas,
             reset,
-        } => cmd_usage(cfg_override, json, quotas, reset),
+        } => cmd_usage(cfg_override, host_name, json, quotas, reset),
         Commands::Chat {
             profile,
             limit,
             json,
         } => cmd_chat(cfg_override, &profile, limit, json),
-        Commands::Orch { action } => cmd_orch(cfg_override, action),
-        Commands::Bot { action } => cmd_bot(action),
-        Commands::Panes { json } => cmd_panes(cfg_override, json),
+        Commands::Orch { action } => cmd_orch(cfg_override, host_name, action),
+        Commands::Bot { action } => cmd_bot(cfg_override, action),
+        Commands::Panes { json } => cmd_panes(cfg_override, host_name, json),
         Commands::Status { bar } => cmd_status(cfg_override, bar),
         Commands::Info => cmd_info(cfg_override),
+        Commands::Mcp { access } => cmd_mcp(cfg_override, &access),
+        Commands::Host { action } => cmd_host(cfg_override, action),
+        Commands::Browser { action } => cmd_browser(cfg_override, action),
     }
 }
 
@@ -393,11 +595,34 @@ fn cmd_hooks(config_override: Option<&Path>, action: HooksAction) -> Result<()> 
 
 fn cmd_usage(
     config_override: Option<&Path>,
+    host_name: Option<&str>,
     json_out: bool,
     include_quotas: bool,
     reset: bool,
 ) -> Result<()> {
     let (cfg, _) = T0Config::load_or_discover(config_override)?;
+    if let Some(remote) = host_name {
+        let val = host::fetch_remote_json(&cfg, remote, "/api/usage")?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        } else {
+            let files = val["summary"]["files_scanned"].as_u64().unwrap_or(0);
+            let in_tok = val["summary"]["input_tokens"].as_u64().unwrap_or(0);
+            let out_tok = val["summary"]["output_tokens"].as_u64().unwrap_or(0);
+            println!("Host '{remote}' usage: files={files} in={in_tok} out={out_tok}");
+            if let Some(profiles) = val["profiles"].as_array() {
+                for q in profiles {
+                    println!(
+                        "  {:<16} {:<10} {:>5.1}%",
+                        q["profile"].as_str().unwrap_or("?"),
+                        q["window_name"].as_str().unwrap_or("?"),
+                        q["used_percent"].as_f64().unwrap_or(0.0)
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
     let store = open_store(&cfg)?;
     if reset {
         store.reset_usage()?;
@@ -523,8 +748,36 @@ fn cmd_chat(
     Ok(())
 }
 
-fn cmd_orch(config_override: Option<&Path>, action: OrchAction) -> Result<()> {
+fn cmd_orch(
+    config_override: Option<&Path>,
+    host_name: Option<&str>,
+    action: OrchAction,
+) -> Result<()> {
     let (cfg, _) = T0Config::load_or_discover(config_override)?;
+    if let Some(remote) = host_name {
+        if let OrchAction::Runs { json } = action {
+            let val = host::fetch_remote_json(&cfg, remote, "/api/orch")?;
+            let runs = &val["runs"];
+            if json {
+                println!("{}", serde_json::to_string_pretty(runs)?);
+            } else if let Some(arr) = runs.as_array() {
+                for r in arr {
+                    println!(
+                        "{:<12} {:<10} {} — {}",
+                        r["id"].as_str().unwrap_or("?"),
+                        r["status"].as_str().unwrap_or("?"),
+                        r["name"].as_str().unwrap_or(""),
+                        r["objective"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            return Ok(());
+        }
+        anyhow::bail!(
+            "--host is currently supported for `t0 orch runs`, `t0 panes`, and `t0 usage`"
+        );
+    }
+
     let store = open_store(&cfg)?;
     let backend = detect_backend(&cfg.general.terminal);
     let engine = OrchEngine::new(&store, backend.as_ref());
@@ -554,6 +807,10 @@ fn cmd_orch(config_override: Option<&Path>, action: OrchAction) -> Result<()> {
             name,
             spec,
             deps,
+            parent,
+            role,
+            verify_cmd,
+            spec_file,
         } => {
             let dep_vec: Vec<String> = deps
                 .split(',')
@@ -561,7 +818,17 @@ fn cmd_orch(config_override: Option<&Path>, action: OrchAction) -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .map(String::from)
                 .collect();
-            let task = engine.add_task(&id, &run, &name, &spec, &dep_vec)?;
+            let task = engine.add_task_extended(
+                &id,
+                &run,
+                &name,
+                &spec,
+                &dep_vec,
+                parent.as_deref(),
+                role.as_deref(),
+                verify_cmd.as_deref(),
+                spec_file.as_deref(),
+            )?;
             println!("{}", serde_json::to_string_pretty(&task)?);
         }
         OrchAction::Tasks { run, json } => {
@@ -583,6 +850,10 @@ fn cmd_orch(config_override: Option<&Path>, action: OrchAction) -> Result<()> {
             repo,
             worktree,
             lease_secs,
+            access,
+            model,
+            effort,
+            parent_dispatch,
         } => {
             let prof = cfg
                 .profiles
@@ -590,6 +861,7 @@ fn cmd_orch(config_override: Option<&Path>, action: OrchAction) -> Result<()> {
                 .find(|p| p.name.eq_ignore_ascii_case(&profile))
                 .ok_or_else(|| anyhow!("unknown profile '{profile}'"))?
                 .clone();
+            let access_mode = access.as_deref().map(AccessMode::from_str).transpose()?;
             let repo_root = repo
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("."));
@@ -600,6 +872,10 @@ fn cmd_orch(config_override: Option<&Path>, action: OrchAction) -> Result<()> {
                 use_worktree: worktree,
                 lease_secs,
                 split_dir: Some(SplitDirection::Right),
+                access_mode,
+                model,
+                effort,
+                parent_dispatch_id: parent_dispatch,
             })?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
@@ -619,10 +895,213 @@ fn cmd_orch(config_override: Option<&Path>, action: OrchAction) -> Result<()> {
             let id = engine.ask(&run, task.as_deref(), &question, opts.as_deref())?;
             println!("{{\"message_id\":{id}}}");
         }
-        OrchAction::Reply { run, id, body } => {
-            let msg_id = engine.reply(&run, None, id, &body)?;
-            println!("{{\"message_id\":{msg_id}}}");
+        OrchAction::Reply {
+            run,
+            id,
+            body,
+            wake,
+        } => {
+            let (msg_id, woke) = engine.reply_and_wake(&run, None, id, &body, wake)?;
+            println!("{{\"message_id\":{msg_id},\"woke\":{woke}}}");
         }
+        OrchAction::Deny { pane, reason } => {
+            t0_server::validate_safe_id(&pane)?;
+            engine.deny_pane(&pane, reason.as_deref())?;
+            println!(
+                "{}",
+                serde_json::json!({ "ok": true, "pane": pane, "reason": reason })
+            );
+        }
+        OrchAction::WorkerRead { dispatch, lines } => {
+            let text = engine.worker_read(&dispatch, lines)?;
+            print!("{text}");
+        }
+        OrchAction::WorkerStop { dispatch } => {
+            engine.worker_stop(&dispatch)?;
+            println!(
+                "{}",
+                serde_json::json!({ "ok": true, "dispatch": dispatch, "status": "stopped" })
+            );
+        }
+        OrchAction::WorkerRelease {
+            dispatch,
+            repo,
+            force,
+        } => {
+            let repo_root = repo
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            engine.worker_release(&dispatch, &repo_root, force)?;
+            println!(
+                "{}",
+                serde_json::json!({ "ok": true, "dispatch": dispatch, "status": "released" })
+            );
+        }
+        OrchAction::LeaseRenew {
+            task,
+            dispatch,
+            lease_secs,
+        } => {
+            let renewed = engine.lease_renew(&task, &dispatch, lease_secs)?;
+            println!(
+                "{}",
+                serde_json::json!({ "renewed": renewed, "task": task, "dispatch": dispatch })
+            );
+        }
+        OrchAction::Fanout {
+            run,
+            profile,
+            repo,
+            worktree,
+            max_workers,
+            access,
+            model,
+            effort,
+            lease_secs,
+        } => {
+            let prof = cfg
+                .profiles
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(&profile))
+                .ok_or_else(|| anyhow!("unknown profile '{profile}'"))?;
+            let access_mode = access.as_deref().map(AccessMode::from_str).transpose()?;
+            let repo_root = repo
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let spawned = engine.fanout_ready(
+                &run,
+                prof,
+                &repo_root,
+                worktree,
+                max_workers,
+                access_mode,
+                model.as_deref(),
+                effort.as_deref(),
+                lease_secs,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({ "spawned": spawned }))?
+            );
+        }
+        OrchAction::ReviewLoop {
+            run,
+            name,
+            spec,
+            spec_file,
+            verify_cmd,
+            rounds,
+        } => {
+            let tasks = engine.create_review_loop(
+                &run,
+                &name,
+                &spec,
+                spec_file.as_deref(),
+                verify_cmd.as_deref(),
+                rounds,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&tasks)?);
+        }
+        OrchAction::Diff {
+            dispatch,
+            max_bytes,
+        } => {
+            t0_orch::validate_safe_identifier(&dispatch)?;
+            let Some(rec) = store.get_dispatch(&dispatch)? else {
+                anyhow::bail!("dispatch '{dispatch}' not found");
+            };
+            let wt = rec
+                .worktree_path
+                .as_deref()
+                .ok_or_else(|| anyhow!("dispatch '{dispatch}' has no worktree_path"))?;
+            let diff = t0_orch::diff_worktree(Path::new(wt), max_bytes)?;
+            let comments = store.list_review_comments(&dispatch)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "dispatch_id": dispatch,
+                    "branch": rec.branch,
+                    "status_short": diff.status_short,
+                    "diff": diff.diff,
+                    "truncated": diff.truncated,
+                    "comments": comments,
+                }))?
+            );
+        }
+        OrchAction::Comment {
+            dispatch,
+            file,
+            line,
+            severity,
+            body,
+            send,
+        } => {
+            let rec = engine.comment_dispatch(&dispatch, &file, line, &severity, &body, send)?;
+            println!("{}", serde_json::to_string_pretty(&rec)?);
+        }
+        OrchAction::Verify { task, workdir } => {
+            let dir = workdir
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let (passed, output) = engine.verify_task(&task, &dir)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "task_id": task,
+                    "passed": passed,
+                    "output": output,
+                }))?
+            );
+            if !passed {
+                anyhow::bail!("verification failed for task '{task}'");
+            }
+        }
+        OrchAction::Worktree { action } => match action {
+            WorktreeAction::List { repo, json } => {
+                let repo_root = repo
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let items = t0_orch::list_worktrees(&repo_root)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&items)?);
+                } else if items.is_empty() {
+                    println!("No .t0-worktrees found in {}", repo_root.display());
+                } else {
+                    for w in items {
+                        println!(
+                            "{:<24} branch={:<24} dirty={} path={}",
+                            w.name,
+                            w.branch.as_deref().unwrap_or("-"),
+                            w.dirty,
+                            w.path
+                        );
+                    }
+                }
+            }
+            WorktreeAction::Sweep { repo, run } => {
+                t0_orch::validate_safe_identifier(&run)?;
+                let repo_root = repo
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let dispatches = store.list_dispatches(&run)?;
+                let eligible: Vec<String> = dispatches
+                    .into_iter()
+                    .filter(|d| {
+                        d.worktree_path.is_some()
+                            && matches!(
+                                d.status.as_str(),
+                                "completed" | "failed" | "stopped" | "released"
+                            )
+                    })
+                    .map(|d| d.id)
+                    .collect();
+                let removed = t0_orch::sweep_clean_worktrees(&repo_root, &eligible)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "removed": removed }))?
+                );
+            }
+        },
         OrchAction::Done {
             task,
             dispatch,
@@ -700,7 +1179,7 @@ fn cmd_orch(config_override: Option<&Path>, action: OrchAction) -> Result<()> {
     Ok(())
 }
 
-fn cmd_bot(action: BotAction) -> Result<()> {
+fn cmd_bot(config_override: Option<&Path>, action: BotAction) -> Result<()> {
     let dir = default_bots_dir();
     match action {
         BotAction::List { json } => {
@@ -714,6 +1193,8 @@ fn cmd_bot(action: BotAction) -> Result<()> {
                             "profile": b.config.profile,
                             "schedule": b.config.schedule,
                             "enabled": b.config.enabled,
+                            "headless": b.config.headless,
+                            "access_mode": b.config.access_mode,
                         })
                     })
                     .collect();
@@ -739,6 +1220,37 @@ fn cmd_bot(action: BotAction) -> Result<()> {
             let created = init_sample_bot(&dir, &name, &profile)?;
             println!("Created bot '{}' at {}", name, created.display());
             println!("Edit SOUL.md, MEMORY.md, and bot.toml inside that folder.");
+        }
+        BotAction::Run { name, message } => {
+            let (cfg, _) = T0Config::load_or_discover(config_override)?;
+            let store = Arc::new(open_store(&cfg)?);
+            let backend: Arc<dyn t0_terminal::TerminalBackend> =
+                Arc::from(detect_backend(&cfg.general.terminal));
+            let bridge = daemon::FullDaemonBridge::new(backend, store, cfg);
+            let res = bridge.execute_bot(&name, "manual", None, message.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        BotAction::Runs { bot, limit, json } => {
+            let (cfg, _) = T0Config::load_or_discover(config_override)?;
+            let store = open_store(&cfg)?;
+            let runs = store.list_bot_runs(bot.as_deref(), limit)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&runs)?);
+            } else if runs.is_empty() {
+                println!("No bot runs recorded.");
+            } else {
+                for r in runs {
+                    println!(
+                        "#{:<4} {:<16} {:<8} {:<10} pane={} {}",
+                        r.id,
+                        r.bot_name,
+                        r.trigger,
+                        r.status,
+                        r.pane_id.as_deref().unwrap_or("-"),
+                        r.summary.as_deref().unwrap_or("")
+                    );
+                }
+            }
         }
     }
     Ok(())
@@ -778,8 +1290,32 @@ fn merge_pane_states(panes: &mut [PaneInfo], states: &[PaneStateRecord]) {
     }
 }
 
-fn cmd_panes(config_override: Option<&Path>, json: bool) -> Result<()> {
+fn cmd_panes(config_override: Option<&Path>, host_name: Option<&str>, json: bool) -> Result<()> {
     let (cfg, _) = T0Config::load_or_discover(config_override)?;
+    if let Some(remote) = host_name {
+        let val = host::fetch_remote_json(&cfg, remote, "/api/panes")?;
+        let panes = &val["panes"];
+        if json {
+            println!("{}", serde_json::to_string_pretty(panes)?);
+            return Ok(());
+        }
+        if let Some(arr) = panes.as_array() {
+            if arr.is_empty() {
+                println!("No panes reported by host '{remote}'.");
+                return Ok(());
+            }
+            for p in arr {
+                println!(
+                    "#{:<4} {:<8} {:<14} {}",
+                    p["pane_id"].as_str().unwrap_or("?"),
+                    p["status"].as_str().unwrap_or("?"),
+                    p["project"].as_str().unwrap_or("~"),
+                    p["title"].as_str().unwrap_or("")
+                );
+            }
+        }
+        return Ok(());
+    }
     let backend = detect_backend(&cfg.general.terminal);
     let mut panes = backend.list_panes()?;
     let states = load_pane_states(&cfg);
@@ -859,6 +1395,50 @@ fn cmd_info(config_override: Option<&Path>) -> Result<()> {
         tailscale_ip().unwrap_or_else(|| "none".into())
     );
     Ok(())
+}
+
+fn cmd_mcp(config_override: Option<&Path>, access: &str) -> Result<()> {
+    let access_mode = AccessMode::from_str(access)?;
+    let (cfg, _) = T0Config::load_or_discover(config_override)?;
+    let store = Arc::new(open_store(&cfg)?);
+    let backend: Arc<dyn t0_terminal::TerminalBackend> =
+        Arc::from(detect_backend(&cfg.general.terminal));
+    let bridge: Arc<dyn DaemonBridge> =
+        Arc::new(daemon::FullDaemonBridge::new(backend, store, cfg));
+    mcp_stdio::run_mcp_stdio(bridge, access_mode)
+}
+
+fn cmd_host(config_override: Option<&Path>, action: HostAction) -> Result<()> {
+    let (mut cfg, path) = T0Config::load_or_discover(config_override)?;
+    match action {
+        HostAction::List { json } => host::cmd_host_list(&cfg, json),
+        HostAction::Add {
+            name,
+            url,
+            token_env,
+            ssh,
+        } => host::cmd_host_add(&mut cfg, &path, &name, &url, &token_env, ssh),
+        HostAction::Ping { name } => host::cmd_host_ping(&cfg, &name),
+    }
+}
+
+fn cmd_browser(config_override: Option<&Path>, action: BrowserAction) -> Result<()> {
+    let (cfg, _) = T0Config::load_or_discover(config_override)?;
+    match action {
+        BrowserAction::Inspect {
+            url,
+            screenshot,
+            pane,
+        } => {
+            let backend = pane.as_ref().map(|_| detect_backend(&cfg.general.terminal));
+            browser::cmd_browser_inspect(
+                backend.as_deref(),
+                &url,
+                screenshot.as_deref(),
+                pane.as_deref(),
+            )
+        }
+    }
 }
 
 #[cfg(test)]

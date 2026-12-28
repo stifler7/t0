@@ -16,16 +16,16 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use t0_core::{LaunchMode, T0Config, expand_tilde, git_branch, tailscale_ip};
+use t0_core::{AccessMode, LaunchMode, T0Config, expand_tilde, git_branch, tailscale_ip};
 use t0_store::{
-    DecisionGateRecord, DispatchRecord, MessageRecord, PaneStateRecord, QuotaReading, RunRecord,
-    Store, TaskRecord, UsageDailyRecord,
+    BotRunRecord, DecisionGateRecord, DispatchRecord, MessageRecord, PaneStateRecord, QuotaReading,
+    RunRecord, Store, TaskRecord, UsageDailyRecord,
 };
 use t0_terminal::{
     PaneInfo, PaneKind, TerminalBackend,
     launch::{
-        ForceLayout, build_profile_shell_command, build_profile_spawn_args, launch_in_work_area,
-        work_panes_in_current_tab,
+        ForceLayout, LaunchOptions, build_profile_shell_command_with_options,
+        build_profile_spawn_args_with_options, launch_in_work_area, work_panes_in_current_tab,
     },
 };
 
@@ -46,6 +46,7 @@ enum ActiveTab {
     Panes,
     Usage,
     Orch,
+    Bots,
 }
 
 impl ActiveTab {
@@ -54,9 +55,153 @@ impl ActiveTab {
             Self::Launch => Self::Panes,
             Self::Panes => Self::Usage,
             Self::Usage => Self::Orch,
-            Self::Orch => Self::Launch,
+            Self::Orch => Self::Bots,
+            Self::Bots => Self::Launch,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiscoveredBot {
+    name: String,
+    profile: String,
+    schedule: Option<String>,
+    enabled: bool,
+}
+
+fn is_safe_bot_folder_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn unquote_toml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
+    trimmed.to_string()
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '#' && !in_single && !in_double {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn parse_bot_toml_summary(folder_name: &str, raw: &str) -> DiscoveredBot {
+    let mut bot = DiscoveredBot {
+        name: folder_name.to_string(),
+        profile: "-".to_string(),
+        schedule: None,
+        enabled: true,
+    };
+    for line in raw.lines() {
+        let clean = strip_toml_comment(line).trim();
+        if clean.is_empty() || clean.starts_with('[') {
+            continue;
+        }
+        let Some((k, v)) = clean.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "name" => {
+                let parsed = unquote_toml_scalar(val);
+                if !parsed.is_empty() {
+                    bot.name = parsed;
+                }
+            }
+            "profile" => {
+                let parsed = unquote_toml_scalar(val);
+                if !parsed.is_empty() {
+                    bot.profile = parsed;
+                }
+            }
+            "schedule" => {
+                let parsed = unquote_toml_scalar(val);
+                if !parsed.is_empty() {
+                    bot.schedule = Some(parsed);
+                }
+            }
+            "enabled" => {
+                if val.eq_ignore_ascii_case("false") {
+                    bot.enabled = false;
+                } else if val.eq_ignore_ascii_case("true") {
+                    bot.enabled = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    bot
+}
+
+fn discover_bots_lightweight(bots_dir: &Path) -> Vec<DiscoveredBot> {
+    if bots_dir.as_os_str().is_empty() || !bots_dir.is_dir() {
+        return Vec::new();
+    }
+    let Ok(canonical_root) = std::fs::canonicalize(bots_dir) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&canonical_root) else {
+        return Vec::new();
+    };
+
+    let mut bots = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let folder = entry.file_name().to_string_lossy().to_string();
+        if !is_safe_bot_folder_name(&folder) {
+            continue;
+        }
+        let Ok(dir_path) = std::fs::canonicalize(entry.path()) else {
+            continue;
+        };
+        if !dir_path.starts_with(&canonical_root) {
+            continue;
+        }
+        let config_path = dir_path.join("bot.toml");
+        if !config_path.is_file() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&config_path) else {
+            continue;
+        };
+        bots.push(parse_bot_toml_summary(&folder, &raw));
+    }
+    bots.sort_by(|a, b| a.name.cmp(&b.name));
+    bots
 }
 
 enum InputOverlay {
@@ -104,6 +249,7 @@ pub struct App {
     branch: Option<String>,
     ts_ip: Option<String>,
     mode: LaunchMode,
+    access_mode: AccessMode,
     tab: ActiveTab,
     all_panes: Vec<PaneInfo>,
     pane_states: HashMap<String, PaneStateRecord>,
@@ -114,6 +260,9 @@ pub struct App {
     dispatches: Vec<DispatchRecord>,
     messages: Vec<MessageRecord>,
     gates: Vec<DecisionGateRecord>,
+    bots_dir: PathBuf,
+    bots: Vec<DiscoveredBot>,
+    bot_runs: Vec<BotRunRecord>,
     pane_state: ListState,
     selected_pane_id: Option<String>,
     status_msg: String,
@@ -145,6 +294,7 @@ impl App {
         onboarded_path: Option<PathBuf>,
     ) -> Self {
         let mode = cfg.general.default_mode;
+        let access_mode = cfg.general.default_access_mode;
         let branch = git_branch(&work_dir);
         let ts_ip = tailscale_ip();
         let db_path = expand_tilde(&cfg.general.db_path);
@@ -152,6 +302,11 @@ impl App {
             Store::open(&db_path).ok()
         } else {
             None
+        };
+        let bots_dir = if cfg!(test) {
+            PathBuf::new()
+        } else {
+            expand_tilde("~/.t0/bots")
         };
         let overlay = if show_onboarding {
             InputOverlay::Onboarding { page: 0 }
@@ -167,6 +322,7 @@ impl App {
             branch,
             ts_ip,
             mode,
+            access_mode,
             tab: ActiveTab::Launch,
             all_panes: Vec::new(),
             pane_states: HashMap::new(),
@@ -177,6 +333,9 @@ impl App {
             dispatches: Vec::new(),
             messages: Vec::new(),
             gates: Vec::new(),
+            bots_dir,
+            bots: Vec::new(),
+            bot_runs: Vec::new(),
             pane_state: ListState::default(),
             selected_pane_id: None,
             status_msg: String::new(),
@@ -239,6 +398,12 @@ impl App {
                 self.messages = all_messages;
                 self.gates = all_gates;
             }
+            if let Ok(bot_runs) = store.list_bot_runs(None, 10) {
+                self.bot_runs = bot_runs;
+            }
+        }
+        if !self.bots_dir.as_os_str().is_empty() {
+            self.bots = discover_bots_lightweight(&self.bots_dir);
         }
         if update_env {
             self.branch = git_branch(&self.work_dir);
@@ -395,6 +560,10 @@ impl App {
                 self.tab = ActiveTab::Orch;
                 self.refresh(false);
             }
+            KeyCode::Char('b') | KeyCode::Char('B') => {
+                self.tab = ActiveTab::Bots;
+                self.refresh(false);
+            }
             KeyCode::Char('?') => {
                 self.overlay = InputOverlay::Onboarding { page: 0 };
             }
@@ -402,6 +571,10 @@ impl App {
             KeyCode::Char('s') | KeyCode::Char('S') => {
                 self.mode = self.mode.next();
                 self.status_msg = format!("Mode: {}", self.mode.label());
+            }
+            KeyCode::Char('m') | KeyCode::Char('M') => {
+                self.access_mode = self.access_mode.next();
+                self.status_msg = format!("Access: {}", self.access_mode.label());
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 self.refresh(true);
@@ -494,8 +667,12 @@ impl App {
                     .cloned()
                 {
                     let mode = self.mode;
-                    let shell_cmd = build_profile_shell_command(&prof);
-                    let spawn_args = build_profile_spawn_args(&prof);
+                    let opts = LaunchOptions {
+                        access_mode: Some(self.access_mode),
+                        ..Default::default()
+                    };
+                    let shell_cmd = build_profile_shell_command_with_options(&prof, &opts);
+                    let spawn_args = build_profile_spawn_args_with_options(&prof, &opts);
                     self.do_launch(
                         &prof.name,
                         &shell_cmd,
@@ -551,7 +728,7 @@ impl App {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(6), // Header card
+                Constraint::Length(7), // Header card
                 Constraint::Length(2), // Tab bar
                 Constraint::Min(8),    // Main content
                 Constraint::Length(4), // Footer keybinds / status
@@ -566,6 +743,7 @@ impl App {
             ActiveTab::Panes => self.render_panes(f, chunks[2]),
             ActiveTab::Usage => self.render_usage(f, chunks[2]),
             ActiveTab::Orch => self.render_orch(f, chunks[2]),
+            ActiveTab::Bots => self.render_bots(f, chunks[2]),
         }
         self.render_footer(f, chunks[3]);
 
@@ -606,48 +784,48 @@ impl App {
                     "Terminal Zero. Harness Zero. Electron Zero.",
                     "",
                     "t0 launches unmodified AI CLIs in real",
-                    "terminal panes with SQLite WAL state",
-                    "and report-only native hooks.",
+                    "terminal panes with SQLite WAL state,",
+                    "report-only hooks, and local MCP.",
                 ],
             ),
             1 => (
-                "Projects & Working Agents",
+                "Projects, Agents & Access",
                 vec![
                     "[L] Launch profiles (1-9) & shells",
-                    "[c] Change working project directory",
-                    "[s] Cycle Work / Split / Tab mode",
-                    "[P] Panes grouped by project folder",
-                    "[p] Adopt selected pane's project dir",
+                    "[c] Change dir   [s] Work/Split/Tab",
+                    "[m] Access Mode: Read-Only / Supervised",
+                    "    / Full Access (bypasses prompts)",
+                    "[P] Panes by project  [p] Adopt dir",
                 ],
             ),
             2 => (
-                "Live Usage & Quotas",
+                "Usage, Bots & MCP",
                 vec![
-                    "[U] 14-day token totals & quota meters",
-                    "Run `t0 usage --quotas` for live limits",
-                    "across profiles.",
+                    "[U] 14-day tokens & quotas (80%/95%)",
+                    "[B] Bots (~/.t0/bots) & recent runs",
+                    "`t0 bot run` / Telegram & webhooks",
                     "",
-                    "Guardrails: 80% WARN, 95% PAUSE.",
+                    "`t0 mcp` exposes panes, orch & bots.",
                 ],
             ),
             3 => (
-                "Orchestrator, Sub-Agents & A2A",
+                "Orch, Fan-out & Review",
                 vec![
                     "[O] 1 orchestrator + parallel workers",
-                    "Flow: run-create -> task-create ->",
-                    "spawn -> ask / reply / done.",
-                    "",
+                    "`t0 orch fanout` spawns ready tasks;",
+                    "`t0 orch review-loop` pairs builders",
+                    "with reviewers (`diff` & `comment`).",
                     "Includes live A2A comms & gates.",
                 ],
             ),
             _ => (
-                "Mobile Control (Tailscale)",
+                "Mobile & Host Federation",
                 vec![
-                    "Run `t0 daemon --qr` to start the",
-                    "authenticated HTTP/WS daemon + PWA.",
+                    "`t0 daemon --qr` starts the 6-tab PWA",
+                    "over Tailscale (Agents/Chat/Orch/",
+                    "Bots/Term/Usage) with Diff review.",
                     "",
-                    "Scan QR over Tailscale to approve,",
-                    "reply to asks, and spawn workers.",
+                    "Use `--host <name>` across machines.",
                 ],
             ),
         };
@@ -703,6 +881,11 @@ impl App {
             LaunchMode::Work => MINT,
             LaunchMode::Split | LaunchMode::Tab => FG,
         };
+        let access_color = match self.access_mode {
+            AccessMode::FullAccess => CORAL,
+            AccessMode::Supervised => MINT,
+            AccessMode::ReadOnly => FG_SEC,
+        };
 
         let mut dir_spans = vec![Span::styled(
             self.dir_leaf(),
@@ -744,6 +927,16 @@ impl App {
                 ),
                 Span::styled(" [s]", Style::default().fg(FG_DIM)),
             ]),
+            Line::from(vec![
+                Span::styled("access:", Style::default().fg(FG_DIM)),
+                Span::styled(
+                    self.access_mode.label(),
+                    Style::default()
+                        .fg(access_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" [m]", Style::default().fg(FG_DIM)),
+            ]),
             ts_line,
         ];
 
@@ -776,6 +969,7 @@ impl App {
             Span::styled(" P ", style_for(ActiveTab::Panes)),
             Span::styled(" U ", style_for(ActiveTab::Usage)),
             Span::styled(" O ", style_for(ActiveTab::Orch)),
+            Span::styled(" B ", style_for(ActiveTab::Bots)),
             Span::styled("  [Tab]", Style::default().fg(FG_DIM)),
         ]);
         f.render_widget(Paragraph::new(line), area);
@@ -1029,10 +1223,21 @@ impl App {
                         .as_deref()
                         .and_then(|did| self.dispatches.iter().find(|d| d.id == did))
                         .or_else(|| self.dispatches.iter().rfind(|d| d.task_id == t.id));
-                    let mut spans = vec![
-                        Span::styled(format!("   [{}] ", t.status), Style::default().fg(color)),
-                        Span::styled(t.name.clone(), Style::default().fg(FG_SEC)),
-                    ];
+                    let prefix = if t.parent_task_id.is_some() {
+                        format!("     ↳ [{}] ", t.status)
+                    } else {
+                        format!("   [{}] ", t.status)
+                    };
+                    let mut spans = vec![Span::styled(prefix, Style::default().fg(color))];
+                    if let Some(ref role) = t.role
+                        && !role.trim().is_empty()
+                    {
+                        spans.push(Span::styled(
+                            format!("[{role}] "),
+                            Style::default().fg(FG_SEC),
+                        ));
+                    }
+                    spans.push(Span::styled(t.name.clone(), Style::default().fg(FG_SEC)));
                     if let Some(d) = dispatch {
                         let mut meta = vec![d.profile.clone()];
                         if let Some(ref pid) = d.pane_id {
@@ -1045,6 +1250,20 @@ impl App {
                             format!(" ({})", meta.join(" ")),
                             Style::default().fg(FG_DIM),
                         ));
+                        if let Some(ref am) = d.access_mode
+                            && !am.trim().is_empty()
+                        {
+                            let (short, am_color) = match am.as_str() {
+                                "read_only" => ("ro", FG_SEC),
+                                "supervised" => ("sup", MINT),
+                                "full_access" => ("full", CORAL),
+                                other => (other, FG_DIM),
+                            };
+                            spans.push(Span::styled(
+                                format!(" [{short}]"),
+                                Style::default().fg(am_color),
+                            ));
+                        }
                     }
                     lines.push(Line::from(spans));
                 }
@@ -1114,6 +1333,92 @@ impl App {
         let block = Paragraph::new(lines).block(
             Block::default()
                 .title(Span::styled(" Orch & A2A ", Style::default().fg(FG_DIM)))
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(BORDER)),
+        );
+        f.render_widget(block, area);
+    }
+
+    fn render_bots(&self, f: &mut Frame, area: Rect) {
+        let mut lines: Vec<Line> = Vec::new();
+        lines.push(Line::from(Span::styled(
+            "BOTS",
+            Style::default().fg(FG_DIM).add_modifier(Modifier::BOLD),
+        )));
+        if self.bots.is_empty() {
+            lines.push(Line::from(Span::styled(
+                " No bots under ~/.t0/bots/",
+                Style::default().fg(FG_DIM),
+            )));
+            lines.push(Line::from(Span::styled(
+                " Run `t0 bot init <name>`",
+                Style::default().fg(FG_DIM),
+            )));
+        } else {
+            for b in self.bots.iter().take(8) {
+                let (state_lbl, state_color) = if b.enabled {
+                    ("on", MINT)
+                } else {
+                    ("off", FG_DIM)
+                };
+                let sched = b.schedule.as_deref().unwrap_or("manual");
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {} ", b.name), Style::default().fg(FG)),
+                    Span::styled(format!("[{}] ", b.profile), Style::default().fg(FG_SEC)),
+                    Span::styled(format!("{sched} "), Style::default().fg(FG_DIM)),
+                    Span::styled(state_lbl, Style::default().fg(state_color)),
+                ]));
+            }
+        }
+
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            "RECENT RUNS",
+            Style::default().fg(FG_DIM).add_modifier(Modifier::BOLD),
+        )));
+        if self.bot_runs.is_empty() {
+            lines.push(Line::from(Span::styled(
+                " No bot runs recorded.",
+                Style::default().fg(FG_DIM),
+            )));
+        } else {
+            for r in self.bot_runs.iter().take(10) {
+                let scolor = match r.status.as_str() {
+                    "ok" | "done" | "completed" => MINT,
+                    "failed" | "error" => CORAL,
+                    "running" => FG,
+                    _ => FG_DIM,
+                };
+                let mut spans = vec![
+                    Span::styled(
+                        format!(" [{}] ", r.status),
+                        Style::default().fg(scolor).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("{} ", r.bot_name), Style::default().fg(FG)),
+                    Span::styled(format!("({})", r.trigger), Style::default().fg(FG_DIM)),
+                ];
+                if let Some(ref pid) = r.pane_id {
+                    spans.push(Span::styled(
+                        format!(" #{pid}"),
+                        Style::default().fg(FG_SEC),
+                    ));
+                }
+                if let Some(ref summary) = r.summary
+                    && !summary.trim().is_empty()
+                {
+                    let trimmed: String = summary.trim().chars().take(28).collect();
+                    spans.push(Span::styled(
+                        format!(" {trimmed}"),
+                        Style::default().fg(FG_DIM),
+                    ));
+                }
+                lines.push(Line::from(spans));
+            }
+        }
+
+        let block = Paragraph::new(lines).block(
+            Block::default()
+                .title(Span::styled(" Bots ", Style::default().fg(FG_DIM)))
                 .borders(Borders::TOP)
                 .border_style(Style::default().fg(BORDER)),
         );
@@ -1307,10 +1612,13 @@ mod tests {
             general: GeneralConfig {
                 terminal: "mock".into(),
                 default_mode: LaunchMode::Work,
+                default_access_mode: AccessMode::Supervised,
                 db_path: "/nonexistent/t0-tui-test.db".into(),
             },
             server: ServerConfig::default(),
             hooks: HooksConfig::default(),
+            telegram: Default::default(),
+            hosts: BTreeMap::new(),
             profiles: vec![ProfileConfig {
                 key: "1".into(),
                 group: "CODEX".into(),
@@ -1320,6 +1628,7 @@ mod tests {
                 spawn_args: vec!["codex".into()],
                 home: None,
                 env,
+                access_mode: AccessMode::Supervised,
             }],
             shells: Vec::new(),
         };
@@ -1408,10 +1717,13 @@ mod tests {
             general: GeneralConfig {
                 terminal: "mock".into(),
                 default_mode: LaunchMode::Work,
+                default_access_mode: AccessMode::Supervised,
                 db_path: "/nonexistent/t0-tui-test.db".into(),
             },
             server: ServerConfig::default(),
             hooks: HooksConfig::default(),
+            telegram: Default::default(),
+            hosts: BTreeMap::new(),
             profiles: Vec::new(),
             shells: Vec::new(),
         }
@@ -1540,6 +1852,26 @@ mod tests {
             lease_expires_at: Some(9999999999),
             summary: None,
             updated_at: 2,
+            parent_task_id: None,
+            role: Some("builder".into()),
+            verify_cmd: None,
+            spec_file: None,
+        });
+        app.tasks.push(TaskRecord {
+            id: "t-rev".into(),
+            run_id: "run-a2a".into(),
+            name: "Review API".into(),
+            spec: "Check diff".into(),
+            deps: vec!["t-impl".into()],
+            status: "ready".into(),
+            owner_dispatch_id: None,
+            lease_expires_at: None,
+            summary: None,
+            updated_at: 3,
+            parent_task_id: Some("t-impl".into()),
+            role: Some("reviewer".into()),
+            verify_cmd: None,
+            spec_file: None,
         });
         app.dispatches.push(DispatchRecord {
             id: "d-impl".into(),
@@ -1551,6 +1883,8 @@ mod tests {
             status: "running".into(),
             started_at: 2,
             finished_at: None,
+            parent_dispatch_id: None,
+            access_mode: Some("full_access".into()),
         });
         app.messages.push(MessageRecord {
             id: 5,
@@ -1575,7 +1909,7 @@ mod tests {
             created_at: 4,
         });
 
-        let backend = ratatui::backend::TestBackend::new(64, 26);
+        let backend = ratatui::backend::TestBackend::new(76, 28);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| app.render(f)).unwrap();
 
@@ -1589,7 +1923,15 @@ mod tests {
         }
 
         assert!(
-            rendered.contains("claude-work #14 feat/api"),
+            rendered.contains("[builder] Implement API"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("↳ [ready] [reviewer] Review API"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("claude-work #14 feat/api) [full]"),
             "rendered:\n{rendered}"
         );
         assert!(rendered.contains("A2A COMMS"), "rendered:\n{rendered}");
@@ -1717,5 +2059,171 @@ mod tests {
             rendered_usage.contains("RECENT TOKENS (14d)"),
             "rendered_usage:\n{rendered_usage}"
         );
+    }
+
+    #[test]
+    fn access_mode_cycle_injects_flags_into_launch_args() {
+        let rec = Arc::new(RecordingBackend::default());
+        rec.panes.lock().unwrap().push(PaneInfo {
+            pane_id: "2".into(),
+            tab_id: "0".into(),
+            window_id: "0".into(),
+            title: "shell".into(),
+            cwd: None,
+            cols: 120,
+            rows: 40,
+            is_active: false,
+            kind: PaneKind::IdleShell,
+        });
+
+        let cfg = T0Config {
+            general: GeneralConfig {
+                terminal: "mock".into(),
+                default_mode: LaunchMode::Work,
+                default_access_mode: AccessMode::ReadOnly,
+                db_path: "/nonexistent/t0-tui-test.db".into(),
+            },
+            server: ServerConfig::default(),
+            hooks: HooksConfig::default(),
+            telegram: Default::default(),
+            hosts: BTreeMap::new(),
+            profiles: vec![ProfileConfig {
+                key: "1".into(),
+                group: "CLAUDE".into(),
+                name: "claude-work".into(),
+                provider: "claude".into(),
+                shell_command: "claude".into(),
+                spawn_args: vec!["claude".into()],
+                home: None,
+                env: BTreeMap::new(),
+                access_mode: AccessMode::Supervised,
+            }],
+            shells: Vec::new(),
+        };
+
+        let mut app = App::new(cfg, Box::new(SharedMock(rec.clone())), PathBuf::from("."));
+        assert_eq!(app.access_mode, AccessMode::ReadOnly);
+
+        // Work mode in ReadOnly injects T0_ACCESS_MODE='read_only' and `--permission-mode plan`.
+        assert!(!app.handle_key(KeyCode::Char('1'), KeyModifiers::NONE));
+        // Cycle ReadOnly -> Supervised -> FullAccess via [m], then launch in Split mode.
+        assert!(!app.handle_key(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert_eq!(app.access_mode, AccessMode::Supervised);
+        assert_eq!(app.status_msg, "Access: Supervised");
+
+        assert!(!app.handle_key(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert_eq!(app.access_mode, AccessMode::FullAccess);
+        assert_eq!(app.status_msg, "Access: Full Access");
+
+        assert!(!app.handle_key(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(!app.handle_key(KeyCode::Char('1'), KeyModifiers::NONE));
+
+        // Cycle FullAccess -> ReadOnly via [M] and verify wraparound.
+        assert!(!app.handle_key(KeyCode::Char('M'), KeyModifiers::NONE));
+        assert_eq!(app.access_mode, AccessMode::ReadOnly);
+        assert_eq!(app.status_msg, "Access: Read-Only");
+
+        {
+            let sent = rec.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(
+                sent[0].contains("T0_ACCESS_MODE='read_only'"),
+                "sent[0]={}",
+                sent[0]
+            );
+            assert!(sent[0].contains("--permission-mode"), "sent[0]={}", sent[0]);
+            assert!(sent[0].contains("plan"), "sent[0]={}", sent[0]);
+        }
+
+        {
+            let splits = rec.splits.lock().unwrap();
+            assert_eq!(splits.len(), 1);
+            #[cfg(windows)]
+            let joined = decode_ps_encoded(&splits[0][4]);
+            #[cfg(not(windows))]
+            let joined = splits[0].join(" ");
+            assert!(
+                joined.contains("T0_ACCESS_MODE='full_access'"),
+                "joined={joined}"
+            );
+            assert!(
+                joined.contains("--dangerously-skip-permissions"),
+                "joined={joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn bots_tab_switches_and_renders_discovered_bots_and_runs() {
+        let base = std::env::temp_dir().join(format!("t0-tui-bots-{}", std::process::id()));
+        let bot_dir = base.join("triage");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&bot_dir).unwrap();
+        std::fs::write(
+            bot_dir.join("bot.toml"),
+            r#"
+name = "triage"
+profile = "codex-plus"
+schedule = "*/15 * * * *"
+enabled = true
+"#,
+        )
+        .unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let run_id = store
+            .claim_bot_run("triage", "manual", None)
+            .unwrap()
+            .unwrap();
+        store
+            .finish_bot_run(run_id, "ok", Some("17"), Some("Checked 3 PRs"))
+            .unwrap();
+
+        let rec = Arc::new(RecordingBackend::default());
+        let mut app = App::new(test_config(), Box::new(SharedMock(rec)), PathBuf::from("."));
+        app.bots_dir = base.clone();
+        app.store = Some(store);
+
+        // Press [B] to jump directly to Bots tab and refresh bots + bot_runs.
+        app.handle_key(KeyCode::Char('B'), KeyModifiers::NONE);
+        assert_eq!(app.tab, ActiveTab::Bots);
+        assert_eq!(app.bots.len(), 1);
+        assert_eq!(app.bot_runs.len(), 1);
+
+        // Tab wraps Bots -> Launch.
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.tab, ActiveTab::Launch);
+        app.handle_key(KeyCode::Char('b'), KeyModifiers::NONE);
+        assert_eq!(app.tab, ActiveTab::Bots);
+
+        let backend = ratatui::backend::TestBackend::new(64, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        let buf = terminal.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+
+        assert!(rendered.contains("L  P  U  O  B"), "rendered:\n{rendered}");
+        assert!(
+            rendered.contains("triage [codex-plus]"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("*/15 * * * * on"),
+            "rendered:\n{rendered}"
+        );
+        assert!(rendered.contains("RECENT RUNS"), "rendered:\n{rendered}");
+        assert!(
+            rendered.contains("[ok] triage (manual) #17 Checked 3 PRs"),
+            "rendered:\n{rendered}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

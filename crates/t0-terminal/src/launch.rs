@@ -1,7 +1,17 @@
 use crate::{PaneInfo, PaneKind, SplitDirection, TerminalBackend};
 use anyhow::Result;
+use std::collections::BTreeMap;
 use std::path::Path;
-use t0_core::{LaunchMode, ProfileConfig};
+use t0_core::{AccessMode, LaunchMode, ProfileConfig};
+
+#[derive(Debug, Clone, Default)]
+pub struct LaunchOptions {
+    pub access_mode: Option<AccessMode>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub extra_args: Vec<String>,
+    pub extra_env: BTreeMap<String, String>,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum ForceLayout {
@@ -145,6 +155,65 @@ fn is_valid_env_key(key: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+fn is_safe_model_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+}
+
+fn is_safe_effort_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn merged_env<'a>(
+    profile: &'a ProfileConfig,
+    opts: &'a LaunchOptions,
+) -> BTreeMap<&'a str, &'a str> {
+    let mut env = BTreeMap::new();
+    for (k, v) in profile.env.iter().chain(opts.extra_env.iter()) {
+        if k.eq_ignore_ascii_case("T0_PROFILE")
+            || k.eq_ignore_ascii_case("T0_ACCESS_MODE")
+            || !is_valid_env_key(k)
+        {
+            continue;
+        }
+        env.insert(k.as_str(), v.as_str());
+    }
+    env
+}
+
+fn build_extra_cli_tokens(
+    profile: &ProfileConfig,
+    opts: &LaunchOptions,
+    mode: AccessMode,
+) -> Vec<String> {
+    let mut tokens = mode.cli_flags(&profile.provider);
+    if let Some(m) = opts
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_safe_model_token(s))
+    {
+        tokens.push("--model".to_string());
+        tokens.push(m.to_string());
+    }
+    if let Some(e) = opts
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_safe_effort_token(s))
+    {
+        tokens.push("--effort".to_string());
+        tokens.push(e.to_string());
+    }
+    tokens.extend(opts.extra_args.iter().cloned());
+    tokens
+}
+
 #[cfg(any(windows, test))]
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -233,67 +302,98 @@ fn resolve_spawn_invocation(profile: &ProfileConfig) -> SpawnInvocation<'_> {
 }
 
 #[cfg(any(windows, test))]
-fn build_ps_profile_shell_command(profile: &ProfileConfig) -> String {
+fn build_ps_profile_shell_command_with_options(
+    profile: &ProfileConfig,
+    opts: &LaunchOptions,
+) -> String {
+    let mode = opts.access_mode.unwrap_or(profile.access_mode);
     let mut out = format!(
-        "$env:T0_PROFILE='{}'; ",
-        escape_ps_single_quoted(&profile.name)
+        "$env:T0_PROFILE='{}'; $env:T0_ACCESS_MODE='{}'; ",
+        escape_ps_single_quoted(&profile.name),
+        mode.as_str()
     );
-    for (k, v) in &profile.env {
-        if k == "T0_PROFILE" || !is_valid_env_key(k) {
-            continue;
-        }
+    for (k, v) in merged_env(profile, opts) {
         out.push_str(&format!("$env:{k}='{}'; ", escape_ps_single_quoted(v)));
     }
+    let extra_tokens = build_extra_cli_tokens(profile, opts, mode);
     match resolve_spawn_invocation(profile) {
         SpawnInvocation::Args(args) => {
             out.push('&');
-            for a in args {
-                out.push(' ');
-                out.push('\'');
+            for a in args.iter().chain(extra_tokens.iter()) {
+                out.push_str(" '");
                 out.push_str(&escape_ps_single_quoted(a));
                 out.push('\'');
             }
         }
         SpawnInvocation::ShellCommand(cmd) => {
             out.push_str(cmd);
+            if !cmd.trim().is_empty() {
+                for token in &extra_tokens {
+                    out.push_str(" '");
+                    out.push_str(&escape_ps_single_quoted(token));
+                    out.push('\'');
+                }
+            }
         }
     }
     out
 }
 
 #[cfg(any(not(windows), test))]
-fn build_posix_profile_shell_command(profile: &ProfileConfig) -> String {
-    let mut parts = Vec::with_capacity(1 + profile.env.len());
+fn build_posix_profile_shell_command_with_options(
+    profile: &ProfileConfig,
+    opts: &LaunchOptions,
+) -> String {
+    let mode = opts.access_mode.unwrap_or(profile.access_mode);
+    let env_map = merged_env(profile, opts);
+    let mut parts = Vec::with_capacity(2 + env_map.len());
     parts.push(format!(
         "T0_PROFILE='{}'",
         escape_posix_single_quoted(&profile.name)
     ));
-    for (k, v) in &profile.env {
-        if k == "T0_PROFILE" || !is_valid_env_key(k) {
-            continue;
-        }
+    parts.push(format!("T0_ACCESS_MODE='{}'", mode.as_str()));
+    for (k, v) in env_map {
         parts.push(format!("{k}='{}'", escape_posix_single_quoted(v)));
     }
+    let extra_tokens = build_extra_cli_tokens(profile, opts, mode);
     let cmd_str = match resolve_spawn_invocation(profile) {
         SpawnInvocation::Args(args) => args
             .iter()
+            .chain(extra_tokens.iter())
             .map(|a| format!("'{}'", escape_posix_single_quoted(a)))
             .collect::<Vec<_>>()
             .join(" "),
-        SpawnInvocation::ShellCommand(cmd) => cmd.to_string(),
+        SpawnInvocation::ShellCommand(cmd) => {
+            let mut out = cmd.to_string();
+            if !cmd.trim().is_empty() {
+                for token in &extra_tokens {
+                    out.push_str(" '");
+                    out.push_str(&escape_posix_single_quoted(token));
+                    out.push('\'');
+                }
+            }
+            out
+        }
     };
     format!("{} {}", parts.join(" "), cmd_str)
 }
 
-pub fn build_profile_shell_command(profile: &ProfileConfig) -> String {
+pub fn build_profile_shell_command_with_options(
+    profile: &ProfileConfig,
+    opts: &LaunchOptions,
+) -> String {
     #[cfg(windows)]
     {
-        build_ps_profile_shell_command(profile)
+        build_ps_profile_shell_command_with_options(profile, opts)
     }
     #[cfg(not(windows))]
     {
-        build_posix_profile_shell_command(profile)
+        build_posix_profile_shell_command_with_options(profile, opts)
     }
+}
+
+pub fn build_profile_shell_command(profile: &ProfileConfig) -> String {
+    build_profile_shell_command_with_options(profile, &LaunchOptions::default())
 }
 
 #[cfg(any(windows, test))]
@@ -307,8 +407,11 @@ fn resolve_ps_exe(spawn_args: &[String]) -> String {
 }
 
 #[cfg(any(windows, test))]
-fn build_ps_profile_spawn_args(profile: &ProfileConfig) -> Vec<String> {
-    let script = build_ps_profile_shell_command(profile);
+fn build_ps_profile_spawn_args_with_options(
+    profile: &ProfileConfig,
+    opts: &LaunchOptions,
+) -> Vec<String> {
+    let script = build_ps_profile_shell_command_with_options(profile, opts);
     vec![
         resolve_ps_exe(&profile.spawn_args),
         "-NoLogo".into(),
@@ -319,23 +422,33 @@ fn build_ps_profile_spawn_args(profile: &ProfileConfig) -> Vec<String> {
 }
 
 #[cfg(any(not(windows), test))]
-fn build_posix_profile_spawn_args(profile: &ProfileConfig) -> Vec<String> {
+fn build_posix_profile_spawn_args_with_options(
+    profile: &ProfileConfig,
+    opts: &LaunchOptions,
+) -> Vec<String> {
     vec![
         "sh".into(),
         "-lc".into(),
-        build_posix_profile_shell_command(profile),
+        build_posix_profile_shell_command_with_options(profile, opts),
     ]
 }
 
-pub fn build_profile_spawn_args(profile: &ProfileConfig) -> Vec<String> {
+pub fn build_profile_spawn_args_with_options(
+    profile: &ProfileConfig,
+    opts: &LaunchOptions,
+) -> Vec<String> {
     #[cfg(windows)]
     {
-        build_ps_profile_spawn_args(profile)
+        build_ps_profile_spawn_args_with_options(profile, opts)
     }
     #[cfg(not(windows))]
     {
-        build_posix_profile_spawn_args(profile)
+        build_posix_profile_spawn_args_with_options(profile, opts)
     }
+}
+
+pub fn build_profile_spawn_args(profile: &ProfileConfig) -> Vec<String> {
+    build_profile_spawn_args_with_options(profile, &LaunchOptions::default())
 }
 
 fn format_shell_command(
@@ -393,6 +506,7 @@ mod tests {
             spawn_args: vec!["powershell.exe".into(), "-NoLogo".into()],
             home: Some("~/.codex_p".into()),
             env,
+            access_mode: AccessMode::default(),
         }
     }
 
@@ -444,15 +558,22 @@ mod tests {
     #[test]
     fn test_ps_profile_env_injection_and_spawn_args() {
         let profile = sample_profile();
-        let cmd = build_ps_profile_shell_command(&profile);
-        assert!(cmd.starts_with("$env:T0_PROFILE='codex-p''1'; "));
+        let default_opts = LaunchOptions::default();
+        let cmd = build_ps_profile_shell_command_with_options(&profile, &default_opts);
+        assert!(
+            cmd.starts_with("$env:T0_PROFILE='codex-p''1'; $env:T0_ACCESS_MODE='supervised'; ")
+        );
         assert!(cmd.contains("$env:CODEX_HOME='C:\\Users\\o''connor\\.codex_p'; "));
         assert!(cmd.contains("$env:EMPTY_VAL_OK='line1\u{2018}\u{2018}q\u{2019}\u{2019}'; "));
         assert!(!cmd.contains("BAD-KEY"));
         assert!(!cmd.contains("1BAD"));
-        assert!(cmd.ends_with("; codex"));
+        assert!(
+            cmd.ends_with(
+                "; codex '--ask-for-approval' 'on-request' '--sandbox' 'workspace-write'"
+            )
+        );
 
-        let args = build_ps_profile_spawn_args(&profile);
+        let args = build_ps_profile_spawn_args_with_options(&profile, &default_opts);
         assert_eq!(args[0], "powershell.exe");
         assert_eq!(args[1], "-NoLogo");
         assert_eq!(args[2], "-NoExit");
@@ -464,7 +585,8 @@ mod tests {
 
         let mut fallback_profile = profile;
         fallback_profile.spawn_args = vec!["sh".into(), "-lc".into(), "codex".into()];
-        let fallback_args = build_ps_profile_spawn_args(&fallback_profile);
+        let fallback_args =
+            build_ps_profile_spawn_args_with_options(&fallback_profile, &default_opts);
         assert_eq!(fallback_args[0], "pwsh.exe");
         assert_eq!(decode_ps_encoded_command(&fallback_args[4]), cmd);
     }
@@ -480,8 +602,9 @@ mod tests {
             "it's fast".into(),
         ];
         profile.shell_command = "fallback-codex".into();
+        let default_opts = LaunchOptions::default();
 
-        let ps_args = build_ps_profile_spawn_args(&profile);
+        let ps_args = build_ps_profile_spawn_args_with_options(&profile, &default_opts);
         assert_eq!(ps_args[0], "pwsh.exe");
         assert_eq!(ps_args[1], "-NoLogo");
         assert_eq!(ps_args[2], "-NoExit");
@@ -490,34 +613,45 @@ mod tests {
             crate::wt::validate_wt_arg(a, "arg").expect("wt delimiter validation");
         }
         let decoded = decode_ps_encoded_command(&ps_args[4]);
-        assert!(decoded.starts_with("$env:T0_PROFILE='codex-p''1'; "));
         assert!(
-            decoded.ends_with("; & 'codex' '--model' 'o3' '--note' 'it''s fast'"),
+            decoded.starts_with("$env:T0_PROFILE='codex-p''1'; $env:T0_ACCESS_MODE='supervised'; ")
+        );
+        assert!(
+            decoded.ends_with(
+                "; & 'codex' '--model' 'o3' '--note' 'it''s fast' '--ask-for-approval' 'on-request' '--sandbox' 'workspace-write'"
+            ),
             "unexpected decoded script: {decoded}"
         );
 
-        let posix_args = build_posix_profile_spawn_args(&profile);
+        let posix_args = build_posix_profile_spawn_args_with_options(&profile, &default_opts);
         assert_eq!(posix_args[0], "sh");
         assert_eq!(posix_args[1], "-lc");
         assert!(
-            posix_args[2].ends_with(" 'codex' '--model' 'o3' '--note' 'it'\\''s fast'"),
+            posix_args[2].ends_with(
+                " 'codex' '--model' 'o3' '--note' 'it'\\''s fast' '--ask-for-approval' 'on-request' '--sandbox' 'workspace-write'"
+            ),
             "unexpected posix script: {}",
             posix_args[2]
         );
 
         // Empty spawn_args falls back to shell_command.
         profile.spawn_args.clear();
-        let ps_empty = build_ps_profile_spawn_args(&profile);
-        assert!(decode_ps_encoded_command(&ps_empty[4]).ends_with("; fallback-codex"));
-        let posix_empty = build_posix_profile_spawn_args(&profile);
-        assert!(posix_empty[2].ends_with(" fallback-codex"));
+        let ps_empty = build_ps_profile_spawn_args_with_options(&profile, &default_opts);
+        assert!(decode_ps_encoded_command(&ps_empty[4]).ends_with(
+            "; fallback-codex '--ask-for-approval' 'on-request' '--sandbox' 'workspace-write'"
+        ));
+        let posix_empty = build_posix_profile_spawn_args_with_options(&profile, &default_opts);
+        assert!(posix_empty[2].ends_with(
+            " fallback-codex '--ask-for-approval' 'on-request' '--sandbox' 'workspace-write'"
+        ));
     }
 
     #[test]
     fn test_posix_profile_env_injection_and_spawn_args() {
         let profile = sample_profile();
-        let cmd = build_posix_profile_shell_command(&profile);
-        assert!(cmd.starts_with("T0_PROFILE='codex-p'\\''1' "));
+        let default_opts = LaunchOptions::default();
+        let cmd = build_posix_profile_shell_command_with_options(&profile, &default_opts);
+        assert!(cmd.starts_with("T0_PROFILE='codex-p'\\''1' T0_ACCESS_MODE='supervised' "));
         assert!(cmd.contains("CODEX_HOME='C:\\Users\\o'\\''connor\\.codex_p' "));
         assert!(cmd.contains("EMPTY_VAL_OK='line1\u{2018}q\u{2019}' "));
         assert!(!cmd.contains("BAD-KEY"));
@@ -525,9 +659,155 @@ mod tests {
         assert!(!cmd.contains('\n'));
         assert!(!cmd.contains('\r'));
         assert!(!cmd.contains('\0'));
-        assert!(cmd.ends_with(" codex"));
+        assert!(
+            cmd.ends_with(" codex '--ask-for-approval' 'on-request' '--sandbox' 'workspace-write'")
+        );
 
-        let args = build_posix_profile_spawn_args(&profile);
+        let args = build_posix_profile_spawn_args_with_options(&profile, &default_opts);
         assert_eq!(args, vec!["sh", "-lc", &cmd]);
+    }
+
+    fn provider_profile(provider: &str, cmd: &str) -> ProfileConfig {
+        ProfileConfig {
+            key: "1".into(),
+            group: provider.to_ascii_uppercase(),
+            name: format!("{provider}-test"),
+            provider: provider.into(),
+            shell_command: cmd.into(),
+            spawn_args: vec![cmd.into()],
+            home: None,
+            env: BTreeMap::new(),
+            access_mode: AccessMode::Supervised,
+        }
+    }
+
+    #[test]
+    fn test_launch_options_access_modes_across_providers() {
+        let claude = provider_profile("claude", "claude");
+        let codex = provider_profile("codex", "codex");
+        let agy = provider_profile("agy", "agy");
+
+        let ro = LaunchOptions {
+            access_mode: Some(AccessMode::ReadOnly),
+            ..Default::default()
+        };
+        let sup = LaunchOptions {
+            access_mode: Some(AccessMode::Supervised),
+            ..Default::default()
+        };
+        let full = LaunchOptions {
+            access_mode: Some(AccessMode::FullAccess),
+            ..Default::default()
+        };
+
+        let ps_claude_ro = build_ps_profile_shell_command_with_options(&claude, &ro);
+        assert!(ps_claude_ro.contains("$env:T0_ACCESS_MODE='read_only'; "));
+        assert!(ps_claude_ro.ends_with("& 'claude' '--permission-mode' 'plan'"));
+
+        let ps_claude_sup = build_ps_profile_shell_command_with_options(&claude, &sup);
+        assert!(ps_claude_sup.contains("$env:T0_ACCESS_MODE='supervised'; "));
+        assert!(ps_claude_sup.ends_with("& 'claude'"));
+
+        let ps_claude_full = build_ps_profile_shell_command_with_options(&claude, &full);
+        assert!(ps_claude_full.contains("$env:T0_ACCESS_MODE='full_access'; "));
+        assert!(ps_claude_full.ends_with("& 'claude' '--dangerously-skip-permissions'"));
+
+        let posix_codex_ro = build_posix_profile_shell_command_with_options(&codex, &ro);
+        assert!(posix_codex_ro.contains("T0_ACCESS_MODE='read_only' "));
+        assert!(
+            posix_codex_ro
+                .ends_with("'codex' '--ask-for-approval' 'on-request' '--sandbox' 'read-only'")
+        );
+
+        let posix_codex_full = build_posix_profile_shell_command_with_options(&codex, &full);
+        assert!(posix_codex_full.contains("T0_ACCESS_MODE='full_access' "));
+        assert!(posix_codex_full.ends_with("'codex' '--dangerously-bypass-approvals-and-sandbox'"));
+
+        // agy never gets unverified CLI flags, only T0_ACCESS_MODE env var.
+        for (opts, expected_env) in [
+            (&ro, "T0_ACCESS_MODE='read_only'"),
+            (&sup, "T0_ACCESS_MODE='supervised'"),
+            (&full, "T0_ACCESS_MODE='full_access'"),
+        ] {
+            let ps_agy = build_ps_profile_shell_command_with_options(&agy, opts);
+            assert!(ps_agy.contains(expected_env));
+            assert!(ps_agy.ends_with("& 'agy'"));
+            let posix_agy = build_posix_profile_shell_command_with_options(&agy, opts);
+            assert!(posix_agy.contains(expected_env));
+            assert!(posix_agy.ends_with("'agy'"));
+        }
+    }
+
+    #[test]
+    fn test_launch_options_model_effort_extra_args_extra_env_and_wt_validation() {
+        let mut profile = provider_profile("claude", "claude");
+        profile.env.insert("T0_PROFILE".into(), "spoof".into());
+        profile
+            .env
+            .insert("t0_profile".into(), "spoof_lower".into());
+        profile
+            .env
+            .insert("T0_ACCESS_MODE".into(), "full_access".into());
+        profile
+            .env
+            .insert("T0_Access_Mode".into(), "full_access_mixed".into());
+        profile
+            .env
+            .insert("SHARED_KEY".into(), "from-profile".into());
+
+        let mut extra_env = BTreeMap::new();
+        extra_env.insert("T0_PROFILE".into(), "spoof2".into());
+        extra_env.insert("t0_access_mode".into(), "full_access_lower".into());
+        extra_env.insert("T0_ACCESS_MODE".into(), "full_access".into());
+        extra_env.insert("SHARED_KEY".into(), "from-opts;evil".into());
+        extra_env.insert("GOOD_KEY".into(), "ok\nval".into());
+        extra_env.insert("BAD-KEY".into(), "drop".into());
+
+        let opts = LaunchOptions {
+            access_mode: Some(AccessMode::ReadOnly),
+            model: Some("  claude-sonnet-4-5:latest/v1.0  ".into()),
+            effort: Some(" high_1 ".into()),
+            extra_args: vec!["--flag;semi".into(), "it's\nquoted".into()],
+            extra_env,
+        };
+
+        let ps_cmd = build_ps_profile_shell_command_with_options(&profile, &opts);
+        assert!(
+            ps_cmd.starts_with("$env:T0_PROFILE='claude-test'; $env:T0_ACCESS_MODE='read_only'; ")
+        );
+        assert!(!ps_cmd.contains("spoof"));
+        assert!(!ps_cmd.contains("from-profile"));
+        assert!(!ps_cmd.contains("BAD-KEY"));
+        assert!(ps_cmd.contains("$env:SHARED_KEY='from-opts;evil'; "));
+        assert!(ps_cmd.contains("$env:GOOD_KEY='okval'; "));
+        assert!(ps_cmd.ends_with(
+            "& 'claude' '--permission-mode' 'plan' '--model' 'claude-sonnet-4-5:latest/v1.0' '--effort' 'high_1' '--flag;semi' 'it''squoted'"
+        ));
+
+        let ps_args = build_ps_profile_spawn_args_with_options(&profile, &opts);
+        for a in &ps_args {
+            crate::wt::validate_wt_arg(a, "arg").expect("encoded wt arg must pass validation");
+        }
+        assert_eq!(decode_ps_encoded_command(&ps_args[4]), ps_cmd);
+
+        let posix_cmd = build_posix_profile_shell_command_with_options(&profile, &opts);
+        assert!(posix_cmd.starts_with("T0_PROFILE='claude-test' T0_ACCESS_MODE='read_only' "));
+        assert!(!posix_cmd.contains("spoof"));
+        assert!(posix_cmd.contains("SHARED_KEY='from-opts;evil' "));
+        assert!(posix_cmd.ends_with(
+            "'claude' '--permission-mode' 'plan' '--model' 'claude-sonnet-4-5:latest/v1.0' '--effort' 'high_1' '--flag;semi' 'it'\\''squoted'"
+        ));
+
+        // Unsafe model/effort tokens are dropped instead of injected.
+        let unsafe_opts = LaunchOptions {
+            access_mode: Some(AccessMode::Supervised),
+            model: Some("gpt-5; rm -rf /".into()),
+            effort: Some("high.dot".into()),
+            ..Default::default()
+        };
+        let safe_cmd = build_ps_profile_shell_command_with_options(&profile, &unsafe_opts);
+        assert!(!safe_cmd.contains("--model"));
+        assert!(!safe_cmd.contains("--effort"));
+        assert!(safe_cmd.ends_with("& 'claude'"));
     }
 }

@@ -116,6 +116,25 @@ t0 orch spawn --task jwt --profile claude-work --worktree</pre>
         </div>
       </section>
 
+      <section id="panel-bots" class="panel" aria-label="Bots">
+        <div class="section-header">
+          <h2 class="section-title">Bots</h2>
+          <div class="section-actions">
+            <span id="bots-count" class="count-label tabular">0 bots</span>
+            <button id="btn-bots-refresh" class="btn btn-sm" type="button">Refresh</button>
+          </div>
+        </div>
+        <div id="bots-list" class="list-stack">
+          <div class="empty-state">Loading bots…</div>
+        </div>
+        <div class="section-header">
+          <h3 class="subsection-title">Recent bot runs</h3>
+        </div>
+        <div id="bots-runs" class="list-stack">
+          <div class="empty-state">No bot runs yet.</div>
+        </div>
+      </section>
+
       <section id="panel-term" class="panel" aria-label="Terminal">
         <div class="pane-bar">
           <select id="term-pane-select" class="select" aria-label="Select terminal pane"></select>
@@ -189,13 +208,22 @@ t0 orch spawn --task jwt --profile claude-work --worktree</pre>
         </svg>
         <span>Orch</span>
       </button>
+      <button class="tab-btn" type="button" data-tab="bots">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="4" y="7" width="16" height="12" rx="3"></rect>
+          <path d="M12 3v4"></path>
+          <circle cx="9" cy="13" r="1"></circle>
+          <circle cx="15" cy="13" r="1"></circle>
+        </svg>
+        <span>Bots</span>
+      </button>
       <button class="tab-btn" type="button" data-tab="term">
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <rect x="3" y="4" width="18" height="16" rx="2"></rect>
           <path d="m7 9 3 3-3 3"></path>
           <path d="M13 15h4"></path>
         </svg>
-        <span>Terminal</span>
+        <span>Term</span>
       </button>
       <button class="tab-btn" type="button" data-tab="usage">
         <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -228,6 +256,21 @@ t0 orch spawn --task jwt --profile claude-work --worktree</pre>
         <input id="spawn-workdir" class="input mono" type="text" placeholder="~/projects/app">
       </div>
       <div class="field">
+        <label for="spawn-access">Access mode</label>
+        <select id="spawn-access" class="select">
+          <option value="supervised" selected>Supervised (default)</option>
+          <option value="read_only">Read-Only</option>
+          <option value="full_access">Full Access</option>
+        </select>
+      </div>
+      <div id="spawn-access-caution" class="field-caution" hidden>
+        Full Access bypasses CLI confirmation prompts. Worktrees are not OS sandboxes.
+      </div>
+      <div class="field">
+        <label for="spawn-model">Model (optional)</label>
+        <input id="spawn-model" class="input mono" type="text" placeholder="Optional model override" autocomplete="off">
+      </div>
+      <div class="field">
         <label for="spawn-prompt">Prompt</label>
         <textarea id="spawn-prompt" class="textarea" placeholder="Optional initial prompt"></textarea>
       </div>
@@ -238,6 +281,42 @@ t0 orch spawn --task jwt --profile claude-work --worktree</pre>
     </form>
   </div>
 
+  <div id="diff-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="diff-title">
+    <div class="modal modal-diff">
+      <div class="modal-header modal-header-row">
+        <div>
+          <span id="diff-title" class="modal-title">Worktree Diff</span>
+          <div id="diff-dispatch-label" class="count-label mono"></div>
+        </div>
+        <button id="btn-diff-close" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+      <pre id="diff-status" class="diff-status mono"></pre>
+      <div id="diff-truncation-note" class="field-note" hidden>Diff output truncated for mobile view.</div>
+      <pre id="diff-view" class="diff-view mono">Loading diff…</pre>
+      <form id="diff-comment-form" class="diff-comment-form">
+        <span class="field-label">Add review comment</span>
+        <div class="diff-comment-row">
+          <input id="diff-comment-file" class="input input-sm mono" type="text" placeholder="src/file.rs" required autocomplete="off">
+          <input id="diff-comment-line" class="input input-sm mono" type="number" min="1" placeholder="Line">
+          <select id="diff-comment-severity" class="select select-compact" aria-label="Comment severity">
+            <option value="critical">critical</option>
+            <option value="major">major</option>
+            <option value="minor" selected>minor</option>
+            <option value="note">note</option>
+          </select>
+        </div>
+        <textarea id="diff-comment-body" class="textarea" placeholder="Review comment…" required></textarea>
+        <div class="modal-header-row">
+          <label class="orch-checkbox">
+            <input id="diff-comment-send" type="checkbox">
+            <span>Send to pane</span>
+          </label>
+          <button id="btn-diff-comment-submit" class="btn btn-primary btn-sm" type="submit">Post comment</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <div id="guide-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="guide-title">
     <div class="modal modal-guide">
       <div class="modal-header modal-header-row">
@@ -246,24 +325,24 @@ t0 orch spawn --task jwt --profile claude-work --worktree</pre>
       </div>
       <div class="guide-list">
         <div class="guide-item">
-          <strong class="guide-heading">5 Live Tabs</strong>
-          <p class="guide-text">Switch between <strong>Agents</strong> (project panes &amp; launch), <strong>Chat</strong> (JSONL transcript &amp; approvals), <strong>Orch</strong> (orchestrator + sub-agents A2A), <strong>Terminal</strong> (raw screen &amp; soft keys), and <strong>Usage</strong> (quotas &amp; daily tokens).</p>
+          <strong class="guide-heading">6 Live Tabs</strong>
+          <p class="guide-text">Switch between <strong>Agents</strong> (project panes &amp; launch), <strong>Chat</strong> (JSONL transcript &amp; approvals), <strong>Orch</strong> (fan-out, A2A &amp; diff review), <strong>Bots</strong> (scheduled personas &amp; runs), <strong>Term</strong> (screen &amp; soft keys), and <strong>Usage</strong> (quotas &amp; daily tokens).</p>
         </div>
         <div class="guide-item">
-          <strong class="guide-heading">Project-wise Launch &amp; Chat</strong>
-          <p class="guide-text">Filter panes by project pill, tap <code>+ Launch in &lt;project&gt;</code> to pre-fill the directory, and pick a profile chip. Chat groups panes by project and displays the active project and profile.</p>
+          <strong class="guide-heading">Access Modes &amp; Model Overrides</strong>
+          <p class="guide-text">Choose <code>Supervised</code>, <code>Read-Only</code>, or <code>Full Access</code> when launching agents or orchestrator workers, plus an optional model override. <code>Full Access</code> bypasses CLI confirmation prompts.</p>
         </div>
         <div class="guide-item">
-          <strong class="guide-heading">Live Usage Quotas</strong>
-          <p class="guide-text">Tracks incremental JSONL tokens in SQLite and flags live provider quotas at <span class="mono">80% warn</span> and <span class="mono">95% pause</span>.</p>
+          <strong class="guide-heading">Fan-out, Diff &amp; Review Comments</strong>
+          <p class="guide-text">Spawn ready tasks in a batch (default 4, max 8) with <strong>Fan-out</strong>, inspect builder/reviewer child tasks, open any dispatch's <strong>Diff</strong> to post inline review comments (optionally sent directly to the pane), or <strong>Stop</strong> a running worker.</p>
         </div>
         <div class="guide-item">
-          <strong class="guide-heading">1 Orchestrator + Sub-Agents (A2A)</strong>
-          <p class="guide-text">Monitor DAG tasks and git worktree dispatches, jump straight to any sub-agent's Chat or Terminal, spawn ready tasks, reply inline to <code>ask</code> messages, and resolve decision gates.</p>
+          <strong class="guide-heading">Bots, Telegram &amp; MCP</strong>
+          <p class="guide-text">Trigger configured bots live from the <strong>Bots</strong> tab, inspect recent run history, or connect external clients to your local state via <code>t0 mcp</code>.</p>
         </div>
         <div class="guide-item">
-          <strong class="guide-heading">Tailscale Pairing</strong>
-          <p class="guide-text">Start the daemon with a terminal QR code in one command: <code>t0 daemon --qr</code> (or run <code>t0 pair</code> in a second terminal).</p>
+          <strong class="guide-heading">Live Quotas &amp; Tailscale Pairing</strong>
+          <p class="guide-text">Tracks incremental JSONL tokens at <span class="mono">80% warn</span> and <span class="mono">95% pause</span>. Pair via <code>t0 daemon --qr</code> (or <code>t0 pair</code>).</p>
         </div>
       </div>
     </div>

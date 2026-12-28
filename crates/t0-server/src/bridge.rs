@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
-use t0_core::{T0Config, expand_tilde};
+use t0_core::{AccessMode, T0Config, expand_tilde};
 use t0_terminal::{SplitDirection, TerminalBackend};
 
 /// Decoupled bridge connecting `t0-server` HTTP/WebSocket handlers to the
@@ -33,9 +33,140 @@ pub trait DaemonBridge: Send + Sync {
         repo: Option<&str>,
         worktree: bool,
     ) -> Result<Value>;
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_orch_worker_with_options(
+        &self,
+        task_id: &str,
+        profile: &str,
+        repo: Option<&str>,
+        worktree: bool,
+        _access_mode: Option<AccessMode>,
+        _model: Option<&str>,
+        _effort: Option<&str>,
+    ) -> Result<Value> {
+        self.spawn_orch_worker(task_id, profile, repo, worktree)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_orch_worker_capped(
+        &self,
+        task_id: &str,
+        profile: &str,
+        repo: Option<&str>,
+        worktree: bool,
+        access_mode: Option<AccessMode>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        ceiling: AccessMode,
+    ) -> Result<Value> {
+        self.spawn_orch_worker_with_options(
+            task_id,
+            profile,
+            repo,
+            worktree,
+            access_mode.map(|m| m.cap(ceiling)),
+            model,
+            effort,
+        )
+    }
     fn get_bots(&self) -> Result<Value>;
     fn trigger_bot(&self, name: &str) -> Result<Value>;
+    fn trigger_bot_capped(&self, name: &str, _ceiling: AccessMode) -> Result<Value> {
+        self.trigger_bot(name)
+    }
     fn ingest_hook(&self, payload: Value) -> Result<()>;
+
+    // v0.3 extended control-plane methods with safe defaults
+    fn spawn_profile_with_options(
+        &self,
+        profile: &str,
+        workdir: Option<&str>,
+        _access_mode: Option<AccessMode>,
+        _model: Option<&str>,
+    ) -> Result<Value> {
+        self.spawn_profile(profile, workdir)
+    }
+
+    fn deny_pane_with_reason(&self, pane_id: &str, _reason: Option<&str>) -> Result<()> {
+        self.approve_pane(pane_id, false)
+    }
+
+    fn get_orch_diff(&self, _dispatch_id: &str) -> Result<Value> {
+        Err(anyhow!("unsupported: orchestration diff not wired"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn comment_orch_dispatch(
+        &self,
+        _dispatch_id: &str,
+        _file_path: &str,
+        _line_num: Option<i64>,
+        _severity: &str,
+        _body: &str,
+        _send_to_pane: bool,
+    ) -> Result<Value> {
+        Err(anyhow!("unsupported: orchestration comment not wired"))
+    }
+
+    fn stop_orch_worker(&self, _dispatch_id: &str) -> Result<Value> {
+        Err(anyhow!("unsupported: orchestration worker stop not wired"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fanout_orch(
+        &self,
+        _run_id: &str,
+        _profile: &str,
+        _repo: Option<&str>,
+        _worktree: bool,
+        _max_workers: usize,
+        _access_mode: Option<AccessMode>,
+    ) -> Result<Value> {
+        Err(anyhow!("unsupported: orchestration fanout not wired"))
+    }
+
+    fn create_orch_task(
+        &self,
+        _id: &str,
+        _run_id: &str,
+        _name: &str,
+        _spec: &str,
+        _deps: &[String],
+        _parent_task_id: Option<&str>,
+    ) -> Result<Value> {
+        Err(anyhow!(
+            "unsupported: orchestration task creation not wired"
+        ))
+    }
+
+    fn settle_orch_done(
+        &self,
+        _task_id: &str,
+        _dispatch_id: &str,
+        _ok: bool,
+        _summary: &str,
+    ) -> Result<Value> {
+        Err(anyhow!(
+            "unsupported: orchestration task settlement not wired"
+        ))
+    }
+
+    fn post_orch_ask(
+        &self,
+        _run_id: &str,
+        _task_id: Option<&str>,
+        _question: &str,
+        _options: Option<&[String]>,
+    ) -> Result<Value> {
+        Err(anyhow!("unsupported: orchestration ask not wired"))
+    }
+
+    fn worker_read(&self, _dispatch_id: &str, _lines: Option<i32>) -> Result<String> {
+        Err(anyhow!("unsupported: orchestration worker read not wired"))
+    }
+
+    fn list_hosts(&self) -> Result<Value> {
+        Ok(json!({ "hosts": [] }))
+    }
 }
 
 /// Extracts the leaf folder name from a pane's `cwd`, handling both `/` and `\`,

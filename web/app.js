@@ -24,6 +24,11 @@
       messages: [],
       gates: [],
     },
+    bots: {
+      bots: [],
+      runs: [],
+    },
+    diffDispatchId: null,
     ws: null,
     wsRetryMs: 1000,
     termTimer: null,
@@ -72,6 +77,20 @@
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+  }
+
+  function formatEpoch(ts) {
+    const n = Number(ts);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    const ms = n > 1e12 ? n : n * 1000;
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return String(ts);
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const mon = months[d.getMonth()];
+    const day = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    return `${mon} ${day}, ${hh}:${mm}`;
   }
 
   function normalizeStatus(pane) {
@@ -265,6 +284,8 @@
             applyPanes(msg.panes);
           } else if (msg.type === 'orch') {
             refreshOrch();
+          } else if (msg.type === 'bots') {
+            refreshBots();
           } else if (msg.type === 'hook') {
             refreshPanes();
             if (state.activeTab === 'chat' && state.selectedPaneId) {
@@ -315,6 +336,8 @@
     } else if (tab === 'orch') {
       loadProfiles();
       refreshOrch();
+    } else if (tab === 'bots') {
+      refreshBots();
     } else if (tab === 'term') {
       refreshTerm();
       state.termTimer = setInterval(refreshTerm, 2000);
@@ -676,13 +699,23 @@
       .join('');
   }
 
-  function renderOrchProfileControl(taskId) {
+  function renderOrchAccessSelect(attrName, id, labelPrefix) {
+    return `
+      <select class="select select-compact mono" aria-label="${escapeHtml(labelPrefix)} ${escapeHtml(id)}" ${attrName}="${escapeHtml(id)}">
+        <option value="supervised" selected>supervised</option>
+        <option value="read_only">read_only</option>
+        <option value="full_access">full_access</option>
+      </select>
+    `;
+  }
+
+  function renderOrchProfileControl(taskId, attrName = 'data-orch-profile-for') {
     if (state.profiles.length > 0) {
       const options = state.profiles
         .map((p) => `<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)}</option>`)
         .join('');
       return `
-        <select class="select select-compact mono" aria-label="Select profile for task ${escapeHtml(taskId)}" data-orch-profile-for="${escapeHtml(taskId)}">
+        <select class="select select-compact mono" aria-label="Select profile for ${escapeHtml(taskId)}" ${attrName}="${escapeHtml(taskId)}">
           ${options}
         </select>
       `;
@@ -695,8 +728,8 @@
         class="input input-sm mono"
         type="text"
         placeholder="Profile name"
-        aria-label="Profile name for task ${escapeHtml(taskId)}"
-        data-orch-profile-for="${escapeHtml(taskId)}"
+        aria-label="Profile name for ${escapeHtml(taskId)}"
+        ${attrName}="${escapeHtml(taskId)}"
         autocomplete="off"
       >
     `;
@@ -739,6 +772,13 @@
     return matching.length > 0 ? matching[matching.length - 1] : null;
   }
 
+  function accessModeBadgeClass(mode) {
+    const m = String(mode || '').toLowerCase();
+    if (m === 'full_access') return 'badge-coral';
+    if (m === 'supervised') return 'badge-mint';
+    return 'badge-muted';
+  }
+
   function renderTaskRow(task, dispatches) {
     const dispatch = findDispatchForTask(task, dispatches);
     const taskStatus = String(task.status || 'pending');
@@ -749,15 +789,22 @@
     );
     const depsList = Array.isArray(task.deps) ? task.deps : [];
     const paneId = dispatch && dispatch.pane_id ? String(dispatch.pane_id) : '';
+    const dispatchId = dispatch && dispatch.id ? String(dispatch.id) : '';
     const noConfiguredProfiles = state.profilesLoaded && state.profiles.length === 0;
     const repos = discoveredRepoDirs();
     const defaultRepo = repos[0] || '';
+    const isChild = Boolean(task.parent_task_id);
+    const roleTag = task.role ? String(task.role) : '';
+    const accessModeTag = dispatch && dispatch.access_mode ? String(dispatch.access_mode) : '';
 
     return `
-      <div class="orch-task-row">
+      <div class="orch-task-row${isChild ? ' is-child' : ''}">
         <div class="orch-task-head">
-          <span class="orch-task-name">${escapeHtml(task.name || task.id)} <span class="count-label mono">(${escapeHtml(task.id)})</span></span>
-          <span class="orch-badge ${badgeClassForStatus(taskStatus)}">${escapeHtml(taskStatus)}</span>
+          <span class="orch-task-name">${isChild ? '↳ ' : ''}${escapeHtml(task.name || task.id)} <span class="count-label mono">(${escapeHtml(task.id)})</span></span>
+          <span class="orch-msg-meta">
+            ${roleTag ? `<span class="orch-badge badge-muted">${escapeHtml(roleTag)}</span>` : ''}
+            <span class="orch-badge ${badgeClassForStatus(taskStatus)}">${escapeHtml(taskStatus)}</span>
+          </span>
         </div>
         ${task.spec ? `<div class="orch-task-spec">${escapeHtml(task.spec)}</div>` : ''}
         ${task.summary ? `<div class="orch-task-spec">${escapeHtml(task.summary)}</div>` : ''}
@@ -768,12 +815,19 @@
             ${paneId ? `<span>#${escapeHtml(paneId)}</span>` : ''}
             ${dispatch.branch ? `<span>${escapeHtml(dispatch.branch)}</span>` : ''}
             ${dispatch.status ? `<span>${escapeHtml(dispatch.status)}</span>` : ''}
+            ${accessModeTag ? `<span class="orch-badge ${accessModeBadgeClass(accessModeTag)}">${escapeHtml(accessModeTag)}</span>` : ''}
           </div>
         ` : ''}
         <div class="agent-actions">
           ${paneId ? `
             <button class="btn btn-sm" type="button" data-action="orch-chat" data-pane-id="${escapeHtml(paneId)}">Chat</button>
             <button class="btn btn-sm" type="button" data-action="orch-term" data-pane-id="${escapeHtml(paneId)}">Terminal</button>
+          ` : ''}
+          ${dispatchId ? `
+            <button class="btn btn-sm" type="button" data-action="orch-diff" data-dispatch-id="${escapeHtml(dispatchId)}">Diff</button>
+          ` : ''}
+          ${hasLiveDispatch && dispatchId ? `
+            <button class="btn btn-sm btn-danger-sm" type="button" data-action="orch-stop" data-dispatch-id="${escapeHtml(dispatchId)}">Stop</button>
           ` : ''}
           ${isReady && !hasLiveDispatch ? (noConfiguredProfiles ? `
             <div class="orch-spawn-bar">
@@ -782,7 +836,8 @@
             </div>
           ` : `
             <div class="orch-spawn-bar">
-              ${renderOrchProfileControl(task.id)}
+              ${renderOrchProfileControl(task.id, 'data-orch-profile-for')}
+              ${renderOrchAccessSelect('data-orch-access-for', task.id, 'Access mode for task')}
               <input
                 class="input input-sm mono orch-repo-input"
                 type="text"
@@ -801,6 +856,49 @@
             </div>
           `) : ''}
         </div>
+      </div>
+    `;
+  }
+
+  function renderRunFanoutBar(run, runTasks, dispatches) {
+    const readyCount = runTasks.filter((t) => {
+      const st = String(t.status || '').toLowerCase();
+      if (st !== 'ready') return false;
+      const d = findDispatchForTask(t, dispatches);
+      const dst = d ? String(d.status || '').toLowerCase() : '';
+      return !(d && (dst === 'running' || dst === 'active' || dst === 'working'));
+    }).length;
+    if (readyCount === 0) return '';
+
+    const noConfiguredProfiles = state.profilesLoaded && state.profiles.length === 0;
+    const repos = discoveredRepoDirs();
+    const defaultRepo = repos[0] || '';
+    if (noConfiguredProfiles) {
+      return `
+        <div class="orch-fanout-bar">
+          <span class="orch-dispatch-meta">${readyCount} ready — configure profiles with t0 init to fan-out.</span>
+        </div>
+      `;
+    }
+    return `
+      <div class="orch-fanout-bar">
+        ${renderOrchProfileControl(run.id, 'data-orch-fanout-profile-for')}
+        ${renderOrchAccessSelect('data-orch-fanout-access-for', run.id, 'Access mode for fanout')}
+        <input
+          class="input input-sm mono orch-repo-input"
+          type="text"
+          list="orch-repo-list"
+          value="${escapeHtml(defaultRepo)}"
+          placeholder="Repository directory"
+          aria-label="Repository directory for fanout ${escapeHtml(run.id)}"
+          data-orch-fanout-repo-for="${escapeHtml(run.id)}"
+          autocomplete="off"
+        >
+        <label class="orch-checkbox">
+          <input type="checkbox" checked data-orch-fanout-worktree-for="${escapeHtml(run.id)}">
+          <span>Worktree</span>
+        </label>
+        <button class="btn btn-primary btn-sm" type="button" data-action="orch-fanout" data-run-id="${escapeHtml(run.id)}" title="Spawn ready tasks in a batch (default 4, max 8)">Fan-out (${Math.min(readyCount, 4)}/${readyCount}, default 4, max 8)</button>
       </div>
     `;
   }
@@ -835,6 +933,7 @@
               <div class="orch-run-obj">${escapeHtml(run.objective || '')}</div>
               <div class="count-label mono">run: ${escapeHtml(run.id)}</div>
             </div>
+            ${renderRunFanoutBar(run, runTasks, dispatches)}
             <div class="orch-task-list">
               ${runTasks.length > 0
                 ? runTasks.map((t) => renderTaskRow(t, dispatches)).join('')
@@ -1006,7 +1105,7 @@
     }
   }
 
-  async function spawnOrchTask(taskId, profile, repo, worktree) {
+  async function spawnOrchTask(taskId, profile, repo, worktree, accessMode) {
     const cleanProfile = String(profile || '').trim();
     const cleanRepo = String(repo || '').trim();
     if (!cleanProfile) {
@@ -1025,6 +1124,7 @@
           profile: cleanProfile,
           repo: cleanRepo,
           worktree: Boolean(worktree),
+          access_mode: accessMode || 'supervised',
         }),
       });
       showToast(`Spawned ${taskId} on ${cleanProfile}`);
@@ -1032,6 +1132,233 @@
       refreshPanes();
     } catch (err) {
       showToast(`Spawn failed: ${err.message}`);
+    }
+  }
+
+  async function fanoutOrchRun(runId, profile, repo, worktree, accessMode) {
+    const cleanProfile = String(profile || '').trim();
+    const cleanRepo = String(repo || '').trim();
+    if (!cleanProfile) {
+      showToast('Select or enter a profile');
+      return;
+    }
+    try {
+      const res = await apiFetch('/api/orch/fanout', {
+        method: 'POST',
+        body: JSON.stringify({
+          run_id: runId,
+          profile: cleanProfile,
+          repo: cleanRepo || null,
+          worktree: Boolean(worktree),
+          access_mode: accessMode || 'supervised',
+        }),
+      });
+      const count = res && Array.isArray(res.spawned) ? res.spawned.length : null;
+      showToast(
+        count != null
+          ? `Fan-out spawned ${count} task${count === 1 ? '' : 's'} for ${runId} (cap: default 4, max 8)`
+          : `Fan-out started for ${runId} (cap: default 4, max 8)`
+      );
+      refreshOrch();
+      refreshPanes();
+    } catch (err) {
+      showToast(`Fan-out failed: ${err.message}`);
+    }
+  }
+
+  async function stopOrchWorker(dispatchId) {
+    if (!dispatchId) return;
+    try {
+      await apiFetch(`/api/orch/workers/${encodeURIComponent(dispatchId)}/stop`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      showToast(`Stopped worker ${dispatchId}`);
+      refreshOrch();
+      refreshPanes();
+    } catch (err) {
+      showToast(`Stop failed: ${err.message}`);
+    }
+  }
+
+  function renderColoredDiff(diffText) {
+    const raw = String(diffText || '');
+    if (!raw.trim()) {
+      return '<span class="count-label">No diff changes in worktree.</span>';
+    }
+    return raw
+      .split('\n')
+      .map((line) => {
+        const escaped = escapeHtml(line);
+        if (line.startsWith('+') && !line.startsWith('+++')) {
+          return `<span class="diff-add">${escaped}</span>`;
+        }
+        if (line.startsWith('-') && !line.startsWith('---')) {
+          return `<span class="diff-del">${escaped}</span>`;
+        }
+        if (line.startsWith('@@') || line.startsWith('diff --git')) {
+          return `<span class="diff-hunk">${escaped}</span>`;
+        }
+        return escaped;
+      })
+      .join('\n');
+  }
+
+  async function openDiffModal(dispatchId) {
+    if (!dispatchId) return;
+    state.diffDispatchId = String(dispatchId);
+    $('diff-dispatch-label').textContent = `dispatch: ${dispatchId}`;
+    $('diff-status').textContent = '';
+    $('diff-truncation-note').hidden = true;
+    $('diff-view').textContent = 'Loading diff…';
+    $('diff-modal').classList.add('open');
+
+    try {
+      const data = await apiFetch(`/api/orch/diff/${encodeURIComponent(dispatchId)}`);
+      if (state.diffDispatchId !== String(dispatchId)) return;
+      $('diff-status').textContent = (data && data.status_short) ? String(data.status_short).trim() : '';
+      $('diff-truncation-note').hidden = !(data && data.truncated);
+      $('diff-view').innerHTML = renderColoredDiff(data && data.diff);
+    } catch (err) {
+      if (state.diffDispatchId !== String(dispatchId)) return;
+      $('diff-view').textContent = `Unable to load diff: ${err.message}`;
+    }
+  }
+
+  function closeDiffModal() {
+    $('diff-modal').classList.remove('open');
+    state.diffDispatchId = null;
+  }
+
+  async function submitDiffComment(ev) {
+    ev.preventDefault();
+    if (!state.diffDispatchId) return;
+    const filePath = $('diff-comment-file').value.trim();
+    const lineRaw = $('diff-comment-line').value.trim();
+    const lineNum = lineRaw ? Number(lineRaw) : null;
+    const severity = $('diff-comment-severity').value || 'minor';
+    const body = $('diff-comment-body').value.trim();
+    const sendToPane = Boolean($('diff-comment-send').checked);
+    if (!filePath || !body) return;
+
+    try {
+      const res = await apiFetch('/api/orch/comment', {
+        method: 'POST',
+        body: JSON.stringify({
+          dispatch_id: state.diffDispatchId,
+          file_path: filePath,
+          line_num: Number.isFinite(lineNum) && lineNum > 0 ? lineNum : null,
+          severity,
+          body,
+          send_to_pane: sendToPane,
+        }),
+      });
+      $('diff-comment-body').value = '';
+      if (res && res.delivered === true) {
+        showToast('Comment saved and sent to pane');
+      } else if (res && res.delivered === false) {
+        showToast('Comment saved (pane not notified)');
+      } else {
+        showToast('Comment saved');
+      }
+      refreshOrch();
+    } catch (err) {
+      showToast(`Comment failed: ${err.message}`);
+    }
+  }
+
+  function renderBots() {
+    const listEl = $('bots-list');
+    const runsEl = $('bots-runs');
+    const bots = Array.isArray(state.bots.bots) ? state.bots.bots : [];
+    const runs = Array.isArray(state.bots.runs) ? state.bots.runs : [];
+
+    $('bots-count').textContent = `${bots.length} ${bots.length === 1 ? 'bot' : 'bots'}`;
+
+    if (bots.length === 0) {
+      listEl.innerHTML = '<div class="empty-state">No bots configured under ~/.t0/bots/. Run <code>t0 bot init &lt;name&gt;</code>.</div>';
+    } else {
+      listEl.innerHTML = bots
+        .map((bot) => {
+          const name = String(bot.name || '');
+          const enabled = Boolean(bot.enabled);
+          const sched = bot.schedule ? String(bot.schedule) : 'manual';
+          const nextRun = bot.next_run ? String(bot.next_run) : '';
+          return `
+            <div class="card bot-card">
+              <div class="bot-head">
+                <span class="bot-name">${escapeHtml(name)}</span>
+                <span class="orch-msg-meta">
+                  <span class="orch-badge ${enabled ? 'badge-mint' : 'badge-muted'}">${enabled ? 'enabled' : 'disabled'}</span>
+                  <button class="btn btn-primary btn-sm" type="button" data-action="bot-run" data-bot-name="${escapeHtml(name)}">Run</button>
+                </span>
+              </div>
+              <div class="bot-meta mono">
+                <span>profile: ${escapeHtml(bot.profile || '-')}</span>
+                <span>schedule: ${escapeHtml(sched)}</span>
+                ${nextRun ? `<span>next: ${escapeHtml(nextRun)}</span>` : ''}
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+    }
+
+    if (runs.length === 0) {
+      runsEl.innerHTML = '<div class="empty-state">No bot runs yet.</div>';
+    } else {
+      runsEl.innerHTML = runs
+        .map((run) => {
+          const status = String(run.status || 'unknown');
+          const paneId = run.pane_id ? String(run.pane_id) : '';
+          const startedLabel = run.started_at != null ? formatEpoch(run.started_at) : '';
+          return `
+            <div class="card orch-msg-card">
+              <div class="orch-msg-head">
+                <span class="orch-msg-meta">
+                  <span class="orch-badge ${badgeClassForStatus(status)}">${escapeHtml(status)}</span>
+                  <strong>${escapeHtml(run.bot_name || '')}</strong>
+                  <span class="mono">${escapeHtml(run.trigger || '')}</span>
+                  ${paneId ? `<span class="mono">#${escapeHtml(paneId)}</span>` : ''}
+                </span>
+                ${startedLabel ? `<span class="mono">${escapeHtml(startedLabel)}</span>` : ''}
+              </div>
+              ${run.summary ? `<div class="orch-msg-body">${escapeHtml(run.summary)}</div>` : ''}
+            </div>
+          `;
+        })
+        .join('');
+    }
+  }
+
+  async function refreshBots() {
+    if (!state.token) return;
+    try {
+      const data = await apiFetch('/api/bots');
+      state.bots = {
+        bots: Array.isArray(data && data.bots) ? data.bots : [],
+        runs: Array.isArray(data && data.runs) ? data.runs : [],
+      };
+      renderBots();
+    } catch (err) {
+      if (err.message !== 'Unauthorized') {
+        $('bots-list').innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+      }
+    }
+  }
+
+  async function runBot(name) {
+    if (!name) return;
+    try {
+      await apiFetch(`/api/bots/${encodeURIComponent(name)}/run`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      showToast(`Triggered bot ${name}`);
+      refreshBots();
+      refreshPanes();
+    } catch (err) {
+      showToast(`Bot run failed: ${err.message}`);
     }
   }
 
@@ -1197,10 +1524,19 @@
       .join('');
   }
 
+  function syncSpawnAccessCaution() {
+    const accessEl = $('spawn-access');
+    const cautionEl = $('spawn-access-caution');
+    if (accessEl && cautionEl) {
+      cautionEl.hidden = accessEl.value !== 'full_access';
+    }
+  }
+
   async function openSpawnModal(presetWorkdir) {
     if (typeof presetWorkdir === 'string' && presetWorkdir.trim().length > 0) {
       $('spawn-workdir').value = presetWorkdir.trim();
     }
+    syncSpawnAccessCaution();
     $('spawn-modal').classList.add('open');
     renderSpawnProfileChips();
     await loadProfiles();
@@ -1228,15 +1564,20 @@
     const profile = $('spawn-profile').value.trim();
     const workdir = $('spawn-workdir').value.trim() || null;
     const prompt = $('spawn-prompt').value.trim() || null;
+    const accessMode = $('spawn-access').value || 'supervised';
+    const model = $('spawn-model').value.trim() || null;
     if (!profile) return;
 
     try {
       const res = await apiFetch('/api/spawn', {
         method: 'POST',
-        body: JSON.stringify({ profile, workdir, prompt }),
+        body: JSON.stringify({ profile, workdir, prompt, access_mode: accessMode, model }),
       });
       closeSpawnModal();
       $('spawn-prompt').value = '';
+      $('spawn-model').value = '';
+      $('spawn-access').value = 'supervised';
+      syncSpawnAccessCaution();
       showToast(`Started ${profile}`);
       if (res && res.pane_id) {
         state.selectedPaneId = String(res.pane_id);
@@ -1297,9 +1638,23 @@
       renderSpawnProfileChips();
     });
     $('spawn-profile').addEventListener('input', renderSpawnProfileChips);
+    $('spawn-access').addEventListener('change', syncSpawnAccessCaution);
 
     $('spawn-form').addEventListener('submit', submitSpawn);
     $('auth-form').addEventListener('submit', submitAuth);
+
+    $('btn-diff-close').addEventListener('click', closeDiffModal);
+    $('diff-modal').addEventListener('click', (ev) => {
+      if (ev.target === $('diff-modal')) closeDiffModal();
+    });
+    $('diff-comment-form').addEventListener('submit', submitDiffComment);
+
+    $('btn-bots-refresh').addEventListener('click', refreshBots);
+    $('panel-bots').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-action="bot-run"]');
+      if (!btn) return;
+      runBot(btn.dataset.botName);
+    });
 
     $('btn-launch-project').addEventListener('click', (ev) => {
       openSpawnModal(ev.currentTarget.dataset.cwd || '');
@@ -1382,15 +1737,32 @@
       } else if (action === 'orch-spawn') {
         const taskId = btn.dataset.taskId;
         const profileEl = document.querySelector(`[data-orch-profile-for="${CSS.escape(taskId)}"]`);
+        const accessEl = document.querySelector(`[data-orch-access-for="${CSS.escape(taskId)}"]`);
         const repoEl = document.querySelector(`input[data-orch-repo-for="${CSS.escape(taskId)}"]`);
         const worktreeEl = document.querySelector(`input[data-orch-worktree-for="${CSS.escape(taskId)}"]`);
         const profile = profileEl ? profileEl.value.trim() : '';
+        const accessMode = accessEl ? accessEl.value : 'supervised';
         const repo = repoEl ? repoEl.value.trim() : '';
         const worktree = worktreeEl ? Boolean(worktreeEl.checked) : true;
         if (!repo && repoEl) {
           repoEl.focus();
         }
-        spawnOrchTask(taskId, profile, repo, worktree);
+        spawnOrchTask(taskId, profile, repo, worktree, accessMode);
+      } else if (action === 'orch-fanout') {
+        const runId = btn.dataset.runId;
+        const profileEl = document.querySelector(`[data-orch-fanout-profile-for="${CSS.escape(runId)}"]`);
+        const accessEl = document.querySelector(`[data-orch-fanout-access-for="${CSS.escape(runId)}"]`);
+        const repoEl = document.querySelector(`input[data-orch-fanout-repo-for="${CSS.escape(runId)}"]`);
+        const worktreeEl = document.querySelector(`input[data-orch-fanout-worktree-for="${CSS.escape(runId)}"]`);
+        const profile = profileEl ? profileEl.value.trim() : '';
+        const accessMode = accessEl ? accessEl.value : 'supervised';
+        const repo = repoEl ? repoEl.value.trim() : '';
+        const worktree = worktreeEl ? Boolean(worktreeEl.checked) : true;
+        fanoutOrchRun(runId, profile, repo, worktree, accessMode);
+      } else if (action === 'orch-diff') {
+        openDiffModal(btn.dataset.dispatchId);
+      } else if (action === 'orch-stop') {
+        stopOrchWorker(btn.dataset.dispatchId);
       } else if (action === 'orch-reply-option') {
         sendOrchReply(
           btn.dataset.runId,
@@ -1470,6 +1842,7 @@
       if (ev.key === 'Escape') {
         closeGuideModal();
         closeSpawnModal();
+        closeDiffModal();
       }
     });
 

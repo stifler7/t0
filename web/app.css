@@ -208,6 +208,16 @@ code {
   background: rgba(248, 113, 113, 0.1);
 }
 
+.btn-danger-sm {
+  background: transparent;
+  color: var(--error);
+  border-color: rgba(248, 113, 113, 0.38);
+}
+
+.btn-danger-sm:hover {
+  background: rgba(248, 113, 113, 0.1);
+}
+
 .btn-ghost {
   background: transparent;
   border-color: transparent;
@@ -721,6 +731,22 @@ code {
   background: var(--canvas-raised);
 }
 
+.orch-task-row.is-child {
+  margin-left: 16px;
+  border-left: 2px solid var(--rim);
+}
+
+.orch-fanout-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--hairline);
+  background: var(--canvas-raised);
+}
+
 .orch-task-head {
   display: flex;
   align-items: center;
@@ -1054,7 +1080,7 @@ progress.quota-track.pause::-moz-progress-bar {
 
 .tabbar {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(6, 1fr);
   border-top: 1px solid var(--hairline);
   background: var(--canvas-raised);
   padding-bottom: var(--safe-bottom);
@@ -1068,19 +1094,19 @@ progress.quota-track.pause::-moz-progress-bar {
   align-items: center;
   justify-content: center;
   gap: 4px;
-  min-height: 60px;
-  padding: 8px 4px;
+  min-height: 58px;
+  padding: 6px 2px;
   border: none;
   background: transparent;
   color: var(--ink-secondary);
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 500;
   cursor: pointer;
 }
 
 .tab-btn svg {
-  width: 21px;
-  height: 21px;
+  width: 19px;
+  height: 19px;
   stroke: currentColor;
   fill: none;
   stroke-width: 1.6;
@@ -1175,6 +1201,113 @@ progress.quota-track.pause::-moz-progress-bar {
 
 .field-note[hidden] {
   display: none;
+}
+
+.field-caution {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--error);
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid rgba(248, 113, 113, 0.38);
+  background: rgba(248, 113, 113, 0.08);
+}
+
+.field-caution[hidden] {
+  display: none;
+}
+
+.modal-diff {
+  max-width: 640px;
+}
+
+.diff-status {
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-control);
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  white-space: pre-wrap;
+  max-height: 90px;
+  overflow: auto;
+}
+
+.diff-status:empty {
+  display: none;
+}
+
+.diff-view {
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-control);
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--ink);
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre;
+}
+
+.diff-add {
+  color: var(--accent);
+}
+
+.diff-del {
+  color: var(--error);
+}
+
+.diff-hunk {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.diff-comment-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+
+.diff-comment-row {
+  display: grid;
+  grid-template-columns: 1fr 90px 110px;
+  gap: 8px;
+}
+
+@media (max-width: 520px) {
+  .diff-comment-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+.bot-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.bot-name {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.bot-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  font-size: 12px;
+  color: var(--ink-secondary);
 }
 
 .guide-list {

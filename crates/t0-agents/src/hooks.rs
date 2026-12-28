@@ -877,7 +877,12 @@ mod tests {
         let cfg = T0Config {
             general: GeneralConfig::default(),
             server: ServerConfig::default(),
-            hooks: HooksConfig { enabled: true },
+            hooks: HooksConfig {
+                enabled: true,
+                notify: Default::default(),
+            },
+            telegram: Default::default(),
+            hosts: BTreeMap::new(),
             profiles: vec![
                 ProfileConfig {
                     key: "1".into(),
@@ -888,6 +893,7 @@ mod tests {
                     spawn_args: vec!["claude".into()],
                     home: Some(claude_home.to_string_lossy().to_string()),
                     env: BTreeMap::new(),
+                    access_mode: Default::default(),
                 },
                 ProfileConfig {
                     key: "2".into(),
@@ -898,6 +904,7 @@ mod tests {
                     spawn_args: vec!["codex".into()],
                     home: Some(codex_home.to_string_lossy().to_string()),
                     env: BTreeMap::new(),
+                    access_mode: Default::default(),
                 },
             ],
             shells: Vec::new(),

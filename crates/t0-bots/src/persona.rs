@@ -25,6 +25,14 @@ pub struct BotConfig {
     pub enabled: bool,
     #[serde(default)]
     pub heartbeat_only: bool,
+    #[serde(default)]
+    pub precheck_cmd: Option<String>,
+    #[serde(default)]
+    pub headless: bool,
+    #[serde(default)]
+    pub access_mode: Option<String>,
+    #[serde(default)]
+    pub notify_webhook_env: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +61,84 @@ impl BotPersona {
         let sched = parse_cron_schedule(expr)?;
         Ok(sched.after(&after).next())
     }
+
+    /// Builds a clean, control-character-sanitized single-line instruction referencing
+    /// the bot's `SOUL.md` and `MEMORY.md` paths plus an optional trigger message.
+    pub fn build_prompt(&self, trigger_message: Option<&str>) -> String {
+        let soul_path = sanitize_single_line(&self.dir.join("SOUL.md").display().to_string());
+        let memory_path = sanitize_single_line(&self.dir.join("MEMORY.md").display().to_string());
+        let name = sanitize_single_line(&self.config.name);
+
+        let mut prompt = format!(
+            "Run bot '{name}'. Read persona instructions at {soul_path} and memory at {memory_path}."
+        );
+        if self.config.heartbeat_only {
+            prompt.push_str(" Heartbeat mode: report concise findings and exit.");
+        }
+        if let Some(msg) = trigger_message {
+            let clean = sanitize_single_line(msg);
+            if !clean.is_empty() {
+                prompt.push_str(" Trigger: ");
+                prompt.push_str(&clean);
+            }
+        }
+        prompt
+    }
+
+    /// Runs the optional `precheck_cmd` in `self.resolved_cwd()`.
+    /// Returns `Ok(true)` if `precheck_cmd` is unset/blank, or if the command exits
+    /// successfully with non-empty trimmed stdout.
+    pub fn run_precheck(&self) -> Result<bool> {
+        let Some(cmd) = self.config.precheck_cmd.as_deref() else {
+            return Ok(true);
+        };
+        let cmd = cmd.trim();
+        if cmd.is_empty() {
+            return Ok(true);
+        }
+        if cmd.contains('\0') {
+            bail!("precheck_cmd must not contain NUL bytes");
+        }
+
+        let cwd = self.resolved_cwd();
+
+        #[cfg(windows)]
+        let out = match std::process::Command::new("pwsh")
+            .args(["-NoProfile", "-Command", cmd])
+            .current_dir(&cwd)
+            .output()
+        {
+            Ok(output) => output,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-Command", cmd])
+                    .current_dir(&cwd)
+                    .output()
+                    .with_context(|| format!("running precheck_cmd in {}", cwd.display()))?
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("running precheck_cmd in {}", cwd.display()));
+            }
+        };
+
+        #[cfg(not(windows))]
+        let out = std::process::Command::new("sh")
+            .args(["-lc", cmd])
+            .current_dir(&cwd)
+            .output()
+            .with_context(|| format!("running precheck_cmd in {}", cwd.display()))?;
+
+        Ok(out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty())
+    }
+}
+
+fn sanitize_single_line(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Validates a bot identifier strictly against path traversal, hidden files,
@@ -198,6 +284,10 @@ pub fn init_sample_bot(bots_dir: &Path, name: &str, profile: &str) -> Result<Pat
         watch_dir: None,
         enabled: true,
         heartbeat_only: true,
+        precheck_cmd: None,
+        headless: false,
+        access_mode: None,
+        notify_webhook_env: None,
     };
 
     let toml_text = toml::to_string_pretty(&config).context("serializing bot.toml")?;

@@ -2,8 +2,103 @@ use crate::detect::{command_exists, expand_tilde, home_dir};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMode {
+    ReadOnly,
+    #[default]
+    Supervised,
+    FullAccess,
+}
+
+impl AccessMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::ReadOnly => Self::Supervised,
+            Self::Supervised => Self::FullAccess,
+            Self::FullAccess => Self::ReadOnly,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "Read-Only",
+            Self::Supervised => "Supervised",
+            Self::FullAccess => "Full Access",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Supervised => "supervised",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::ReadOnly => 0,
+            Self::Supervised => 1,
+            Self::FullAccess => 2,
+        }
+    }
+
+    /// Caps `self` at `max`, returning the stricter (lower-privilege) of the two.
+    pub fn cap(self, max: Self) -> Self {
+        if self.rank() <= max.rank() { self } else { max }
+    }
+
+    pub fn cli_flags(self, provider: &str) -> Vec<String> {
+        match provider.trim().to_ascii_lowercase().as_str() {
+            "claude" => match self {
+                Self::ReadOnly => vec!["--permission-mode".into(), "plan".into()],
+                Self::Supervised => Vec::new(),
+                Self::FullAccess => vec!["--dangerously-skip-permissions".into()],
+            },
+            "codex" => match self {
+                Self::ReadOnly => vec![
+                    "--ask-for-approval".into(),
+                    "on-request".into(),
+                    "--sandbox".into(),
+                    "read-only".into(),
+                ],
+                Self::Supervised => vec![
+                    "--ask-for-approval".into(),
+                    "on-request".into(),
+                    "--sandbox".into(),
+                    "workspace-write".into(),
+                ],
+                Self::FullAccess => vec!["--dangerously-bypass-approvals-and-sandbox".into()],
+            },
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl fmt::Display for AccessMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AccessMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "read-only" | "read_only" | "ro" => Ok(Self::ReadOnly),
+            "supervised" | "default" => Ok(Self::Supervised),
+            "full-access" | "full_access" | "yolo" => Ok(Self::FullAccess),
+            other => anyhow::bail!("unknown access mode: '{other}'"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -38,6 +133,8 @@ pub struct GeneralConfig {
     pub terminal: String,
     #[serde(default)]
     pub default_mode: LaunchMode,
+    #[serde(default)]
+    pub default_access_mode: AccessMode,
     #[serde(default = "default_db_path")]
     pub db_path: String,
 }
@@ -55,6 +152,7 @@ impl Default for GeneralConfig {
         Self {
             terminal: default_terminal(),
             default_mode: LaunchMode::Work,
+            default_access_mode: AccessMode::default(),
             db_path: default_db_path(),
         }
     }
@@ -85,10 +183,73 @@ impl Default for ServerConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotifyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_webhook_url_env")]
+    pub webhook_url_env: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+}
+
+fn default_webhook_url_env() -> String {
+    "T0_NOTIFY_WEBHOOK_URL".to_string()
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            webhook_url_env: default_webhook_url_env(),
+            events: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HooksConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub notify: NotifyConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelegramSection {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_tg_token_env")]
+    pub bot_token_env: String,
+    #[serde(default)]
+    pub allowed_user_ids: Vec<i64>,
+}
+
+fn default_tg_token_env() -> String {
+    "T0_TELEGRAM_BOT_TOKEN".to_string()
+}
+
+impl Default for TelegramSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bot_token_env: default_tg_token_env(),
+            allowed_user_ids: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostConfig {
+    pub url: String,
+    #[serde(default = "default_host_token_env")]
+    pub token_env: String,
+    #[serde(default)]
+    pub ssh: Option<String>,
+}
+
+fn default_host_token_env() -> String {
+    "T0_HOST_TOKEN".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +266,8 @@ pub struct ProfileConfig {
     pub home: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub access_mode: AccessMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +287,10 @@ pub struct T0Config {
     pub server: ServerConfig,
     #[serde(default)]
     pub hooks: HooksConfig,
+    #[serde(default)]
+    pub telegram: TelegramSection,
+    #[serde(default)]
+    pub hosts: BTreeMap<String, HostConfig>,
     #[serde(default)]
     pub profiles: Vec<ProfileConfig>,
     #[serde(default)]
@@ -230,6 +397,7 @@ impl T0Config {
                 provider: "codex".into(),
                 home: Some(tilde_home),
                 env,
+                access_mode: AccessMode::default(),
             });
         }
 
@@ -265,6 +433,7 @@ impl T0Config {
                 provider: "claude".into(),
                 home: Some(tilde_home),
                 env,
+                access_mode: AccessMode::default(),
             });
         }
 
@@ -279,6 +448,7 @@ impl T0Config {
                 spawn_args: make_spawn("agy"),
                 home: Some("~/.gemini/antigravity-cli".into()),
                 env: BTreeMap::new(),
+                access_mode: AccessMode::default(),
             });
         }
 
@@ -349,6 +519,8 @@ impl T0Config {
             general: GeneralConfig::default(),
             server: ServerConfig::default(),
             hooks: HooksConfig::default(),
+            telegram: TelegramSection::default(),
+            hosts: BTreeMap::new(),
             profiles,
             shells,
         }
@@ -450,5 +622,132 @@ mod tests {
             claude_env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
             Some(expand_tilde("~/.claude_work").to_string_lossy().as_ref())
         );
+    }
+
+    #[test]
+    fn access_mode_parsing_cycling_display_and_cli_flags() {
+        assert_eq!(AccessMode::default(), AccessMode::Supervised);
+        assert_eq!(AccessMode::ReadOnly.next(), AccessMode::Supervised);
+        assert_eq!(AccessMode::Supervised.next(), AccessMode::FullAccess);
+        assert_eq!(AccessMode::FullAccess.next(), AccessMode::ReadOnly);
+
+        assert_eq!(AccessMode::ReadOnly.label(), "Read-Only");
+        assert_eq!(AccessMode::Supervised.label(), "Supervised");
+        assert_eq!(AccessMode::FullAccess.label(), "Full Access");
+
+        assert_eq!(AccessMode::ReadOnly.as_str(), "read_only");
+        assert_eq!(AccessMode::Supervised.as_str(), "supervised");
+        assert_eq!(AccessMode::FullAccess.as_str(), "full_access");
+
+        assert_eq!(
+            AccessMode::FullAccess.cap(AccessMode::ReadOnly),
+            AccessMode::ReadOnly
+        );
+        assert_eq!(
+            AccessMode::FullAccess.cap(AccessMode::Supervised),
+            AccessMode::Supervised
+        );
+        assert_eq!(
+            AccessMode::ReadOnly.cap(AccessMode::FullAccess),
+            AccessMode::ReadOnly
+        );
+        assert_eq!(
+            AccessMode::Supervised.cap(AccessMode::FullAccess),
+            AccessMode::Supervised
+        );
+
+        for mode in [
+            AccessMode::ReadOnly,
+            AccessMode::Supervised,
+            AccessMode::FullAccess,
+        ] {
+            let roundtrip: AccessMode = mode.to_string().parse().unwrap();
+            assert_eq!(roundtrip, mode);
+        }
+
+        for alias in ["read-only", "read_only", "ro", " RO "] {
+            assert_eq!(alias.parse::<AccessMode>().unwrap(), AccessMode::ReadOnly);
+        }
+        for alias in ["supervised", "default", "DEFAULT"] {
+            assert_eq!(alias.parse::<AccessMode>().unwrap(), AccessMode::Supervised);
+        }
+        for alias in ["full-access", "full_access", "yolo", "YOLO"] {
+            assert_eq!(alias.parse::<AccessMode>().unwrap(), AccessMode::FullAccess);
+        }
+        assert!("unrestricted".parse::<AccessMode>().is_err());
+
+        assert_eq!(
+            AccessMode::ReadOnly.cli_flags("Claude"),
+            vec!["--permission-mode", "plan"]
+        );
+        assert!(AccessMode::Supervised.cli_flags("CLAUDE").is_empty());
+        assert_eq!(
+            AccessMode::FullAccess.cli_flags("claude"),
+            vec!["--dangerously-skip-permissions"]
+        );
+
+        assert_eq!(
+            AccessMode::ReadOnly.cli_flags("Codex"),
+            vec!["--ask-for-approval", "on-request", "--sandbox", "read-only"]
+        );
+        assert_eq!(
+            AccessMode::Supervised.cli_flags("codex"),
+            vec![
+                "--ask-for-approval",
+                "on-request",
+                "--sandbox",
+                "workspace-write"
+            ]
+        );
+        assert_eq!(
+            AccessMode::FullAccess.cli_flags("CODEX"),
+            vec!["--dangerously-bypass-approvals-and-sandbox"]
+        );
+
+        for mode in [
+            AccessMode::ReadOnly,
+            AccessMode::Supervised,
+            AccessMode::FullAccess,
+        ] {
+            assert!(mode.cli_flags("agy").is_empty());
+            assert!(mode.cli_flags("other").is_empty());
+        }
+    }
+
+    #[test]
+    fn legacy_v02_toml_parses_with_v03_defaults() {
+        let legacy_toml = r#"
+[general]
+terminal = "wezterm"
+default_mode = "split"
+db_path = "~/.t0/t0.db"
+
+[server]
+bind = "127.0.0.1"
+port = 7420
+
+[hooks]
+enabled = true
+
+[[profiles]]
+key = "1"
+group = "CODEX"
+name = "codex"
+provider = "codex"
+shell_command = "codex"
+spawn_args = ["codex"]
+"#;
+        let cfg: T0Config = toml::from_str(legacy_toml).expect("legacy v0.2 TOML must parse");
+        assert_eq!(cfg.general.default_access_mode, AccessMode::Supervised);
+        assert!(cfg.hooks.enabled);
+        assert!(!cfg.hooks.notify.enabled);
+        assert_eq!(cfg.hooks.notify.webhook_url_env, "T0_NOTIFY_WEBHOOK_URL");
+        assert!(cfg.hooks.notify.events.is_empty());
+        assert!(!cfg.telegram.enabled);
+        assert_eq!(cfg.telegram.bot_token_env, "T0_TELEGRAM_BOT_TOKEN");
+        assert!(cfg.telegram.allowed_user_ids.is_empty());
+        assert!(cfg.hosts.is_empty());
+        assert_eq!(cfg.profiles.len(), 1);
+        assert_eq!(cfg.profiles[0].access_mode, AccessMode::Supervised);
     }
 }

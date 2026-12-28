@@ -80,7 +80,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     owner_dispatch_id TEXT,
     lease_expires_at INTEGER,
     summary TEXT,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    parent_task_id TEXT,
+    role TEXT,
+    verify_cmd TEXT,
+    spec_file TEXT
 );
 
 CREATE TABLE IF NOT EXISTS dispatches (
@@ -92,7 +96,31 @@ CREATE TABLE IF NOT EXISTS dispatches (
     branch TEXT,
     status TEXT NOT NULL,
     started_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    parent_dispatch_id TEXT,
+    access_mode TEXT
+);
+
+CREATE TABLE IF NOT EXISTS bot_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_name TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    slot_key TEXT,
+    status TEXT NOT NULL,
+    pane_id TEXT,
+    summary TEXT,
+    started_at INTEGER NOT NULL,
     finished_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS review_comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dispatch_id TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    line_num INTEGER,
+    severity TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -124,6 +152,8 @@ CREATE INDEX IF NOT EXISTS idx_tasks_run_status ON tasks(run_id, status);
 CREATE INDEX IF NOT EXISTS idx_dispatches_task ON dispatches(task_id);
 CREATE INDEX IF NOT EXISTS idx_messages_run_consumed ON messages(run_id, consumed, id);
 CREATE INDEX IF NOT EXISTS idx_gates_run ON decision_gates(run_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_runs_slot ON bot_runs(bot_name, slot_key) WHERE slot_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_review_comments_dispatch ON review_comments(dispatch_id, id);
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +232,14 @@ pub struct TaskRecord {
     pub lease_expires_at: Option<i64>,
     pub summary: Option<String>,
     pub updated_at: i64,
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    #[serde(default)]
+    pub spec_file: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +253,34 @@ pub struct DispatchRecord {
     pub status: String,
     pub started_at: i64,
     pub finished_at: Option<i64>,
+    #[serde(default)]
+    pub parent_dispatch_id: Option<String>,
+    #[serde(default)]
+    pub access_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotRunRecord {
+    pub id: i64,
+    pub bot_name: String,
+    pub trigger: String,
+    pub slot_key: Option<String>,
+    pub status: String,
+    pub pane_id: Option<String>,
+    pub summary: Option<String>,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewCommentRecord {
+    pub id: i64,
+    pub dispatch_id: String,
+    pub file_path: String,
+    pub line_num: Option<i64>,
+    pub severity: String,
+    pub body: String,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,12 +330,63 @@ impl Store {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
         conn.execute_batch(SCHEMA_SQL)
             .context("initializing t0 sqlite schema and PRAGMAs")?;
+        Self::migrate_schema(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    fn migrate_schema(conn: &mut Connection) -> Result<()> {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting migrate_schema transaction")?;
+        Self::ensure_table_columns(
+            &tx,
+            "tasks",
+            &[
+                ("parent_task_id", "TEXT"),
+                ("role", "TEXT"),
+                ("verify_cmd", "TEXT"),
+                ("spec_file", "TEXT"),
+            ],
+        )?;
+        Self::ensure_table_columns(
+            &tx,
+            "dispatches",
+            &[("parent_dispatch_id", "TEXT"), ("access_mode", "TEXT")],
+        )?;
+        tx.commit()
+            .context("committing migrate_schema transaction")?;
+        Ok(())
+    }
+
+    fn ensure_table_columns(
+        conn: &Connection,
+        table: &str,
+        columns: &[(&str, &str)],
+    ) -> Result<()> {
+        if !matches!(table, "tasks" | "dispatches") {
+            bail!("unsupported migration table '{table}'");
+        }
+        let pragma = format!("PRAGMA table_info({table})");
+        let existing: HashSet<String> = {
+            let mut stmt = conn.prepare(&pragma)?;
+            stmt.query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<HashSet<String>>>()
+                .with_context(|| format!("inspecting PRAGMA table_info({table})"))?
+        };
+
+        for (col_name, col_type) in columns {
+            if !existing.contains(*col_name) {
+                let alter = format!("ALTER TABLE {table} ADD COLUMN {col_name} {col_type}");
+                conn.execute(&alter, [])
+                    .with_context(|| format!("adding column {table}.{col_name}"))?;
+            }
+        }
+        Ok(())
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -769,12 +886,48 @@ impl Store {
         spec: &str,
         deps: &[String],
     ) -> Result<TaskRecord> {
+        self.create_task_extended(id, run_id, name, spec, deps, None, None, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_task_extended(
+        &self,
+        id: &str,
+        run_id: &str,
+        name: &str,
+        spec: &str,
+        deps: &[String],
+        parent_task_id: Option<&str>,
+        role: Option<&str>,
+        verify_cmd: Option<&str>,
+        spec_file: Option<&str>,
+    ) -> Result<TaskRecord> {
         let now = now_secs();
         let deps_json = serde_json::to_string(deps).context("serializing task deps")?;
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("starting create_task transaction")?;
+
+        if let Some(parent_id) = parent_task_id {
+            if parent_id == id {
+                bail!("task '{id}' cannot be its own parent");
+            }
+            let parent_run_id: Option<String> = tx
+                .query_row(
+                    "SELECT run_id FROM tasks WHERE id = ?1",
+                    params![parent_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .with_context(|| format!("checking parent task '{parent_id}'"))?;
+            let Some(parent_run_id) = parent_run_id else {
+                bail!("parent task '{parent_id}' not found");
+            };
+            if parent_run_id != run_id {
+                bail!("parent task '{parent_id}' belongs to run '{parent_run_id}', not '{run_id}'");
+            }
+        }
 
         let mut all_deps_completed = true;
         for dep in deps {
@@ -807,9 +960,21 @@ impl Store {
         };
 
         tx.execute(
-            "INSERT INTO tasks (id, run_id, name, spec, deps_json, status, owner_dispatch_id, lease_expires_at, summary, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, ?7)",
-            params![id, run_id, name, spec, deps_json, status, now],
+            "INSERT INTO tasks (id, run_id, name, spec, deps_json, status, owner_dispatch_id, lease_expires_at, summary, updated_at, parent_task_id, role, verify_cmd, spec_file)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                id,
+                run_id,
+                name,
+                spec,
+                deps_json,
+                status,
+                now,
+                parent_task_id,
+                role,
+                verify_cmd,
+                spec_file
+            ],
         )
         .with_context(|| format!("creating task '{id}' in run '{run_id}'"))?;
         tx.commit().context("committing create_task")?;
@@ -824,13 +989,17 @@ impl Store {
             lease_expires_at: None,
             summary: None,
             updated_at: now,
+            parent_task_id: parent_task_id.map(str::to_string),
+            role: role.map(str::to_string),
+            verify_cmd: verify_cmd.map(str::to_string),
+            spec_file: spec_file.map(str::to_string),
         })
     }
 
     pub fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT id, run_id, name, spec, deps_json, status, owner_dispatch_id, lease_expires_at, summary, updated_at
+            "SELECT id, run_id, name, spec, deps_json, status, owner_dispatch_id, lease_expires_at, summary, updated_at, parent_task_id, role, verify_cmd, spec_file
              FROM tasks
              WHERE id = ?1",
             params![task_id],
@@ -843,7 +1012,7 @@ impl Store {
     pub fn list_tasks(&self, run_id: &str) -> Result<Vec<TaskRecord>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, run_id, name, spec, deps_json, status, owner_dispatch_id, lease_expires_at, summary, updated_at
+            "SELECT id, run_id, name, spec, deps_json, status, owner_dispatch_id, lease_expires_at, summary, updated_at, parent_task_id, role, verify_cmd, spec_file
              FROM tasks
              WHERE run_id = ?1
              ORDER BY updated_at ASC, id ASC",
@@ -958,14 +1127,16 @@ impl Store {
     pub fn record_dispatch(&self, dispatch: &DispatchRecord) -> Result<()> {
         let conn = self.lock()?;
         conn.execute(
-            "INSERT INTO dispatches (id, task_id, pane_id, profile, worktree_path, branch, status, started_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO dispatches (id, task_id, pane_id, profile, worktree_path, branch, status, started_at, finished_at, parent_dispatch_id, access_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                 pane_id = COALESCE(excluded.pane_id, dispatches.pane_id),
                 worktree_path = COALESCE(excluded.worktree_path, dispatches.worktree_path),
                 branch = COALESCE(excluded.branch, dispatches.branch),
                 status = excluded.status,
-                finished_at = COALESCE(excluded.finished_at, dispatches.finished_at)",
+                finished_at = COALESCE(excluded.finished_at, dispatches.finished_at),
+                parent_dispatch_id = COALESCE(excluded.parent_dispatch_id, dispatches.parent_dispatch_id),
+                access_mode = COALESCE(excluded.access_mode, dispatches.access_mode)",
             params![
                 dispatch.id,
                 dispatch.task_id,
@@ -975,17 +1146,55 @@ impl Store {
                 dispatch.branch,
                 dispatch.status,
                 dispatch.started_at,
-                dispatch.finished_at
+                dispatch.finished_at,
+                dispatch.parent_dispatch_id,
+                dispatch.access_mode
             ],
         )
         .with_context(|| format!("recording dispatch '{}'", dispatch.id))?;
         Ok(())
     }
 
+    pub fn get_dispatch(&self, dispatch_id: &str) -> Result<Option<DispatchRecord>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, task_id, pane_id, profile, worktree_path, branch, status, started_at, finished_at, parent_dispatch_id, access_mode
+             FROM dispatches
+             WHERE id = ?1",
+            params![dispatch_id],
+            row_to_dispatch,
+        )
+        .optional()
+        .context("fetching dispatch")
+    }
+
+    pub fn update_dispatch_status(&self, dispatch_id: &str, status: &str) -> Result<bool> {
+        let is_terminal = matches!(status, "completed" | "failed" | "stopped" | "released");
+        let conn = self.lock()?;
+        let changed = if is_terminal {
+            let now = now_secs();
+            conn.execute(
+                "UPDATE dispatches
+                 SET status = ?1, finished_at = ?2
+                 WHERE id = ?3",
+                params![status, now, dispatch_id],
+            )
+        } else {
+            conn.execute(
+                "UPDATE dispatches
+                 SET status = ?1
+                 WHERE id = ?2",
+                params![status, dispatch_id],
+            )
+        }
+        .with_context(|| format!("updating dispatch '{dispatch_id}' status"))?;
+        Ok(changed == 1)
+    }
+
     pub fn list_dispatches(&self, run_id: &str) -> Result<Vec<DispatchRecord>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT d.id, d.task_id, d.pane_id, d.profile, d.worktree_path, d.branch, d.status, d.started_at, d.finished_at
+            "SELECT d.id, d.task_id, d.pane_id, d.profile, d.worktree_path, d.branch, d.status, d.started_at, d.finished_at, d.parent_dispatch_id, d.access_mode
              FROM dispatches d
              INNER JOIN tasks t ON d.task_id = t.id
              WHERE t.run_id = ?1
@@ -1378,7 +1587,7 @@ impl Store {
 
         let tasks = {
             let mut stmt = tx.prepare(
-                "SELECT id, run_id, name, spec, deps_json, status, owner_dispatch_id, lease_expires_at, summary, updated_at
+                "SELECT id, run_id, name, spec, deps_json, status, owner_dispatch_id, lease_expires_at, summary, updated_at, parent_task_id, role, verify_cmd, spec_file
                  FROM tasks
                  ORDER BY updated_at ASC, id ASC",
             )?;
@@ -1388,7 +1597,7 @@ impl Store {
 
         let dispatches = {
             let mut stmt = tx.prepare(
-                "SELECT id, task_id, pane_id, profile, worktree_path, branch, status, started_at, finished_at
+                "SELECT id, task_id, pane_id, profile, worktree_path, branch, status, started_at, finished_at, parent_dispatch_id, access_mode
                  FROM dispatches
                  ORDER BY started_at ASC, id ASC",
             )?;
@@ -1420,6 +1629,159 @@ impl Store {
             .context("committing orch_snapshot transaction")?;
         Ok((runs, tasks, dispatches, messages, gates))
     }
+
+    // ---------------------------------------------------------------------
+    // Bot runs & Review comments
+    // ---------------------------------------------------------------------
+
+    pub fn claim_bot_run(
+        &self,
+        bot_name: &str,
+        trigger: &str,
+        slot_key: Option<&str>,
+    ) -> Result<Option<i64>> {
+        let now = now_secs();
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting claim_bot_run transaction")?;
+        let changed = tx
+            .execute(
+                "INSERT OR IGNORE INTO bot_runs (bot_name, trigger, slot_key, status, pane_id, summary, started_at, finished_at)
+                 VALUES (?1, ?2, ?3, 'running', NULL, NULL, ?4, NULL)",
+                params![bot_name, trigger, slot_key, now],
+            )
+            .with_context(|| format!("claiming bot run for '{bot_name}'"))?;
+        if changed == 0 {
+            tx.rollback().ok();
+            return Ok(None);
+        }
+        let id = tx.last_insert_rowid();
+        tx.commit().context("committing claim_bot_run")?;
+        Ok(Some(id))
+    }
+
+    pub fn finish_bot_run(
+        &self,
+        id: i64,
+        status: &str,
+        pane_id: Option<&str>,
+        summary: Option<&str>,
+    ) -> Result<()> {
+        let finished_at = if status == "running" {
+            None
+        } else {
+            Some(now_secs())
+        };
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE bot_runs
+                 SET status = ?1,
+                     pane_id = COALESCE(?2, pane_id),
+                     summary = COALESCE(?3, summary),
+                     finished_at = ?4
+                 WHERE id = ?5",
+                params![status, pane_id, summary, finished_at, id],
+            )
+            .with_context(|| format!("finishing bot run #{id}"))?;
+        if changed == 0 {
+            bail!("bot run #{id} not found");
+        }
+        Ok(())
+    }
+
+    pub fn list_bot_runs(&self, bot_name: Option<&str>, limit: usize) -> Result<Vec<BotRunRecord>> {
+        let clamped = limit.clamp(1, 200) as i64;
+        let conn = self.lock()?;
+        let rows = if let Some(name) = bot_name {
+            let mut stmt = conn.prepare(
+                "SELECT id, bot_name, trigger, slot_key, status, pane_id, summary, started_at, finished_at
+                 FROM bot_runs
+                 WHERE bot_name = ?1
+                 ORDER BY id DESC
+                 LIMIT ?2",
+            )?;
+            stmt.query_map(params![name, clamped], row_to_bot_run)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, bot_name, trigger, slot_key, status, pane_id, summary, started_at, finished_at
+                 FROM bot_runs
+                 ORDER BY id DESC
+                 LIMIT ?1",
+            )?;
+            stmt.query_map(params![clamped], row_to_bot_run)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(rows)
+    }
+
+    pub fn add_review_comment(
+        &self,
+        dispatch_id: &str,
+        file_path: &str,
+        line_num: Option<i64>,
+        severity: &str,
+        body: &str,
+    ) -> Result<ReviewCommentRecord> {
+        let now = now_secs();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO review_comments (dispatch_id, file_path, line_num, severity, body, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![dispatch_id, file_path, line_num, severity, body, now],
+        )
+        .with_context(|| format!("adding review comment for dispatch '{dispatch_id}'"))?;
+        let id = conn.last_insert_rowid();
+        Ok(ReviewCommentRecord {
+            id,
+            dispatch_id: dispatch_id.to_string(),
+            file_path: file_path.to_string(),
+            line_num,
+            severity: severity.to_string(),
+            body: body.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_review_comments(&self, dispatch_id: &str) -> Result<Vec<ReviewCommentRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, dispatch_id, file_path, line_num, severity, body, created_at
+             FROM review_comments
+             WHERE dispatch_id = ?1
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![dispatch_id], |row| {
+                Ok(ReviewCommentRecord {
+                    id: row.get(0)?,
+                    dispatch_id: row.get(1)?,
+                    file_path: row.get(2)?,
+                    line_num: row.get(3)?,
+                    severity: row.get(4)?,
+                    body: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+}
+
+fn row_to_bot_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRunRecord> {
+    Ok(BotRunRecord {
+        id: row.get(0)?,
+        bot_name: row.get(1)?,
+        trigger: row.get(2)?,
+        slot_key: row.get(3)?,
+        status: row.get(4)?,
+        pane_id: row.get(5)?,
+        summary: row.get(6)?,
+        started_at: row.get(7)?,
+        finished_at: row.get(8)?,
+    })
 }
 
 fn row_to_dispatch(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchRecord> {
@@ -1433,6 +1795,8 @@ fn row_to_dispatch(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchRecord> 
         status: row.get(6)?,
         started_at: row.get(7)?,
         finished_at: row.get(8)?,
+        parent_dispatch_id: row.get(9)?,
+        access_mode: row.get(10)?,
     })
 }
 
@@ -1467,6 +1831,10 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
         lease_expires_at: row.get(7)?,
         summary: row.get(8)?,
         updated_at: row.get(9)?,
+        parent_task_id: row.get(10)?,
+        role: row.get(11)?,
+        verify_cmd: row.get(12)?,
+        spec_file: row.get(13)?,
     })
 }
 
@@ -1616,6 +1984,8 @@ mod tests {
                 status: "running".into(),
                 started_at: now,
                 finished_at: None,
+                parent_dispatch_id: None,
+                access_mode: None,
             })
             .unwrap();
         store
@@ -1629,6 +1999,8 @@ mod tests {
                 status: "running".into(),
                 started_at: now,
                 finished_at: None,
+                parent_dispatch_id: None,
+                access_mode: None,
             })
             .unwrap();
 
@@ -1994,6 +2366,8 @@ mod tests {
                 status: "running".into(),
                 started_at: now_secs(),
                 finished_at: None,
+                parent_dispatch_id: None,
+                access_mode: None,
             })
             .unwrap();
         store
@@ -2009,5 +2383,260 @@ mod tests {
         assert_eq!(dispatches.len(), 1);
         assert_eq!(messages.len(), 1);
         assert_eq!(gates.len(), 1);
+    }
+
+    #[test]
+    fn test_v02_legacy_db_migration_preserves_data_and_adds_columns() {
+        let tmp = std::env::temp_dir().join(format!("t0-store-mig-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+
+        {
+            let conn = Connection::open(&tmp).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE runs (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    objective TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE tasks (
+                    id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL REFERENCES runs(id),
+                    name TEXT NOT NULL,
+                    spec TEXT NOT NULL,
+                    deps_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    owner_dispatch_id TEXT,
+                    lease_expires_at INTEGER,
+                    summary TEXT,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE dispatches (
+                    id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL REFERENCES tasks(id),
+                    pane_id TEXT,
+                    profile TEXT NOT NULL,
+                    worktree_path TEXT,
+                    branch TEXT,
+                    status TEXT NOT NULL,
+                    started_at INTEGER NOT NULL,
+                    finished_at INTEGER
+                );
+                INSERT INTO runs (id, name, objective, status, created_at)
+                VALUES ('run-v2', 'Legacy', 'Upgrade cleanly', 'active', 100);
+                INSERT INTO tasks (id, run_id, name, spec, deps_json, status, owner_dispatch_id, lease_expires_at, summary, updated_at)
+                VALUES ('task-v2', 'run-v2', 'OldTask', 'Spec', '[]', 'running', 'disp-v2', 9999999999, NULL, 100);
+                INSERT INTO dispatches (id, task_id, pane_id, profile, worktree_path, branch, status, started_at, finished_at)
+                VALUES ('disp-v2', 'task-v2', '4', 'claude', NULL, NULL, 'running', 100, NULL);
+                "#,
+            )
+            .unwrap();
+        }
+
+        // Re-open through Store::open (twice to verify idempotency).
+        let store = Store::open(&tmp).unwrap();
+        drop(store);
+        let store = Store::open(&tmp).unwrap();
+
+        let task = store.get_task("task-v2").unwrap().unwrap();
+        assert_eq!(task.name, "OldTask");
+        assert_eq!(task.parent_task_id, None);
+        assert_eq!(task.role, None);
+        assert_eq!(task.verify_cmd, None);
+        assert_eq!(task.spec_file, None);
+
+        let dispatch = store.get_dispatch("disp-v2").unwrap().unwrap();
+        assert_eq!(dispatch.profile, "claude");
+        assert_eq!(dispatch.parent_dispatch_id, None);
+        assert_eq!(dispatch.access_mode, None);
+
+        assert!(
+            store
+                .update_dispatch_status("disp-v2", "completed")
+                .unwrap()
+        );
+        let finished = store.get_dispatch("disp-v2").unwrap().unwrap();
+        assert_eq!(finished.status, "completed");
+        assert!(finished.finished_at.is_some());
+
+        drop(store);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_create_task_extended_parent_validation_cross_run_and_same_run() {
+        let store = Store::open_in_memory().unwrap();
+        store.create_run("r-a", "Run A", "obj").unwrap();
+        store.create_run("r-b", "Run B", "obj").unwrap();
+
+        let parent = store
+            .create_task_extended(
+                "t-parent",
+                "r-a",
+                "Parent",
+                "spec",
+                &[],
+                None,
+                Some("planner"),
+                Some("cargo test"),
+                Some("specs/p.md"),
+            )
+            .unwrap();
+        assert_eq!(parent.role.as_deref(), Some("planner"));
+        assert_eq!(parent.verify_cmd.as_deref(), Some("cargo test"));
+        assert_eq!(parent.spec_file.as_deref(), Some("specs/p.md"));
+
+        // Same-run parent accepted.
+        let child = store
+            .create_task_extended(
+                "t-child",
+                "r-a",
+                "Child",
+                "subspec",
+                &[],
+                Some("t-parent"),
+                Some("worker"),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(child.parent_task_id.as_deref(), Some("t-parent"));
+
+        // Cross-run parent rejected.
+        assert!(
+            store
+                .create_task_extended(
+                    "t-cross-parent",
+                    "r-b",
+                    "Cross",
+                    "spec",
+                    &[],
+                    Some("t-parent"),
+                    None,
+                    None,
+                    None,
+                )
+                .is_err()
+        );
+
+        // Missing or self parent rejected.
+        assert!(
+            store
+                .create_task_extended(
+                    "t-missing-parent",
+                    "r-a",
+                    "Missing",
+                    "spec",
+                    &[],
+                    Some("does-not-exist"),
+                    None,
+                    None,
+                    None,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .create_task_extended(
+                    "t-self-parent",
+                    "r-a",
+                    "Self",
+                    "spec",
+                    &[],
+                    Some("t-self-parent"),
+                    None,
+                    None,
+                    None,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_claim_bot_run_dedupes_cron_slot_atomically() {
+        let store = Store::open_in_memory().unwrap();
+
+        let first = store
+            .claim_bot_run("triage", "cron", Some("2026-12-28T11:30"))
+            .unwrap()
+            .expect("first slot claim succeeds");
+        let dup = store
+            .claim_bot_run("triage", "cron", Some("2026-12-28T11:30"))
+            .unwrap();
+        assert_eq!(
+            dup, None,
+            "duplicate slot_key for same bot must return None"
+        );
+
+        // Different bot can claim the same slot_key.
+        let other_bot = store
+            .claim_bot_run("watcher", "cron", Some("2026-12-28T11:30"))
+            .unwrap();
+        assert!(other_bot.is_some());
+
+        // Manual runs with None slot_key never collide.
+        let manual_1 = store.claim_bot_run("triage", "manual", None).unwrap();
+        let manual_2 = store.claim_bot_run("triage", "manual", None).unwrap();
+        assert!(manual_1.is_some());
+        assert!(manual_2.is_some());
+
+        let manual_1_id = manual_1.unwrap();
+        store
+            .finish_bot_run(
+                manual_1_id,
+                "running",
+                Some("pane-4"),
+                Some("Dispatched to pane"),
+            )
+            .unwrap();
+        let running_runs = store.list_bot_runs(Some("triage"), 10).unwrap();
+        let running_entry = running_runs.iter().find(|r| r.id == manual_1_id).unwrap();
+        assert_eq!(running_entry.status, "running");
+        assert_eq!(running_entry.pane_id.as_deref(), Some("pane-4"));
+        assert_eq!(running_entry.finished_at, None);
+
+        store
+            .finish_bot_run(first, "completed", Some("pane-9"), Some("All green"))
+            .unwrap();
+        let runs = store.list_bot_runs(Some("triage"), 10).unwrap();
+        assert_eq!(runs.len(), 3);
+        let finished = runs.iter().find(|r| r.id == first).unwrap();
+        assert_eq!(finished.status, "completed");
+        assert_eq!(finished.pane_id.as_deref(), Some("pane-9"));
+        assert_eq!(finished.summary.as_deref(), Some("All green"));
+        assert!(finished.finished_at.is_some());
+    }
+
+    #[test]
+    fn test_review_comments_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        let c1 = store
+            .add_review_comment(
+                "disp-1",
+                "crates/t0-store/src/lib.rs",
+                Some(42),
+                "warning",
+                "Use parameterized query",
+            )
+            .unwrap();
+        let c2 = store
+            .add_review_comment(
+                "disp-1",
+                "crates/t0-bots/src/notify.rs",
+                None,
+                "error",
+                "Block link-local metadata IP",
+            )
+            .unwrap();
+        store
+            .add_review_comment("disp-other", "foo.rs", Some(1), "info", "Nit")
+            .unwrap();
+
+        let comments = store.list_review_comments("disp-1").unwrap();
+        assert_eq!(comments, vec![c1, c2]);
+        assert_eq!(comments[0].line_num, Some(42));
+        assert_eq!(comments[1].line_num, None);
     }
 }
