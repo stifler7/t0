@@ -51,6 +51,7 @@ pub fn read_recent_transcript(
 
     let content = read_tail_utf8(&session_file, MAX_TAIL_BYTES)?;
     let mut entries = Vec::new();
+    let mut call_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let provider_norm = provider.to_ascii_lowercase();
 
     for line in content.lines() {
@@ -61,7 +62,7 @@ pub fn read_recent_transcript(
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        parse_transcript_line(&provider_norm, &val, &mut entries);
+        parse_transcript_line(&provider_norm, &val, &mut entries, &mut call_index);
     }
 
     if entries.len() > limit {
@@ -141,21 +142,30 @@ fn read_tail_utf8(path: &Path, max_bytes: u64) -> Result<String> {
     Ok(text)
 }
 
-fn parse_transcript_line(provider: &str, val: &Value, out: &mut Vec<TranscriptEntry>) {
+fn parse_transcript_line(
+    provider: &str,
+    val: &Value,
+    out: &mut Vec<TranscriptEntry>,
+    call_index: &mut std::collections::HashMap<String, usize>,
+) {
     match provider {
-        "claude" => parse_claude_line(val, out),
-        "codex" => parse_codex_line(val, out),
+        "claude" => parse_claude_line(val, out, call_index),
+        "codex" => parse_codex_line(val, out, call_index),
         _ => {
             if val.get("message").is_some() {
-                parse_claude_line(val, out);
+                parse_claude_line(val, out, call_index);
             } else {
-                parse_codex_line(val, out);
+                parse_codex_line(val, out, call_index);
             }
         }
     }
 }
 
-fn parse_claude_line(val: &Value, out: &mut Vec<TranscriptEntry>) {
+fn parse_claude_line(
+    val: &Value,
+    out: &mut Vec<TranscriptEntry>,
+    call_index: &mut std::collections::HashMap<String, usize>,
+) {
     let msg = val.get("message").unwrap_or(val);
     let role = msg
         .get("role")
@@ -235,6 +245,10 @@ fn parse_claude_line(val: &Value, out: &mut Vec<TranscriptEntry>) {
                     out.push(TranscriptEntry::Question { text, options });
                 } else {
                     let summary = summarize_tool_input(block.get("input"));
+                    let idx = out.len();
+                    if let Some(id) = block.get("id").and_then(Value::as_str) {
+                        call_index.insert(id.to_string(), idx);
+                    }
                     out.push(TranscriptEntry::ToolCall {
                         name,
                         summary,
@@ -243,8 +257,15 @@ fn parse_claude_line(val: &Value, out: &mut Vec<TranscriptEntry>) {
                     });
                 }
             }
-            "tool_result" => {
-                if block.get("is_error").and_then(Value::as_bool) == Some(true)
+            "tool_result" if block.get("is_error").and_then(Value::as_bool) == Some(true) => {
+                let target = block
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| call_index.get(id).copied())
+                    .and_then(|idx| out.get_mut(idx));
+                if let Some(TranscriptEntry::ToolCall { ok, .. }) = target {
+                    *ok = false;
+                } else if block.get("tool_use_id").is_none()
                     && let Some(TranscriptEntry::ToolCall { ok, .. }) = out
                         .iter_mut()
                         .rev()
@@ -258,7 +279,11 @@ fn parse_claude_line(val: &Value, out: &mut Vec<TranscriptEntry>) {
     }
 }
 
-fn parse_codex_line(val: &Value, out: &mut Vec<TranscriptEntry>) {
+fn parse_codex_line(
+    val: &Value,
+    out: &mut Vec<TranscriptEntry>,
+    call_index: &mut std::collections::HashMap<String, usize>,
+) {
     let payload = val.get("payload").unwrap_or(val);
     let ptype = payload
         .get("type")
@@ -289,6 +314,14 @@ fn parse_codex_line(val: &Value, out: &mut Vec<TranscriptEntry>) {
                 .or_else(|| payload.get("input"))
                 .map(|v| summarize_tool_input(Some(v)))
                 .unwrap_or_default();
+            let idx = out.len();
+            if let Some(id) = payload
+                .get("call_id")
+                .or_else(|| payload.get("id"))
+                .and_then(Value::as_str)
+            {
+                call_index.insert(id.to_string(), idx);
+            }
             out.push(TranscriptEntry::ToolCall {
                 name,
                 summary,
@@ -303,13 +336,24 @@ fn parse_codex_line(val: &Value, out: &mut Vec<TranscriptEntry>) {
                     .and_then(Value::as_i64)
                     .map(|c| c != 0)
                     .unwrap_or(false);
-            if is_err
-                && let Some(TranscriptEntry::ToolCall { ok, .. }) = out
+            if is_err {
+                let cid = payload
+                    .get("call_id")
+                    .or_else(|| payload.get("tool_use_id"))
+                    .and_then(Value::as_str);
+                if let Some(id) = cid {
+                    if let Some(idx) = call_index.get(id).copied()
+                        && let Some(TranscriptEntry::ToolCall { ok, .. }) = out.get_mut(idx)
+                    {
+                        *ok = false;
+                    }
+                } else if let Some(TranscriptEntry::ToolCall { ok, .. }) = out
                     .iter_mut()
                     .rev()
                     .find(|e| matches!(e, TranscriptEntry::ToolCall { .. }))
-            {
-                *ok = false;
+                {
+                    *ok = false;
+                }
             }
         }
         _ => {

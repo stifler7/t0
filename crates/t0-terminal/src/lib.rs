@@ -144,21 +144,34 @@ pub fn text_looks_like_idle_prompt(text: &str) -> bool {
         .map(str::trim_end)
         .filter(|l| !l.trim().is_empty())
         .collect();
-    if lines.is_empty() {
-        return true;
+    // Empty output is indeterminate: fall back to split rather than typing into an active program.
+    let Some(last) = lines.last() else {
+        return false;
+    };
+    let trimmed = last.trim();
+    if trimmed.ends_with('?') {
+        return false;
     }
-    let tail_start = lines.len().saturating_sub(4);
-    for line in &lines[tail_start..] {
-        let trimmed = line.trim();
-        if trimmed.ends_with('❯')
-            || (trimmed.starts_with("PS ") && trimmed.ends_with('>'))
-            || trimmed.ends_with("$ ")
-            || trimmed == "$"
-            || trimmed == "%"
-            || trimmed.ends_with(" %")
-        {
-            return true;
-        }
+    trimmed.ends_with('❯')
+        || (trimmed.starts_with("PS ") && trimmed.ends_with('>'))
+        || trimmed == "$"
+        || trimmed.ends_with(" $")
+        || (trimmed.contains(':') && trimmed.ends_with('$'))
+        || trimmed == "%"
+        || trimmed.ends_with(" %")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::text_looks_like_idle_prompt;
+
+    #[test]
+    fn test_idle_prompt_rejects_empty_and_question_lines() {
+        assert!(!text_looks_like_idle_prompt(""));
+        assert!(!text_looks_like_idle_prompt("   \n\n"));
+        assert!(!text_looks_like_idle_prompt("PS D:\\repo>\nApply patch?"));
+        assert!(text_looks_like_idle_prompt("PS D:\\repo>"));
+        assert!(text_looks_like_idle_prompt("user@host:~$"));
+        assert!(text_looks_like_idle_prompt("❯"));
     }
-    false
 }

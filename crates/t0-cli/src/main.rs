@@ -180,7 +180,7 @@ enum OrchAction {
         task: String,
         #[arg(long)]
         dispatch: String,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, action = clap::ArgAction::Set, default_value_t = true)]
         ok: bool,
         #[arg(long)]
         summary: String,
@@ -256,7 +256,10 @@ fn cmd_init(config_override: Option<&Path>, force: bool) -> Result<()> {
         println!("Run `t0 init --force` to regenerate.");
         return Ok(());
     }
-    let cfg = T0Config::discover();
+    let mut cfg = T0Config::discover();
+    if tailscale_ip().is_none() {
+        cfg.server.bind = "127.0.0.1".to_string();
+    }
     cfg.save(&path)?;
     let _ = open_store(&cfg)?;
     let backend = detect_backend(&cfg.general.terminal);
@@ -310,18 +313,19 @@ fn cmd_daemon(
 fn cmd_pair(config_override: Option<&Path>, port_override: Option<u16>) -> Result<()> {
     let (cfg, _) = T0Config::load_or_discover(config_override)?;
     let port = port_override.unwrap_or(cfg.server.port);
-    let host = tailscale_ip().unwrap_or_else(|| "127.0.0.1".into());
-    let ip: std::net::IpAddr = host
-        .parse()
-        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-    let addr = std::net::SocketAddr::new(ip, port);
+    let addr = t0_server::resolve_bind_addr(&cfg.server.bind, port)?;
+    if addr.ip().is_loopback() {
+        anyhow::bail!(
+            "server.bind resolves to loopback ({addr}); connect Tailscale and set server.bind = \"tailscale\" to pair a phone"
+        );
+    }
     let token = load_or_create_token(&daemon::token_path())?;
     let url = pairing_url(addr, &token);
     let qr = render_pairing_qr(&url)?;
     println!("Scan on your phone (Tailscale connected):\n");
     println!("{qr}");
-    println!("URL  : http://{host}:{port}/  (token embedded in QR)");
-    println!("Tip  : run `t0 daemon` so the server is listening.");
+    println!("URL  : http://{addr}/  (token embedded in QR)");
+    println!("Tip  : keep `t0 daemon` running in another terminal.");
     Ok(())
 }
 

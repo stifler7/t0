@@ -80,11 +80,11 @@ pub fn launch_in_work_area(
             };
             (Some(largest.pane_id.as_str()), dir, 50u8)
         } else {
-            (
-                backend.self_pane_id().as_deref().map(|_| ""),
-                SplitDirection::Right,
-                82u8,
-            )
+            let dir = match layout {
+                ForceLayout::SplitDown => SplitDirection::Bottom,
+                _ => SplitDirection::Right,
+            };
+            (backend.self_pane_id().as_deref().map(|_| ""), dir, 82u8)
         };
 
     let own = backend.self_pane_id();

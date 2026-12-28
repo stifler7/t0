@@ -411,14 +411,25 @@ fn detect_profile_name(provider: &str) -> Option<String> {
 /// - NEVER writes anything to stdout (would corrupt `PreToolUse` hook protocols).
 /// - Always returns `Ok(())` even if the local daemon is down or stdin is malformed.
 pub fn handle_hook_stdin(provider: &str, endpoint_url: &str, max_bytes: usize) -> Result<()> {
-    let cap = max_bytes.min(1024 * 1024);
+    // Reserve headroom for envelope metadata so serialized JSON stays within the server 256 KiB limit.
+    const ENVELOPE_HEADROOM: usize = 8 * 1024;
+    let cap = max_bytes.min(256 * 1024 - ENVELOPE_HEADROOM);
     let mut buf = Vec::with_capacity(cap.min(4096));
-    let _ = std::io::stdin().take(cap as u64).read_to_end(&mut buf);
+    let _ = std::io::stdin()
+        .take((cap + 1) as u64)
+        .read_to_end(&mut buf);
+    if buf.len() > cap {
+        // Oversized input: drop instead of posting truncated or empty `{}` state.
+        return Ok(());
+    }
 
     let payload: Value = if buf.is_empty() {
         json!({})
     } else {
-        serde_json::from_slice(&buf).unwrap_or_else(|_| json!({}))
+        let Ok(parsed) = serde_json::from_slice(&buf) else {
+            return Ok(());
+        };
+        parsed
     };
 
     let event_type = str_field(
@@ -511,13 +522,22 @@ fn format_hook_command(t0_exe: &Path, provider: &str) -> String {
 }
 
 fn is_t0_command(cmd: &str) -> bool {
-    let lower = cmd.to_ascii_lowercase();
-    lower.contains("t0\" hook ")
-        || lower.contains("t0.exe\" hook ")
-        || lower.starts_with("t0 hook ")
-        || lower.contains("/t0 hook ")
-        || lower.contains("\\t0 hook ")
-        || lower.contains("\\t0.exe hook ")
+    let trimmed = cmd.trim();
+    // Narrow exact legacy match: avoid stripping unrelated user commands that merely mention "t0 hook".
+    let lower = trimmed.to_ascii_lowercase();
+    let suffix_match = |p: &str| {
+        lower == format!("t0 hook {p}")
+            || lower == format!("t0.exe hook {p}")
+            || lower.ends_with(&format!("/t0\" hook {p}"))
+            || lower.ends_with(&format!("\\t0\" hook {p}"))
+            || lower.ends_with(&format!("\\t0.exe\" hook {p}"))
+            || lower.ends_with(&format!("/t0 hook {p}"))
+            || lower.ends_with(&format!("\\t0 hook {p}"))
+            || lower.ends_with(&format!("\\t0.exe hook {p}"))
+            || lower == format!("\"t0\" hook {p}")
+            || lower == format!("\"t0.exe\" hook {p}")
+    };
+    suffix_match("claude") || suffix_match("codex") || suffix_match("agy")
 }
 
 fn is_t0_managed_entry(val: &Value) -> bool {
@@ -554,7 +574,14 @@ fn build_t0_hook_entry(provider: &str, t0_exe: &Path) -> Value {
 }
 
 fn ensure_first_backup(path: &Path) -> Result<Option<PathBuf>> {
-    if !path.exists() {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "refusing to back up symlinked hook config {}",
+                path.display()
+            );
+        }
+    } else {
         return Ok(None);
     }
     let Some(parent) = path.parent() else {
@@ -580,15 +607,53 @@ fn ensure_first_backup(path: &Path) -> Result<Option<PathBuf>> {
 }
 
 fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating directory {}", parent.display()))?;
+    use std::io::Write;
+
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!(
+            "refusing to overwrite symlinked hook config {}",
+            path.display()
+        );
     }
+    let existing_perms = fs::symlink_metadata(path).ok().map(|m| m.permissions());
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("hook path has no parent: {}", path.display()))?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("creating directory {}", parent.display()))?;
+
     let serialized = serde_json::to_string_pretty(value).context("serializing hook config JSON")?;
-    let tmp = path.with_extension("json.t0.tmp");
-    fs::write(&tmp, format!("{serialized}\n"))
-        .with_context(|| format!("writing temp hook file {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("replacing hook file {}", path.display()))?;
+    let body = format!("{serialized}\n");
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("hooks.json");
+    let tmp = parent.join(format!(
+        ".{fname}.t0.{}-{}.tmp",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .with_context(|| format!("creating temp hook file {}", tmp.display()))?;
+    if let Err(err) = f.write_all(body.as_bytes()).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing temp hook file {}", tmp.display()));
+    }
+    drop(f);
+    if let Some(perms) = existing_perms {
+        let _ = fs::set_permissions(&tmp, perms);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("replacing hook file {}", path.display()));
+    }
     Ok(())
 }
 
@@ -619,7 +684,10 @@ pub fn install_hooks(cfg: &T0Config, t0_exe: &Path) -> Result<Vec<String>> {
             .entry("hooks".to_string())
             .or_insert_with(|| Value::Object(Map::new()));
         if !hooks_val.is_object() {
-            *hooks_val = Value::Object(Map::new());
+            anyhow::bail!(
+                "refusing to overwrite non-object 'hooks' field in {}",
+                target.file_path.display()
+            );
         }
         let Some(hooks_obj) = hooks_val.as_object_mut() else {
             continue;
@@ -633,8 +701,10 @@ pub fn install_hooks(cfg: &T0Config, t0_exe: &Path) -> Result<Vec<String>> {
                 .entry(event.to_string())
                 .or_insert_with(|| Value::Array(Vec::new()));
             if !arr_val.is_array() {
-                *arr_val = Value::Array(Vec::new());
-                changed = true;
+                anyhow::bail!(
+                    "refusing to overwrite non-array hook event '{event}' in {}",
+                    target.file_path.display()
+                );
             }
             let Some(arr) = arr_val.as_array_mut() else {
                 continue;

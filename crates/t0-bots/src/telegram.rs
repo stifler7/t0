@@ -52,14 +52,20 @@ pub fn authorize_sender(allowed: &[i64], sender_id: i64) -> bool {
 }
 
 fn validate_pane_id(id: &str) -> Result<()> {
-    if id.is_empty()
-        || id.len() > 64
-        || id.contains("..")
-        || id.contains('/')
-        || id.contains('\\')
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':')
+    if id.is_empty() || id.len() > 64 || id.contains("..") {
+        bail!("invalid pane id '{id}'");
+    }
+    let bytes = id.as_bytes();
+    if bytes[0] == b'%' {
+        if bytes.len() > 1 && bytes[1..].iter().all(u8::is_ascii_digit) {
+            return Ok(());
+        }
+        bail!("invalid pane id '{id}'");
+    }
+    if !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b':'))
     {
         bail!("invalid pane id '{id}'");
     }

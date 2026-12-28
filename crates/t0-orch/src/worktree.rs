@@ -13,6 +13,8 @@ pub fn create_worktree(repo_root: &Path, name: &str) -> Result<(PathBuf, String)
     if !repo_root.exists() {
         bail!("repository root does not exist: {}", repo_root.display());
     }
+    let repo_root = std::path::absolute(repo_root)
+        .with_context(|| format!("resolving absolute repo root {}", repo_root.display()))?;
 
     let base_dir = repo_root.join(WORKTREES_DIR);
     fs::create_dir_all(&base_dir)
@@ -26,7 +28,7 @@ pub fn create_worktree(repo_root: &Path, name: &str) -> Result<(PathBuf, String)
     let branch = format!("t0/{name}");
     let out = Command::new("git")
         .arg("-C")
-        .arg(repo_root)
+        .arg(&repo_root)
         .arg("worktree")
         .arg("add")
         .arg("-b")

@@ -26,18 +26,16 @@ use t0_terminal::{
     launch::{ForceLayout, launch_in_work_area, work_panes_in_current_tab},
 };
 
-// Matte neutral graphite palette (zero neon slop)
-const BG: Color = Color::Rgb(12, 12, 14);
-const SURFACE: Color = Color::Rgb(20, 20, 23);
-const BORDER: Color = Color::Rgb(42, 42, 48);
-const FG: Color = Color::Rgb(244, 244, 245);
-const FG_SEC: Color = Color::Rgb(161, 161, 170);
-const FG_DIM: Color = Color::Rgb(99, 99, 110);
-const SEL_BG: Color = Color::Rgb(34, 34, 40);
-const GREEN: Color = Color::Rgb(16, 185, 129);
-const AMBER: Color = Color::Rgb(234, 179, 8);
-const SKY: Color = Color::Rgb(14, 165, 233);
-const RED: Color = Color::Rgb(239, 68, 68);
+// Obsidian carbon, phosphor mint, and coral palette.
+const BG: Color = Color::Rgb(9, 11, 10);
+const SURFACE: Color = Color::Rgb(18, 22, 20);
+const BORDER: Color = Color::Rgb(37, 41, 39);
+const FG: Color = Color::Rgb(255, 255, 255);
+const FG_SEC: Color = Color::Rgb(139, 149, 144);
+const FG_DIM: Color = Color::Rgb(119, 130, 124);
+const SEL_BG: Color = Color::Rgb(25, 42, 32);
+const MINT: Color = Color::Rgb(74, 222, 128);
+const CORAL: Color = Color::Rgb(248, 113, 113);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -408,7 +406,7 @@ impl App {
                     Block::default()
                         .title(" WorkDir (Enter / Esc) ")
                         .borders(Borders::ALL)
-                        .border_style(Style::default().fg(SKY))
+                        .border_style(Style::default().fg(MINT))
                         .style(Style::default().bg(SURFACE)),
                 );
             f.render_widget(input, popup);
@@ -427,9 +425,8 @@ impl App {
             .count();
 
         let mode_color = match self.mode {
-            LaunchMode::Work => GREEN,
-            LaunchMode::Split => AMBER,
-            LaunchMode::Tab => SKY,
+            LaunchMode::Work => MINT,
+            LaunchMode::Split | LaunchMode::Tab => FG,
         };
 
         let mut dir_spans = vec![Span::styled(
@@ -442,7 +439,6 @@ impl App {
 
         let ts_line = match &self.ts_ip {
             Some(ip) => Line::from(vec![
-                Span::styled("● ", Style::default().fg(GREEN)),
                 Span::styled(
                     format!("{ip}:{}", self.cfg.server.port),
                     Style::default().fg(FG_SEC),
@@ -452,20 +448,17 @@ impl App {
                     Style::default().fg(FG_DIM),
                 ),
             ]),
-            None => Line::from(vec![
-                Span::styled("○ ", Style::default().fg(FG_DIM)),
-                Span::styled(
-                    format!("local  {}", self.backend.name()),
-                    Style::default().fg(FG_DIM),
-                ),
-            ]),
+            None => Line::from(Span::styled(
+                format!("local  {}", self.backend.name()),
+                Style::default().fg(FG_DIM),
+            )),
         };
 
         let lines = vec![
             Line::from(dir_spans),
             Line::from(vec![
                 Span::styled(format!("panes:{}", work.len()), Style::default().fg(FG_SEC)),
-                Span::styled(format!(" agents:{agents}"), Style::default().fg(SKY)),
+                Span::styled(format!(" agents:{agents}"), Style::default().fg(FG)),
                 Span::styled(format!(" idle:{idle}"), Style::default().fg(FG_DIM)),
             ]),
             Line::from(vec![
@@ -528,14 +521,8 @@ impl App {
                 )));
                 last_group = p.group.clone();
             }
-            let key_color = match p.provider.as_str() {
-                "codex" => GREEN,
-                "claude" => AMBER,
-                "agy" => SKY,
-                _ => FG_SEC,
-            };
             lines.push(Line::from(vec![
-                Span::styled(format!(" [{}] ", p.key), Style::default().fg(key_color)),
+                Span::styled(format!(" [{}] ", p.key), Style::default().fg(FG_SEC)),
                 Span::styled(p.name.clone(), Style::default().fg(FG)),
             ]));
         }
@@ -580,8 +567,8 @@ impl App {
             Span::styled("refresh", Style::default().fg(FG)),
         ]));
         lines.push(Line::from(vec![
-            Span::styled(" [q] ", Style::default().fg(RED)),
-            Span::styled("shell here", Style::default().fg(FG)),
+            Span::styled(" [q] ", Style::default().fg(FG_SEC)),
+            Span::styled("quit", Style::default().fg(FG)),
         ]));
 
         f.render_widget(Paragraph::new(lines), area);
@@ -602,22 +589,15 @@ impl App {
         let items: Vec<ListItem> = work
             .iter()
             .map(|p| {
-                let (dot, color) = match &p.kind {
-                    PaneKind::Agent(_) => ("●", GREEN),
-                    PaneKind::Tool(_) => ("●", SKY),
-                    PaneKind::BusyShell => ("◐", AMBER),
-                    PaneKind::IdleShell => ("○", FG_DIM),
-                    PaneKind::Sidebar => ("▪", FG_DIM),
-                };
                 let badge = self
                     .pane_states
                     .get(&p.pane_id)
                     .map(|st| match st.state.as_str() {
-                        "waiting_approval" => ("APPR ", AMBER),
-                        "waiting_question" => ("ASK ", SKY),
-                        "working" => ("WORK ", GREEN),
+                        "waiting_approval" => ("APPR ", MINT),
+                        "waiting_question" => ("ASK ", FG),
+                        "working" => ("WORK ", MINT),
                         "done" => ("DONE ", FG_SEC),
-                        "error" => ("ERR ", RED),
+                        "error" => ("ERR ", CORAL),
                         _ => ("", FG_DIM),
                     });
                 let title = if p.title.is_empty() {
@@ -625,10 +605,10 @@ impl App {
                 } else {
                     p.title.clone()
                 };
-                let mut spans = vec![
-                    Span::styled(format!("{dot} "), Style::default().fg(color)),
-                    Span::styled(format!("#{} ", p.pane_id), Style::default().fg(FG_DIM)),
-                ];
+                let mut spans = vec![Span::styled(
+                    format!("#{} ", p.pane_id),
+                    Style::default().fg(FG_DIM),
+                )];
                 if let Some((tag, tcolor)) = badge
                     && !tag.is_empty()
                 {
@@ -673,20 +653,33 @@ impl App {
             )));
         } else {
             for q in self.quotas.iter().take(10) {
-                let color = if q.used_percent >= 95.0 {
-                    RED
+                let (color, tag) = if q.used_percent >= 95.0 {
+                    (CORAL, " PAUSE")
                 } else if q.used_percent >= 80.0 {
-                    AMBER
+                    (FG, " WARN")
                 } else {
-                    GREEN
+                    (MINT, "")
                 };
                 lines.push(Line::from(vec![
                     Span::styled(format!(" {:<10} ", q.profile), Style::default().fg(FG)),
                     Span::styled(
                         format!("{:>5.1}%", q.used_percent),
-                        Style::default().fg(color),
+                        Style::default()
+                            .fg(color)
+                            .add_modifier(if q.used_percent >= 80.0 {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
                     ),
-                    Span::styled(format!(" {}", q.window_name), Style::default().fg(FG_DIM)),
+                    Span::styled(
+                        format!(" {}{tag}", q.window_name),
+                        Style::default().fg(if q.used_percent >= 95.0 {
+                            CORAL
+                        } else {
+                            FG_DIM
+                        }),
+                    ),
                 ]));
             }
         }
@@ -710,7 +703,7 @@ impl App {
                         Style::default().fg(FG_DIM),
                     ),
                     Span::styled(format!("{:<10} ", row.profile), Style::default().fg(FG)),
-                    Span::styled(format!("{total_k}k"), Style::default().fg(SKY)),
+                    Span::styled(format!("{total_k}k"), Style::default().fg(FG)),
                 ]));
             }
         }
@@ -736,21 +729,21 @@ impl App {
                 Style::default().fg(FG_DIM),
             )));
             lines.push(Line::from(Span::styled(
-                " Use `t0 orch run-create`",
+                " Run `t0 orch run-create --help`",
                 Style::default().fg(FG_DIM),
             )));
         } else {
             for r in self.runs.iter().take(4) {
                 lines.push(Line::from(vec![
-                    Span::styled(format!(" {} ", r.id), Style::default().fg(SKY)),
+                    Span::styled(format!(" {} ", r.id), Style::default().fg(FG_SEC)),
                     Span::styled(r.name.clone(), Style::default().fg(FG)),
                 ]));
                 for t in self.tasks.iter().filter(|t| t.run_id == r.id).take(5) {
                     let color = match t.status.as_str() {
-                        "completed" => GREEN,
-                        "running" | "leased" => AMBER,
-                        "ready" => SKY,
-                        "failed" => RED,
+                        "completed" => FG_SEC,
+                        "running" | "leased" => MINT,
+                        "ready" => FG,
+                        "failed" => CORAL,
                         _ => FG_DIM,
                     };
                     lines.push(Line::from(vec![
@@ -769,12 +762,12 @@ impl App {
         if !open_gates.is_empty() {
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(
-                "OPEN GATES",
-                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                "APPROVALS",
+                Style::default().fg(FG).add_modifier(Modifier::BOLD),
             )));
             for g in open_gates.iter().take(4) {
                 lines.push(Line::from(vec![
-                    Span::styled(format!(" ? {} ", g.id), Style::default().fg(AMBER)),
+                    Span::styled(format!(" ? {} ", g.id), Style::default().fg(MINT)),
                     Span::styled(g.question.clone(), Style::default().fg(FG)),
                 ]));
             }
@@ -782,7 +775,7 @@ impl App {
 
         let block = Paragraph::new(lines).block(
             Block::default()
-                .title(Span::styled(" Orch ", Style::default().fg(FG_DIM)))
+                .title(Span::styled(" Tasks ", Style::default().fg(FG_DIM)))
                 .borders(Borders::TOP)
                 .border_style(Style::default().fg(BORDER)),
         );
@@ -806,8 +799,8 @@ impl App {
         ];
         if !self.status_msg.is_empty() {
             lines.push(Line::from(Span::styled(
-                format!("> {}", self.status_msg),
-                Style::default().fg(GREEN),
+                self.status_msg.clone(),
+                Style::default().fg(MINT),
             )));
         }
         let foot = Paragraph::new(lines).block(
@@ -830,12 +823,23 @@ fn centered_rect(r: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, LeaveAlternateScreen, crossterm::cursor::Show);
+    }
+}
+
 pub fn run_sidebar(
     cfg: T0Config,
     backend: Box<dyn TerminalBackend>,
     work_dir: &Path,
 ) -> Result<PathBuf> {
     enable_raw_mode()?;
+    let _guard = TerminalGuard;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let term_backend = CrosstermBackend::new(stdout);
@@ -845,7 +849,7 @@ pub fn run_sidebar(
     let tick = Duration::from_millis(250);
     let refresh_every = Duration::from_millis(1500);
 
-    let res = loop {
+    loop {
         terminal.draw(|f| app.render(f))?;
 
         if event::poll(tick)?
@@ -858,10 +862,5 @@ pub fn run_sidebar(
         if app.last_refresh.elapsed() >= refresh_every {
             app.refresh(false);
         }
-    };
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-    res
+    }
 }

@@ -123,8 +123,37 @@ pub fn load_or_create_token(path: &Path) -> Result<String> {
             .with_context(|| format!("creating token directory {}", parent.display()))?;
     }
 
-    write_secret_file(path, &hex)?;
-    Ok(hex)
+    // Write atomically to a unique temp file then publish without clobbering a concurrent winner.
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(
+        ".auth.token.{}-{}.tmp",
+        std::process::id(),
+        hex.get(..8).unwrap_or("0")
+    ));
+    write_secret_file(&tmp, &hex)?;
+    match fs::hard_link(&tmp, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+            Ok(hex)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp);
+            let existing = fs::read_to_string(path)
+                .with_context(|| format!("reading winning auth token {}", path.display()))?;
+            let trimmed = existing.trim().to_string();
+            if trimmed.len() >= 32 && trimmed.chars().all(|c| !c.is_whitespace()) {
+                Ok(trimmed)
+            } else {
+                bail!("winning auth token at {} is invalid", path.display());
+            }
+        }
+        Err(_) => {
+            // Fallback for filesystems that disallow hard links.
+            let _ = fs::remove_file(&tmp);
+            write_secret_file(path, &hex)?;
+            Ok(hex)
+        }
+    }
 }
 
 fn write_secret_file(path: &Path, content: &str) -> Result<()> {

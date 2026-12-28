@@ -99,7 +99,7 @@ impl DaemonBridge for FullDaemonBridge {
                 self.backend.name()
             ));
         }
-        let start_line = lines.map(|n| -n.abs());
+        let start_line = lines.map(|n| -n.clamp(1, 5000));
         self.backend.get_text(pane_id, start_line, escapes)
     }
 
@@ -277,22 +277,17 @@ impl DaemonBridge for FullDaemonBridge {
         if let Ok(env) = serde_json::from_value::<HookEnvelope>(payload.clone()) {
             let pane_id = env.pane_id.as_deref().unwrap_or("unknown");
             let payload_str = serde_json::to_string(&env.payload).unwrap_or_default();
-            self.store.upsert_pane_state(
-                pane_id,
-                env.profile.as_deref(),
-                Some(&env.provider),
-                env.cwd.as_deref(),
-                env.state.as_str(),
-                env.reason.as_deref(),
-                None,
-            )?;
-            let _ = self.store.record_hook_event(
+            self.store.ingest_hook_atomic(
                 Some(pane_id),
                 env.profile.as_deref(),
                 Some(&env.provider),
+                env.cwd.as_deref(),
+                Some(env.state.as_str()),
+                env.reason.as_deref(),
+                None,
                 env.event_type.as_deref(),
                 &payload_str,
-            );
+            )?;
             return Ok(());
         }
 
@@ -307,22 +302,17 @@ impl DaemonBridge for FullDaemonBridge {
         let profile = payload.get("profile").and_then(Value::as_str);
         let (state, reason) = normalize_hook_event(provider, &payload);
         let payload_str = serde_json::to_string(&payload).unwrap_or_default();
-        self.store.upsert_pane_state(
-            pane_id,
-            profile,
-            Some(provider),
-            payload.get("cwd").and_then(Value::as_str),
-            state.as_str(),
-            reason.as_deref(),
-            None,
-        )?;
-        let _ = self.store.record_hook_event(
+        self.store.ingest_hook_atomic(
             Some(pane_id),
             profile,
             Some(provider),
+            payload.get("cwd").and_then(Value::as_str),
+            Some(state.as_str()),
+            reason.as_deref(),
+            None,
             payload.get("event").and_then(Value::as_str),
             &payload_str,
-        );
+        )?;
         Ok(())
     }
 }

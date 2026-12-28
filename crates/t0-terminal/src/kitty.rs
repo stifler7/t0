@@ -150,10 +150,13 @@ impl TerminalBackend for KittyBackend {
             .stderr(Stdio::piped())
             .spawn()
             .context("spawning kitten @ send-text")?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(text.as_bytes())?;
-        }
+        let write_res = if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())
+        } else {
+            Ok(())
+        };
         let out = child.wait_with_output()?;
+        write_res.context("writing stdin to kitten @ send-text")?;
         if !out.status.success() {
             bail!(
                 "kitten @ send-text failed: {}",

@@ -355,6 +355,54 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
+    /// Atomically updates `pane_states` and appends to `hook_events` in one transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_hook_atomic(
+        &self,
+        pane_id: Option<&str>,
+        profile: Option<&str>,
+        provider: Option<&str>,
+        cwd: Option<&str>,
+        state: Option<&str>,
+        reason: Option<&str>,
+        session_file: Option<&str>,
+        event_type: Option<&str>,
+        payload_json: &str,
+    ) -> Result<i64> {
+        let now = now_secs();
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting hook ingest transaction")?;
+
+        if let (Some(pid), Some(st)) = (pane_id, state) {
+            tx.execute(
+                "INSERT INTO pane_states (pane_id, profile, provider, cwd, state, reason, session_file, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(pane_id) DO UPDATE SET
+                    profile = COALESCE(excluded.profile, pane_states.profile),
+                    provider = COALESCE(excluded.provider, pane_states.provider),
+                    cwd = COALESCE(excluded.cwd, pane_states.cwd),
+                    state = excluded.state,
+                    reason = excluded.reason,
+                    session_file = COALESCE(excluded.session_file, pane_states.session_file),
+                    updated_at = excluded.updated_at",
+                params![pid, profile, provider, cwd, st, reason, session_file, now],
+            )
+            .context("upserting pane state in hook ingest")?;
+        }
+
+        tx.execute(
+            "INSERT INTO hook_events (pane_id, profile, provider, event_type, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![pane_id, profile, provider, event_type, payload_json, now],
+        )
+        .context("recording hook event in hook ingest")?;
+        let id = tx.last_insert_rowid();
+        tx.commit().context("committing hook ingest")?;
+        Ok(id)
+    }
+
     pub fn list_recent_hook_events(&self, limit: i64) -> Result<Vec<HookEventRecord>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
@@ -458,6 +506,73 @@ impl Store {
         )
         .context("adding daily usage")?;
         Ok(())
+    }
+
+    /// Atomically verifies the expected checkpoint offset, applies all daily usage deltas,
+    /// and advances the checkpoint in one `IMMEDIATE` transaction.
+    /// Returns `Ok(false)` if another scanner already moved the checkpoint (caller discards stale scan).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_usage_scan_atomic(
+        &self,
+        file_path: &str,
+        expected_offset: i64,
+        new_offset: i64,
+        new_mtime_secs: i64,
+        profile: &str,
+        provider: &str,
+        daily_deltas: &[(String, i64, i64, i64, i64)],
+    ) -> Result<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting atomic usage commit")?;
+
+        let existing_offset: Option<i64> = tx
+            .query_row(
+                "SELECT byte_offset FROM usage_checkpoints WHERE file_path = ?1",
+                params![file_path],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("checking existing usage checkpoint")?;
+
+        let current_offset = existing_offset.unwrap_or(0);
+        if current_offset != expected_offset {
+            tx.rollback().ok();
+            return Ok(false);
+        }
+
+        for (day, input, output, cache_read, cache_write) in daily_deltas {
+            if *input == 0 && *output == 0 && *cache_read == 0 && *cache_write == 0 {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO usage_daily (day, profile, provider, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(day, profile, provider) DO UPDATE SET
+                    input_tokens = usage_daily.input_tokens + excluded.input_tokens,
+                    output_tokens = usage_daily.output_tokens + excluded.output_tokens,
+                    cache_read_tokens = usage_daily.cache_read_tokens + excluded.cache_read_tokens,
+                    cache_write_tokens = usage_daily.cache_write_tokens + excluded.cache_write_tokens",
+                params![day, profile, provider, input, output, cache_read, cache_write],
+            )
+            .context("adding daily usage atomically")?;
+        }
+
+        tx.execute(
+            "INSERT INTO usage_checkpoints (file_path, profile, provider, byte_offset, mtime_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(file_path) DO UPDATE SET
+                profile = excluded.profile,
+                provider = excluded.provider,
+                byte_offset = excluded.byte_offset,
+                mtime_secs = excluded.mtime_secs",
+            params![file_path, profile, provider, new_offset, new_mtime_secs],
+        )
+        .context("advancing usage checkpoint atomically")?;
+
+        tx.commit().context("committing atomic usage scan")?;
+        Ok(true)
     }
 
     pub fn list_usage_daily(&self, days: i64) -> Result<Vec<UsageDailyRecord>> {
@@ -613,15 +728,49 @@ impl Store {
         deps: &[String],
     ) -> Result<TaskRecord> {
         let now = now_secs();
-        let status = if deps.is_empty() { "ready" } else { "pending" };
         let deps_json = serde_json::to_string(deps).context("serializing task deps")?;
-        let conn = self.lock()?;
-        conn.execute(
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting create_task transaction")?;
+
+        let mut all_deps_completed = true;
+        for dep in deps {
+            if dep == id {
+                bail!("task '{id}' cannot depend on itself");
+            }
+            let dep_row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT run_id, status FROM tasks WHERE id = ?1",
+                    params![dep],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .with_context(|| format!("checking dependency '{dep}'"))?;
+            let Some((dep_run_id, dep_status)) = dep_row else {
+                bail!("dependency task '{dep}' not found");
+            };
+            if dep_run_id != run_id {
+                bail!("dependency task '{dep}' belongs to run '{dep_run_id}', not '{run_id}'");
+            }
+            if dep_status != "completed" {
+                all_deps_completed = false;
+            }
+        }
+
+        let status = if deps.is_empty() || all_deps_completed {
+            "ready"
+        } else {
+            "pending"
+        };
+
+        tx.execute(
             "INSERT INTO tasks (id, run_id, name, spec, deps_json, status, owner_dispatch_id, lease_expires_at, summary, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, ?7)",
             params![id, run_id, name, spec, deps_json, status, now],
         )
         .with_context(|| format!("creating task '{id}' in run '{run_id}'"))?;
+        tx.commit().context("committing create_task")?;
         Ok(TaskRecord {
             id: id.to_string(),
             run_id: run_id.to_string(),
@@ -663,9 +812,9 @@ impl Store {
         Ok(rows)
     }
 
-    /// Atomic single-owner execution lease.
-    /// Returns `Ok(true)` if `dispatch_id` acquired or renewed the lease,
-    /// and `Ok(false)` if the task does not exist, is not ready/running, or is actively leased by another dispatch.
+    /// Atomic single-owner initial execution lease acquisition.
+    /// Rejects acquisition if another dispatch holds an active lease OR if an unresolved
+    /// decision gate applies to the task or its run.
     pub fn claim_task_lease(
         &self,
         task_id: &str,
@@ -689,13 +838,78 @@ impl Store {
                  WHERE id = ?4
                    AND (
                         (status = 'ready' AND (owner_dispatch_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?3))
-                     OR (status = 'running' AND (owner_dispatch_id = ?1 OR lease_expires_at IS NULL OR lease_expires_at <= ?3))
+                     OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at <= ?3))
+                   )
+                   AND NOT EXISTS (
+                        SELECT 1 FROM decision_gates g
+                        WHERE g.run_id = tasks.run_id
+                          AND (g.task_id IS NULL OR g.task_id = tasks.id)
+                          AND g.resolution IS NULL
                    )",
                 params![dispatch_id, expires_at, now, task_id],
             )
             .context("executing atomic lease claim")?;
 
         tx.commit().context("committing lease claim")?;
+        Ok(updated == 1)
+    }
+
+    /// Renews an active lease owned by `dispatch_id`.
+    /// Returns `Ok(false)` if the lease expired or belongs to another owner.
+    pub fn renew_task_lease(
+        &self,
+        task_id: &str,
+        dispatch_id: &str,
+        lease_secs: i64,
+    ) -> Result<bool> {
+        let now = now_secs();
+        let expires_at = now.saturating_add(lease_secs);
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting lease renewal transaction")?;
+
+        let updated = tx
+            .execute(
+                "UPDATE tasks
+                 SET lease_expires_at = ?1,
+                     updated_at = ?2
+                 WHERE id = ?3
+                   AND status = 'running'
+                   AND owner_dispatch_id = ?4
+                   AND lease_expires_at IS NOT NULL
+                   AND lease_expires_at > ?2",
+                params![expires_at, now, task_id, dispatch_id],
+            )
+            .context("executing lease renewal")?;
+
+        tx.commit().context("committing lease renewal")?;
+        Ok(updated == 1)
+    }
+
+    /// Releases a lease back to `ready` only if still owned by `dispatch_id` (used for spawn rollback).
+    pub fn release_task_lease_if_owner(&self, task_id: &str, dispatch_id: &str) -> Result<bool> {
+        let now = now_secs();
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting lease release transaction")?;
+
+        let updated = tx
+            .execute(
+                "UPDATE tasks
+                 SET status = 'ready',
+                     owner_dispatch_id = NULL,
+                     lease_expires_at = NULL,
+                     updated_at = ?1
+                 WHERE id = ?2
+                   AND status = 'running'
+                   AND owner_dispatch_id = ?3",
+                params![now, task_id, dispatch_id],
+            )
+            .context("releasing task lease")?;
+
+        tx.commit().context("committing lease release")?;
         Ok(updated == 1)
     }
 
@@ -777,16 +991,16 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("starting task settlement transaction")?;
 
-        let row: Option<(String, String, Option<String>)> = tx
+        let row: Option<(String, String, Option<String>, Option<i64>)> = tx
             .query_row(
-                "SELECT run_id, status, owner_dispatch_id FROM tasks WHERE id = ?1",
+                "SELECT run_id, status, owner_dispatch_id, lease_expires_at FROM tasks WHERE id = ?1",
                 params![task_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .context("loading task for settlement")?;
 
-        let Some((run_id, current_status, owner_dispatch_id)) = row else {
+        let Some((run_id, current_status, owner_dispatch_id, lease_expires_at)) = row else {
             bail!("task '{task_id}' not found");
         };
 
@@ -798,6 +1012,12 @@ impl Store {
                 "dispatch '{dispatch_id}' does not hold lease for task '{task_id}' (owner: {:?})",
                 owner_dispatch_id
             );
+        }
+        let Some(exp) = lease_expires_at else {
+            bail!("task '{task_id}' lease expiry is missing");
+        };
+        if exp <= now {
+            bail!("dispatch '{dispatch_id}' lease for task '{task_id}' has expired");
         }
 
         tx.execute(
@@ -925,6 +1145,46 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Atomically verifies `reply_to` is an unconsumed `ask` message belonging to `run_id`,
+    /// marks it consumed, and inserts the reply.
+    pub fn reply_to_ask_atomic(
+        &self,
+        run_id: &str,
+        task_id: Option<&str>,
+        reply_to: i64,
+        body: &str,
+    ) -> Result<i64> {
+        let now = now_secs();
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting reply transaction")?;
+
+        let consumed = tx
+            .execute(
+                "UPDATE messages
+                 SET consumed = 1
+                 WHERE id = ?1 AND run_id = ?2 AND kind = 'ask' AND consumed = 0",
+                params![reply_to, run_id],
+            )
+            .context("consuming ask message")?;
+        if consumed != 1 {
+            bail!(
+                "ask message #{reply_to} not found, belongs to another run, or is already consumed"
+            );
+        }
+
+        tx.execute(
+            "INSERT INTO messages (run_id, task_id, kind, body, options_json, reply_to, consumed, created_at)
+             VALUES (?1, ?2, 'reply', ?3, NULL, ?4, 0, ?5)",
+            params![run_id, task_id, body, reply_to, now],
+        )
+        .context("inserting reply message")?;
+        let id = tx.last_insert_rowid();
+        tx.commit().context("committing reply transaction")?;
+        Ok(id)
     }
 
     pub fn mark_message_consumed(&self, message_id: i64) -> Result<bool> {
@@ -1117,18 +1377,30 @@ mod tests {
                 .expect("competing claim")
         );
 
-        // Current lease owner may renew its lease.
+        // Same-owner initial claim is rejected (must use renew_task_lease explicitly).
+        assert!(
+            !store
+                .claim_task_lease("task-ready", "disp-1", 60)
+                .expect("duplicate initial claim rejected")
+        );
+
+        // Current lease owner may renew its active lease via renew_task_lease.
         assert!(
             store
-                .claim_task_lease("task-ready", "disp-1", 120)
+                .renew_task_lease("task-ready", "disp-1", 120)
                 .expect("owner renewal")
         );
 
-        // Once expired, another dispatch can take over cleanly.
+        // Release and re-expire to verify takeover after expiry.
+        assert!(
+            store
+                .release_task_lease_if_owner("task-ready", "disp-1")
+                .expect("release lease")
+        );
         assert!(
             store
                 .claim_task_lease("task-ready", "disp-1", -5)
-                .expect("expire lease")
+                .expect("claim expired lease")
         );
         assert!(
             store
@@ -1274,5 +1546,85 @@ mod tests {
         let gates = store.list_gates("run-gate").expect("list gates");
         assert_eq!(gates.len(), 1);
         assert_eq!(gates[0].resolution.as_deref(), Some("sqlite"));
+    }
+
+    #[test]
+    fn test_expired_lease_cannot_settle_task() {
+        let store = Store::open_in_memory().unwrap();
+        store.create_run("r-exp", "Exp", "obj").unwrap();
+        store.create_task("t-exp", "r-exp", "T", "s", &[]).unwrap();
+        assert!(store.claim_task_lease("t-exp", "d-1", -1).unwrap());
+        assert!(
+            store
+                .settle_task_done("t-exp", "d-1", true, "late")
+                .is_err()
+        );
+        assert_eq!(store.get_task("t-exp").unwrap().unwrap().status, "running");
+    }
+
+    #[test]
+    fn test_unresolved_decision_gate_blocks_lease_claim() {
+        let store = Store::open_in_memory().unwrap();
+        store.create_run("r-g", "Gate", "obj").unwrap();
+        store.create_task("t-g", "r-g", "T", "s", &[]).unwrap();
+        store
+            .create_gate("g-block", "r-g", Some("t-g"), "Approve?", &["yes".into()])
+            .unwrap();
+        assert!(!store.claim_task_lease("t-g", "d-g1", 60).unwrap());
+        store.resolve_gate("g-block", "yes").unwrap();
+        assert!(store.claim_task_lease("t-g", "d-g1", 60).unwrap());
+    }
+
+    #[test]
+    fn test_create_task_with_completed_dep_starts_ready_and_rejects_invalid_dep() {
+        let store = Store::open_in_memory().unwrap();
+        store.create_run("r-1", "One", "obj").unwrap();
+        store.create_run("r-2", "Two", "obj").unwrap();
+        store
+            .create_task("t-done", "r-1", "Done", "s", &[])
+            .unwrap();
+        assert!(store.claim_task_lease("t-done", "d-1", 60).unwrap());
+        store.settle_task_done("t-done", "d-1", true, "ok").unwrap();
+
+        let next = store
+            .create_task("t-next", "r-1", "Next", "s", &["t-done".into()])
+            .unwrap();
+        assert_eq!(next.status, "ready");
+        assert!(
+            store
+                .create_task("t-self", "r-1", "Self", "s", &["t-self".into()])
+                .is_err()
+        );
+        assert!(
+            store
+                .create_task("t-miss", "r-1", "Miss", "s", &["nope".into()])
+                .is_err()
+        );
+        assert!(
+            store
+                .create_task("t-cross", "r-2", "Cross", "s", &["t-done".into()])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_atomic_usage_scan_rejects_stale_offset_without_double_count() {
+        let store = Store::open_in_memory().unwrap();
+        let deltas = vec![("2026-12-28".to_string(), 100, 20, 5, 1)];
+        assert!(
+            store
+                .commit_usage_scan_atomic("f.jsonl", 0, 512, 10, "codex", "codex", &deltas)
+                .unwrap()
+        );
+        // Competing scanner with stale offset 0 MUST be rejected without adding deltas again.
+        assert!(
+            !store
+                .commit_usage_scan_atomic("f.jsonl", 0, 512, 10, "codex", "codex", &deltas)
+                .unwrap()
+        );
+        let daily = store.list_usage_daily(7).unwrap();
+        assert_eq!(daily.len(), 1);
+        assert_eq!(daily[0].input_tokens, 100);
+        assert_eq!(daily[0].output_tokens, 20);
     }
 }

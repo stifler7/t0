@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use t0_core::{ProfileConfig, T0Config, expand_tilde};
-use t0_store::{Store, UsageCheckpoint};
+use t0_store::Store;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const STALE_QUOTA_SECS: i64 = 15 * 60;
@@ -280,18 +280,26 @@ fn scan_single_jsonl(
         }
     }
 
-    for (day, (inp, out, cr, cw)) in per_day {
-        store.add_usage_daily(&day, profile, provider, inp, out, cr, cw)?;
-    }
+    let deltas: Vec<(String, i64, i64, i64, i64)> = per_day
+        .into_iter()
+        .map(|(day, (inp, out, cr, cw))| (day, inp, out, cr, cw))
+        .collect();
 
-    if current_offset != start_offset || existing.map(|c| c.mtime_secs) != Some(mtime_secs) {
-        store.upsert_checkpoint(&UsageCheckpoint {
-            file_path: checkpoint_key.to_string(),
-            profile: profile.to_string(),
-            provider: provider.to_string(),
-            byte_offset: current_offset as i64,
+    if current_offset != start_offset || existing.as_ref().map(|c| c.mtime_secs) != Some(mtime_secs)
+    {
+        let committed = store.commit_usage_scan_atomic(
+            checkpoint_key,
+            start_offset as i64,
+            current_offset as i64,
             mtime_secs,
-        })?;
+            profile,
+            provider,
+            &deltas,
+        )?;
+        if !committed {
+            // Another scanner already advanced this checkpoint; discard stale delta.
+            return Ok(FileScanDelta::default());
+        }
     }
 
     Ok(delta)
@@ -382,12 +390,10 @@ fn extract_day(val: &Value, path: &Path) -> Option<String> {
             if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
                 return Some(dt.with_timezone(&Utc).format("%Y-%m-%d").to_string());
             }
-            if s.len() >= 10
-                && s.as_bytes()[4] == b'-'
-                && s.as_bytes()[7] == b'-'
-                && s[..4].chars().all(|c| c.is_ascii_digit())
+            if let Some(prefix) = s.get(..10)
+                && chrono::NaiveDate::parse_from_str(prefix, "%Y-%m-%d").is_ok()
             {
-                return Some(s[..10].to_string());
+                return Some(prefix.to_string());
             }
         } else if let Some(n) = ts.as_i64() {
             let secs = if n > 10_000_000_000 { n / 1000 } else { n };
@@ -602,15 +608,29 @@ pub fn recommend_next_profile<'a>(
     quotas: &[QuotaStatus],
 ) -> Option<&'a ProfileConfig> {
     let target = provider.to_ascii_lowercase();
-    let mut best: Option<(&'a ProfileConfig, f64)> = None;
+    let mut best_measured: Option<(&'a ProfileConfig, f64)> = None;
+    let mut first_unmeasured: Option<&'a ProfileConfig> = None;
 
     for profile in profiles {
         if profile.provider.to_ascii_lowercase() != target {
             continue;
         }
-        let max_used = quotas
+        let matching: Vec<&QuotaStatus> = quotas
             .iter()
-            .filter(|q| q.profile == profile.name && q.provider.to_ascii_lowercase() == target)
+            .filter(|q| {
+                q.profile == profile.name && q.provider.to_ascii_lowercase() == target && !q.stale
+            })
+            .collect();
+
+        if matching.is_empty() {
+            if first_unmeasured.is_none() {
+                first_unmeasured = Some(profile);
+            }
+            continue;
+        }
+
+        let max_used = matching
+            .iter()
             .map(|q| q.used_percent)
             .fold(0.0_f64, f64::max);
 
@@ -618,14 +638,16 @@ pub fn recommend_next_profile<'a>(
             continue;
         }
 
-        match best {
-            None => best = Some((profile, max_used)),
-            Some((_, best_used)) if max_used < best_used => best = Some((profile, max_used)),
+        match best_measured {
+            None => best_measured = Some((profile, max_used)),
+            Some((_, best_used)) if max_used < best_used => {
+                best_measured = Some((profile, max_used))
+            }
             _ => {}
         }
     }
 
-    best.map(|(p, _)| p)
+    best_measured.map(|(p, _)| p).or(first_unmeasured)
 }
 
 #[cfg(test)]
@@ -881,5 +903,16 @@ mod tests {
         assert_eq!(daily[0].output_tokens, 30);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_extract_day_handles_multibyte_utf8_without_panicking() {
+        let val = serde_json::json!({ "timestamp": "2026-12-€" });
+        assert_eq!(extract_day(&val, Path::new("session.jsonl")), None);
+        let valid = serde_json::json!({ "timestamp": "2026-12-28T00:00:00" });
+        assert_eq!(
+            extract_day(&valid, Path::new("session.jsonl")).as_deref(),
+            Some("2026-12-28")
+        );
     }
 }

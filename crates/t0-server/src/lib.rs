@@ -192,9 +192,11 @@ async fn api_health() -> impl IntoResponse {
 }
 
 async fn api_list_panes(State(state): State<Arc<ServerState>>) -> Response {
-    match state.bridge.list_panes() {
-        Ok(panes) => Json(json!({ "panes": panes })).into_response(),
-        Err(err) => map_bridge_error(err),
+    let bridge = state.bridge.clone();
+    match tokio::task::spawn_blocking(move || bridge.list_panes()).await {
+        Ok(Ok(panes)) => Json(json!({ "panes": panes })).into_response(),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
     }
 }
 
@@ -213,9 +215,17 @@ async fn api_get_pane_text(
     if let Err(err) = validate_safe_id(&id) {
         return json_error(StatusCode::BAD_REQUEST, err.to_string());
     }
-    match state.bridge.get_pane_text(&id, query.lines, query.escapes) {
-        Ok(text) => Json(json!({ "pane_id": id, "supported": true, "text": text })).into_response(),
-        Err(err) => {
+    let safe_lines = query.lines.map(|n| n.clamp(1, 5000));
+    let bridge = state.bridge.clone();
+    let id_clone = id.clone();
+    let escapes = query.escapes;
+    match tokio::task::spawn_blocking(move || bridge.get_pane_text(&id_clone, safe_lines, escapes))
+        .await
+    {
+        Ok(Ok(text)) => {
+            Json(json!({ "pane_id": id, "supported": true, "text": text })).into_response()
+        }
+        Ok(Err(err)) => {
             let msg = err.to_string();
             if msg.to_ascii_lowercase().contains("unsupported")
                 || msg.to_ascii_lowercase().contains("not supported")
@@ -231,6 +241,7 @@ async fn api_get_pane_text(
                 map_bridge_error(err)
             }
         }
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
     }
 }
 
@@ -247,9 +258,12 @@ async fn api_send_pane_text(
     if let Err(err) = validate_safe_id(&id) {
         return json_error(StatusCode::BAD_REQUEST, err.to_string());
     }
-    match state.bridge.send_pane_text(&id, &body.text) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(err) => map_bridge_error(err),
+    let bridge = state.bridge.clone();
+    let text = body.text;
+    match tokio::task::spawn_blocking(move || bridge.send_pane_text(&id, &text)).await {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
     }
 }
 
@@ -260,8 +274,10 @@ async fn api_approve_pane(
     if let Err(err) = validate_safe_id(&id) {
         return json_error(StatusCode::BAD_REQUEST, err.to_string());
     }
-    match state.bridge.approve_pane(&id, true) {
-        Ok(()) => {
+    let bridge = state.bridge.clone();
+    let id_clone = id.clone();
+    match tokio::task::spawn_blocking(move || bridge.approve_pane(&id_clone, true)).await {
+        Ok(Ok(())) => {
             let _ = state.events_tx.send(json!({
                 "type": "approval",
                 "pane_id": id,
@@ -269,7 +285,8 @@ async fn api_approve_pane(
             }));
             Json(json!({ "ok": true, "allowed": true })).into_response()
         }
-        Err(err) => map_bridge_error(err),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
     }
 }
 
@@ -277,8 +294,10 @@ async fn api_deny_pane(State(state): State<Arc<ServerState>>, Path(id): Path<Str
     if let Err(err) = validate_safe_id(&id) {
         return json_error(StatusCode::BAD_REQUEST, err.to_string());
     }
-    match state.bridge.approve_pane(&id, false) {
-        Ok(()) => {
+    let bridge = state.bridge.clone();
+    let id_clone = id.clone();
+    match tokio::task::spawn_blocking(move || bridge.approve_pane(&id_clone, false)).await {
+        Ok(Ok(())) => {
             let _ = state.events_tx.send(json!({
                 "type": "approval",
                 "pane_id": id,
@@ -286,7 +305,8 @@ async fn api_deny_pane(State(state): State<Arc<ServerState>>, Path(id): Path<Str
             }));
             Json(json!({ "ok": true, "allowed": false })).into_response()
         }
-        Err(err) => map_bridge_error(err),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
     }
 }
 
@@ -306,25 +326,26 @@ async fn api_spawn_profile(
     if let Err(err) = validate_safe_id(&body.profile) {
         return json_error(StatusCode::BAD_REQUEST, format!("invalid profile: {err}"));
     }
-    match state
-        .bridge
-        .spawn_profile(&body.profile, body.workdir.as_deref())
-    {
-        Ok(res) => {
-            if let (Some(prompt), Some(pane_id)) = (
-                body.prompt.as_deref().filter(|p| !p.trim().is_empty()),
-                res.get("pane_id").and_then(|v| v.as_str()),
-            ) {
-                let _ = state.bridge.send_pane_text(pane_id, &format!("{prompt}\n"));
-            }
-            if let Ok(panes) = state.bridge.list_panes() {
-                let _ = state
-                    .events_tx
-                    .send(json!({ "type": "panes", "panes": panes }));
-            }
-            Json(res).into_response()
+    let bridge = state.bridge.clone();
+    let events_tx = state.events_tx.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let res = bridge.spawn_profile(&body.profile, body.workdir.as_deref())?;
+        if let (Some(prompt), Some(pane_id)) = (
+            body.prompt.as_deref().filter(|p| !p.trim().is_empty()),
+            res.get("pane_id").and_then(|v| v.as_str()),
+        ) {
+            let _ = bridge.send_pane_text(pane_id, &format!("{prompt}\n"));
         }
-        Err(err) => map_bridge_error(err),
+        if let Ok(panes) = bridge.list_panes() {
+            let _ = events_tx.send(json!({ "type": "panes", "panes": panes }));
+        }
+        Ok::<_, anyhow::Error>(res)
+    })
+    .await;
+    match result {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
     }
 }
 
@@ -335,35 +356,43 @@ async fn api_get_chat(
     if let Err(err) = validate_safe_id(&pane_id) {
         return json_error(StatusCode::BAD_REQUEST, err.to_string());
     }
-    match state.bridge.get_chat(&pane_id) {
-        Ok(val) => Json(val).into_response(),
-        Err(err) => map_bridge_error(err),
+    let bridge = state.bridge.clone();
+    match tokio::task::spawn_blocking(move || bridge.get_chat(&pane_id)).await {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
     }
 }
 
 async fn api_get_usage(State(state): State<Arc<ServerState>>) -> Response {
-    match state.bridge.get_usage() {
-        Ok(val) => Json(val).into_response(),
-        Err(err) => map_bridge_error(err),
+    let bridge = state.bridge.clone();
+    match tokio::task::spawn_blocking(move || bridge.get_usage()).await {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
     }
 }
 
 async fn api_get_orch(State(state): State<Arc<ServerState>>) -> Response {
-    match state.bridge.get_orch() {
-        Ok(val) => Json(val).into_response(),
-        Err(err) => map_bridge_error(err),
+    let bridge = state.bridge.clone();
+    match tokio::task::spawn_blocking(move || bridge.get_orch()).await {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
     }
 }
 
 async fn api_get_bots(State(state): State<Arc<ServerState>>) -> Response {
-    match state.bridge.get_bots() {
-        Ok(val) => Json(val).into_response(),
-        Err(err) => map_bridge_error(err),
+    let bridge = state.bridge.clone();
+    match tokio::task::spawn_blocking(move || bridge.get_bots()).await {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
     }
 }
 
 async fn api_trigger_bot(
-    State(state): State<Arc<ServerState>>,
+    State(_state): State<Arc<ServerState>>,
     Path(name): Path<String>,
 ) -> Response {
     if let Err(err) = validate_safe_id(&name) {
@@ -372,10 +401,10 @@ async fn api_trigger_bot(
     if name.contains('.') || name.contains(':') || name.starts_with('%') {
         return json_error(StatusCode::BAD_REQUEST, "invalid bot name");
     }
-    match state.bridge.trigger_bot(&name) {
-        Ok(val) => Json(val).into_response(),
-        Err(err) => map_bridge_error(err),
-    }
+    json_error(
+        StatusCode::NOT_IMPLEMENTED,
+        "bot execution runner is not yet enabled in t0 daemon",
+    )
 }
 
 // --- Loopback-only internal hook ingestion ---
@@ -391,15 +420,18 @@ async fn internal_hook_handler(
             "internal hook endpoint only accepts loopback peers",
         );
     }
-    match state.bridge.ingest_hook(payload.clone()) {
-        Ok(()) => {
+    let bridge = state.bridge.clone();
+    let payload_clone = payload.clone();
+    match tokio::task::spawn_blocking(move || bridge.ingest_hook(payload_clone)).await {
+        Ok(Ok(())) => {
             let _ = state.events_tx.send(json!({
                 "type": "hook",
                 "event": payload
             }));
             Json(json!({ "ok": true })).into_response()
         }
-        Err(err) => map_bridge_error(err),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
     }
 }
 
@@ -444,7 +476,8 @@ async fn ws_state_handler(
 }
 
 async fn handle_ws_socket(mut socket: WebSocket, state: Arc<ServerState>) {
-    if let Ok(panes) = state.bridge.list_panes() {
+    let bridge = state.bridge.clone();
+    if let Ok(Ok(panes)) = tokio::task::spawn_blocking(move || bridge.list_panes()).await {
         let snap = json!({ "type": "snapshot", "panes": panes });
         if socket
             .send(Message::Text(snap.to_string().into()))
@@ -468,7 +501,8 @@ async fn handle_ws_socket(mut socket: WebSocket, state: Arc<ServerState>) {
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if let Ok(panes) = state.bridge.list_panes() {
+                        let bridge = state.bridge.clone();
+                        if let Ok(Ok(panes)) = tokio::task::spawn_blocking(move || bridge.list_panes()).await {
                             let snap = json!({ "type": "snapshot", "panes": panes });
                             if socket.send(Message::Text(snap.to_string().into())).await.is_err() {
                                 break;
@@ -479,7 +513,8 @@ async fn handle_ws_socket(mut socket: WebSocket, state: Arc<ServerState>) {
                 }
             }
             _ = ticker.tick() => {
-                if let Ok(panes) = state.bridge.list_panes() {
+                let bridge = state.bridge.clone();
+                if let Ok(Ok(panes)) = tokio::task::spawn_blocking(move || bridge.list_panes()).await {
                     let msg = json!({ "type": "panes", "panes": panes });
                     if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
                         break;

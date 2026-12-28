@@ -12,11 +12,9 @@
     wsRetryMs: 1000,
     termTimer: null,
     termAutoScroll: true,
-    usage: null,
-    bots: null,
   };
 
-  // --- Auth bootstrap: ingest ?token= once, store in localStorage, immediately strip URL ---
+  // Ingest ?token= once, store in localStorage, immediately strip from URL history.
   function bootstrapAuth() {
     const url = new URL(window.location.href);
     const qrToken = url.searchParams.get('token');
@@ -40,7 +38,6 @@
     }
   }
 
-  // --- DOM helpers ---
   const $ = (id) => document.getElementById(id);
 
   function showToast(msg) {
@@ -63,18 +60,30 @@
   function normalizeStatus(pane) {
     const raw = String(pane.status || pane.state || '').toUpperCase();
     if (raw === 'WORK' || raw === 'WORKING' || raw === 'RUNNING') return 'WORK';
-    if (raw === 'APPR' || raw === 'APPROVAL' || raw === 'NEEDS_APPROVAL') return 'APPR';
-    if (raw === 'ASK' || raw === 'WAITING' || raw === 'INPUT') return 'ASK';
+    if (raw === 'APPR' || raw === 'APPROVAL' || raw === 'WAITING_APPROVAL' || raw === 'NEEDS_APPROVAL') return 'APPR';
+    if (raw === 'ASK' || raw === 'WAITING' || raw === 'WAITING_QUESTION' || raw === 'INPUT') return 'ASK';
+    if (raw === 'DONE' || raw === 'COMPLETED') return 'DONE';
+    if (raw === 'ERR' || raw === 'ERROR' || raw === 'FAILED') return 'ERR';
     if (raw === 'IDLE') return 'IDLE';
     if (pane.kind && typeof pane.kind === 'object' && pane.kind.Agent) return 'WORK';
     return 'IDLE';
   }
 
-  // --- API client ---
+  function statusText(code) {
+    switch (code) {
+      case 'WORK': return 'Working';
+      case 'APPR': return 'Waiting for approval';
+      case 'ASK': return 'Needs input';
+      case 'DONE': return 'Done';
+      case 'ERR': return 'Error';
+      default: return 'Idle';
+    }
+  }
+
   async function apiFetch(path, options = {}) {
-    const headers = Object.assign({ 'Accept': 'application/json' }, options.headers || {});
+    const headers = Object.assign({ Accept: 'application/json' }, options.headers || {});
     if (state.token) {
-      headers['Authorization'] = `Bearer ${state.token}`;
+      headers.Authorization = `Bearer ${state.token}`;
     }
     if (options.body && !headers['Content-Type']) {
       headers['Content-Type'] = 'application/json';
@@ -82,7 +91,7 @@
 
     const res = await fetch(path, Object.assign({}, options, { headers }));
     if (res.status === 401) {
-      openAuthModal('Session token rejected or expired. Enter pairing token.');
+      openAuthModal('Token rejected. Enter pairing token.');
       throw new Error('Unauthorized');
     }
 
@@ -104,7 +113,6 @@
     return data;
   }
 
-  // --- WebSocket live state ---
   function setConnStatus(mode, label) {
     const pill = $('conn-pill');
     const text = $('conn-label');
@@ -123,22 +131,20 @@
     const wsUrl = `${proto}//${window.location.host}/ws/state`;
 
     try {
-      // Pass bearer token via subprotocol so it never appears in query logs
+      // Pass bearer token via subprotocol so it never appears in query logs.
       const ws = new WebSocket(wsUrl, ['t0.v1', `t0-auth.${state.token}`]);
       state.ws = ws;
-      setConnStatus('', 'syncing');
+      setConnStatus('', 'Connecting');
 
       ws.addEventListener('open', () => {
         state.wsRetryMs = 1000;
-        setConnStatus('live', 'live');
+        setConnStatus('live', 'Connected');
       });
 
       ws.addEventListener('message', (ev) => {
         try {
           const msg = JSON.parse(ev.data);
-          if (msg.type === 'snapshot' && Array.isArray(msg.panes)) {
-            applyPanes(msg.panes);
-          } else if (msg.type === 'panes' && Array.isArray(msg.panes)) {
+          if ((msg.type === 'snapshot' || msg.type === 'panes') && Array.isArray(msg.panes)) {
             applyPanes(msg.panes);
           } else if (msg.type === 'hook') {
             refreshPanes();
@@ -146,13 +152,11 @@
               refreshChat();
             }
           }
-        } catch (_) {
-          // ignore malformed frame
-        }
+        } catch (_) {}
       });
 
       ws.addEventListener('close', () => {
-        setConnStatus('offline', 'offline');
+        setConnStatus('offline', 'Disconnected');
         state.ws = null;
         if (state.token) {
           setTimeout(connectWs, state.wsRetryMs);
@@ -161,14 +165,13 @@
       });
 
       ws.addEventListener('error', () => {
-        setConnStatus('offline', 'error');
+        setConnStatus('offline', 'Disconnected');
       });
     } catch (_) {
-      setConnStatus('offline', 'offline');
+      setConnStatus('offline', 'Disconnected');
     }
   }
 
-  // --- Tabs ---
   function switchTab(tab) {
     state.activeTab = tab;
     document.querySelectorAll('.panel').forEach((p) => {
@@ -197,7 +200,6 @@
     }
   }
 
-  // --- Agents tab ---
   function applyPanes(panes) {
     state.panes = Array.isArray(panes) ? panes : [];
     if (!state.selectedPaneId && state.panes.length > 0) {
@@ -228,34 +230,39 @@
 
   function renderAgents() {
     const list = $('agents-list');
-    $('agents-count').textContent = `${state.panes.length} active`;
+    const n = state.panes.length;
+    $('agents-count').textContent = `${n} ${n === 1 ? 'pane' : 'panes'}`;
 
-    if (state.panes.length === 0) {
-      list.innerHTML = '<div class="empty-state">No active agent panes detected. Use Spawn to start one.</div>';
+    if (n === 0) {
+      list.innerHTML = '<div class="empty-state">No panes. Start an agent to open one.</div>';
       return;
     }
 
     list.innerHTML = state.panes
       .map((pane) => {
         const id = String(pane.pane_id);
-        const status = normalizeStatus(pane);
+        const code = normalizeStatus(pane);
         const title = pane.title || pane.profile || `pane ${id}`;
         const cwd = pane.cwd || '~';
-        const selected = id === String(state.selectedPaneId) ? ' selected' : '';
+        const classes = ['agent-row'];
+        if (code === 'APPR') classes.push('needs-approval');
+        if (id === String(state.selectedPaneId)) classes.push('selected');
         return `
-          <div class="agent-row${selected}" data-pane-id="${escapeHtml(id)}">
+          <div class="${classes.join(' ')}" data-pane-id="${escapeHtml(id)}">
             <div class="agent-top">
               <span class="agent-name">${escapeHtml(title)}</span>
-              <span class="tag tag-${status}">${status}</span>
+              <span class="agent-pane-id mono">#${escapeHtml(id)}</span>
             </div>
             <div class="agent-meta">
-              <span class="agent-cwd" title="${escapeHtml(cwd)}">${escapeHtml(cwd)}</span>
-              <span class="mono tabular">#${escapeHtml(id)}</span>
+              <span class="status-label status-${code}">
+                <span class="status-dot"></span>${escapeHtml(statusText(code))}
+              </span>
+              <span class="agent-cwd mono" title="${escapeHtml(cwd)}">${escapeHtml(cwd)}</span>
             </div>
             <div class="agent-actions">
-              <button class="btn" data-action="chat" data-pane-id="${escapeHtml(id)}">Chat</button>
-              <button class="btn" data-action="term" data-pane-id="${escapeHtml(id)}">Term</button>
-              ${status === 'APPR' ? `<button class="btn" data-action="quick-approve" data-pane-id="${escapeHtml(id)}">Approve</button>` : ''}
+              <button class="btn" type="button" data-action="chat" data-pane-id="${escapeHtml(id)}">Chat</button>
+              <button class="btn" type="button" data-action="term" data-pane-id="${escapeHtml(id)}">Terminal</button>
+              ${code === 'APPR' ? `<button class="btn btn-primary" type="button" data-action="quick-approve" data-pane-id="${escapeHtml(id)}">Approve</button>` : ''}
             </div>
           </div>
         `;
@@ -268,22 +275,21 @@
       ? state.panes
           .map((p) => {
             const id = String(p.pane_id);
-            const label = `#${id} · ${p.title || p.profile || 'pane'} [${normalizeStatus(p)}]`;
+            const label = `#${id} · ${p.title || p.profile || 'pane'} · ${statusText(normalizeStatus(p))}`;
             const sel = id === String(state.selectedPaneId) ? ' selected' : '';
             return `<option value="${escapeHtml(id)}"${sel}>${escapeHtml(label)}</option>`;
           })
           .join('')
-      : '<option value="">No panes available</option>';
+      : '<option value="">No panes</option>';
 
     $('chat-pane-select').innerHTML = options;
     $('term-pane-select').innerHTML = options;
   }
 
-  // --- Chat tab ---
   async function refreshChat() {
     const stream = $('chat-stream');
     if (!state.token || !state.selectedPaneId) {
-      stream.innerHTML = '<div class="empty-state">Select a pane to inspect its structured transcript.</div>';
+      stream.innerHTML = '<div class="empty-state">Select a pane.</div>';
       return;
     }
 
@@ -291,43 +297,42 @@
       const data = await apiFetch(`/api/chat/${encodeURIComponent(state.selectedPaneId)}`);
       const messages = Array.isArray(data) ? data : (data.messages || []);
       if (messages.length === 0) {
-        const note = (data && data.note) || 'No structured chat turns recorded for this pane yet.';
+        const note = (data && data.note) || 'No transcript available.';
         stream.innerHTML = `<div class="empty-state">${escapeHtml(note)}</div>`;
         return;
       }
 
       stream.innerHTML = messages
         .map((m) => {
-          const role = String(m.role || 'assistant').toLowerCase();
-          const ts = m.timestamp ? escapeHtml(m.timestamp) : '';
-          const tools = Array.isArray(m.tools) ? m.tools : [];
-          const toolHtml = tools
-            .map((t) => {
-              const tName = t.name || t.tool || 'tool';
-              const tStatus = t.status || '';
-              const detail = typeof t.output === 'string'
-                ? t.output
-                : JSON.stringify(t.input || t.args || t, null, 2);
-              return `
-                <details class="tool-details">
-                  <summary>
-                    <span>${escapeHtml(tName)}</span>
-                    <span>${escapeHtml(tStatus)}</span>
-                  </summary>
-                  <div class="tool-payload">${escapeHtml(detail)}</div>
-                </details>
-              `;
-            })
-            .join('');
-
-          return `
-            <div class="chat-msg role-${escapeHtml(role)}">
-              <div class="chat-role">
-                <span>${escapeHtml(role)}</span>
-                <span class="tabular">${ts}</span>
+          const kind = String(m.kind || m.role || 'assistant').toLowerCase();
+          if (kind === 'tool_call') {
+            const ok = m.ok !== false;
+            const summary = m.summary ? ` ${m.summary}` : '';
+            return `
+              <div class="chat-msg">
+                <div class="tool-row mono">
+                  <span>${escapeHtml(m.name || 'tool')}${escapeHtml(summary)}</span>
+                  <span class="${ok ? 'tool-ok' : 'tool-err'}">${ok ? 'ok' : 'err'}</span>
+                </div>
               </div>
-              <div class="chat-body">${escapeHtml(m.content || m.text || '')}</div>
-              ${toolHtml}
+            `;
+          }
+          if (kind === 'question') {
+            const opts = Array.isArray(m.options) && m.options.length
+              ? ` (${m.options.join(', ')})`
+              : '';
+            return `
+              <div class="chat-msg">
+                <div class="chat-role">Question</div>
+                <div class="chat-body">${escapeHtml((m.text || m.content || '') + opts)}</div>
+              </div>
+            `;
+          }
+          const roleLabel = kind === 'user' ? 'You' : 'Assistant';
+          return `
+            <div class="chat-msg">
+              <div class="chat-role role-${escapeHtml(kind)}">${roleLabel}</div>
+              <div class="chat-body">${escapeHtml(m.text || m.content || '')}</div>
             </div>
           `;
         })
@@ -347,7 +352,7 @@
         method: 'POST',
         body: JSON.stringify({}),
       });
-      showToast(allow ? 'Sent approval (y)' : 'Sent denial (n)');
+      showToast(allow ? 'Approval sent' : 'Denial sent');
       refreshPanes();
       refreshChat();
     } catch (err) {
@@ -366,20 +371,19 @@
         body: JSON.stringify({ text: text + '\n' }),
       });
       input.value = '';
-      showToast('Sent reply');
+      showToast('Reply sent');
       setTimeout(refreshChat, 400);
     } catch (err) {
       showToast(`Send failed: ${err.message}`);
     }
   }
 
-  // --- Term tab ---
   async function refreshTerm() {
     const screen = $('term-screen');
     const notice = $('term-notice');
     if (!state.token || !state.selectedPaneId) {
       notice.hidden = true;
-      screen.textContent = 'No pane selected.';
+      screen.textContent = 'Select a pane.';
       return;
     }
 
@@ -388,7 +392,7 @@
       if (data && data.supported === false) {
         notice.hidden = false;
         $('term-notice-msg').textContent =
-          data.notice || 'Host terminal does not support live get-text/send-text (e.g. Windows Terminal). Use Chat tab or native hooks.';
+          data.notice || 'This terminal cannot read or send pane text.';
         screen.textContent = '';
         return;
       }
@@ -402,8 +406,7 @@
       const msg = String(err.message || '');
       if (msg.toLowerCase().includes('unsupported') || msg.toLowerCase().includes('not supported') || err.status === 501) {
         notice.hidden = false;
-        $('term-notice-msg').textContent =
-          'Host terminal does not expose get-text/send-text APIs (for example Windows Terminal or Generic backend).';
+        $('term-notice-msg').textContent = 'This terminal cannot read or send pane text.';
       } else {
         notice.hidden = true;
         screen.textContent = `Unable to read pane: ${msg}`;
@@ -418,14 +421,13 @@
         method: 'POST',
         body: JSON.stringify({ text: seq }),
       });
-      showToast(`Key: ${label}`);
+      showToast(`Sent ${label}`);
       setTimeout(refreshTerm, 250);
     } catch (err) {
       showToast(`Send failed: ${err.message}`);
     }
   }
 
-  // --- Usage tab ---
   async function refreshUsage() {
     const quotasEl = $('usage-quotas');
     const tableBody = $('usage-daily-body');
@@ -437,20 +439,27 @@
       const daily = Array.isArray(data.daily) ? data.daily : [];
 
       if (profiles.length === 0) {
-        quotasEl.innerHTML = '<div class="empty-state">No profile quota snapshots recorded yet.</div>';
+        quotasEl.innerHTML = '<div class="empty-state">No quota readings recorded yet.</div>';
       } else {
         quotasEl.innerHTML = profiles
           .map((p) => {
-            const pct = Math.max(0, Math.min(100, Number(p.percent_used ?? p.used_pct ?? 0)));
-            const fillClass = pct >= 90 ? 'high' : pct >= 70 ? 'warn' : '';
-            const detail = p.window || p.reset_at || `${pct.toFixed(0)}%`;
+            const raw = p.used_percent ?? p.percent_used ?? p.used_pct;
+            const value = raw == null ? NaN : Number(raw);
+            const known = Number.isFinite(value);
+            const pct = known ? Math.max(0, Math.min(100, value)) : 0;
+            const level = !known ? 'unknown' : (p.guardrail || (pct >= 95 ? 'pause' : pct >= 80 ? 'warn' : 'ok'));
+            const win = p.window_name ?? p.window ?? '';
+            const staleTag = p.stale ? ' · stale' : '';
+            const statLabel = known
+              ? `${pct.toFixed(0)}%${win ? ` · ${win}` : ''}${level === 'pause' ? ' · pause' : level === 'warn' ? ' · warn' : ''}${staleTag}`
+              : 'Unavailable';
             return `
               <div class="quota-item">
                 <div class="quota-head">
                   <span class="quota-name">${escapeHtml(p.profile || p.name || 'profile')}</span>
-                  <span class="quota-stat tabular">${pct.toFixed(0)}% · ${escapeHtml(detail)}</span>
+                  <span class="quota-stat mono ${escapeHtml(level)}">${escapeHtml(statLabel)}</span>
                 </div>
-                <progress class="quota-track ${fillClass}" max="100" value="${pct.toFixed(1)}"></progress>
+                <progress class="quota-track ${escapeHtml(level)}" max="100" value="${pct.toFixed(1)}"></progress>
               </div>
             `;
           })
@@ -458,12 +467,12 @@
       }
 
       if (daily.length === 0) {
-        tableBody.innerHTML = '<tr><td colspan="4" class="table-empty">No daily token rows yet.</td></tr>';
+        tableBody.innerHTML = '<tr><td colspan="4" class="table-empty">No daily usage yet.</td></tr>';
       } else {
         tableBody.innerHTML = daily
           .map((row) => `
             <tr>
-              <td class="mono tabular">${escapeHtml(row.date || '-')}</td>
+              <td class="mono tabular">${escapeHtml(row.day || row.date || '-')}</td>
               <td>${escapeHtml(row.profile || 'all')}</td>
               <td class="num tabular">${Number(row.input_tokens || 0).toLocaleString()}</td>
               <td class="num tabular">${Number(row.output_tokens || 0).toLocaleString()}</td>
@@ -478,16 +487,13 @@
     }
   }
 
-  // --- Bots tab ---
   async function refreshBots() {
     const botsList = $('bots-list');
-    const asksList = $('bots-asks');
     if (!state.token) return;
 
     try {
       const data = await apiFetch('/api/bots');
       const bots = Array.isArray(data) ? data : (data.bots || []);
-      const asks = Array.isArray(data.asks) ? data.asks : [];
 
       if (bots.length === 0) {
         botsList.innerHTML = '<div class="empty-state">No bots configured in ~/.t0/bots/.</div>';
@@ -502,28 +508,12 @@
               <div class="card bot-row">
                 <div class="bot-info">
                   <span class="bot-name">${escapeHtml(name)}</span>
-                  <span class="bot-sub">${escapeHtml(profile)} · ${escapeHtml(sched)} · ${enabled ? 'enabled' : 'paused'}</span>
+                  <span class="bot-sub mono">${escapeHtml(profile)} · ${escapeHtml(sched)} · ${enabled ? 'enabled' : 'paused'}</span>
                 </div>
-                <button class="btn" data-bot-run="${escapeHtml(name)}">Run</button>
+                <button class="btn" type="button" data-bot-run="${escapeHtml(name)}">Run</button>
               </div>
             `;
           })
-          .join('');
-      }
-
-      if (asks.length === 0) {
-        asksList.innerHTML = '<div class="empty-state">No pending bot asks.</div>';
-      } else {
-        asksList.innerHTML = asks
-          .map((a) => `
-            <div class="card">
-              <div class="agent-top">
-                <span class="agent-name">${escapeHtml(a.bot || 'bot')}</span>
-                <span class="tag tag-ASK">ASK</span>
-              </div>
-              <div class="chat-body ask-body">${escapeHtml(a.message || a.prompt || '')}</div>
-            </div>
-          `)
           .join('');
       }
     } catch (err) {
@@ -539,14 +529,13 @@
         method: 'POST',
         body: JSON.stringify({}),
       });
-      showToast(`Triggered bot: ${name}`);
+      showToast(`Started ${name}`);
       refreshBots();
     } catch (err) {
-      showToast(`Trigger failed: ${err.message}`);
+      showToast(err.message || `Could not run ${name}`);
     }
   }
 
-  // --- Spawn modal ---
   function openSpawnModal() {
     $('spawn-modal').classList.add('open');
     $('spawn-profile').focus();
@@ -570,17 +559,16 @@
       });
       closeSpawnModal();
       $('spawn-prompt').value = '';
-      showToast(`Spawned ${profile}`);
+      showToast(`Started ${profile}`);
       if (res && res.pane_id) {
         state.selectedPaneId = String(res.pane_id);
       }
       refreshPanes();
     } catch (err) {
-      showToast(`Spawn failed: ${err.message}`);
+      showToast(`Could not start ${profile}: ${err.message}`);
     }
   }
 
-  // --- Auth modal ---
   function openAuthModal(note) {
     if (note) $('auth-note').textContent = note;
     $('auth-modal').classList.add('open');
@@ -603,7 +591,6 @@
     refreshPanes();
   }
 
-  // --- Wire events ---
   function bindEvents() {
     document.querySelectorAll('.tab-btn').forEach((btn) => {
       btn.addEventListener('click', () => switchTab(btn.dataset.tab));
@@ -698,7 +685,6 @@
     }
   }
 
-  // --- Boot ---
   bootstrapAuth();
   bindEvents();
   if (state.token) {

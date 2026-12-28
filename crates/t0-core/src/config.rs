@@ -163,13 +163,29 @@ impl T0Config {
     pub fn discover() -> Self {
         let home = home_dir();
         let mut profiles = Vec::new();
-        let mut next_num: u32 = 1;
+        // Single-char keys avoiding TUI navigation/layout keys and shell keys 7/8/9.
+        let key_pool: &[char] = &[
+            '1', '2', '3', '4', '5', '6', 'b', 'f', 'h', 'i', 'm', 'n', 'v', 'w', 'y', 'z',
+        ];
+        let mut key_idx: usize = 0;
+        let mut next_key = || -> String {
+            let k = key_pool.get(key_idx).copied().unwrap_or('z');
+            key_idx += 1;
+            k.to_string()
+        };
+
+        #[cfg(windows)]
+        let win_shell: &'static str = if command_exists("pwsh") {
+            "pwsh.exe"
+        } else {
+            "powershell.exe"
+        };
 
         let make_spawn = |cmd: &str| -> Vec<String> {
             #[cfg(windows)]
             {
                 vec![
-                    "pwsh.exe".into(),
+                    win_shell.into(),
                     "-NoLogo".into(),
                     "-NoExit".into(),
                     "-Command".into(),
@@ -207,8 +223,7 @@ impl T0Config {
             }
         }
         for (name, tilde_home, _) in codex_candidates {
-            let key = next_num.to_string();
-            next_num += 1;
+            let key = next_key();
             profiles.push(ProfileConfig {
                 key,
                 group: "CODEX".into(),
@@ -246,8 +261,7 @@ impl T0Config {
             }
         }
         for (name, tilde_home) in claude_candidates {
-            let key = next_num.to_string();
-            next_num += 1;
+            let key = next_key();
             profiles.push(ProfileConfig {
                 key,
                 group: "CLAUDE".into(),
@@ -280,9 +294,14 @@ impl T0Config {
         {
             shells.push(ShellConfig {
                 key: "7".into(),
-                name: "pwsh".into(),
+                name: if win_shell == "pwsh.exe" {
+                    "pwsh"
+                } else {
+                    "powershell"
+                }
+                .into(),
                 shell_command: String::new(),
-                spawn_args: vec!["pwsh.exe".into(), "-NoLogo".into()],
+                spawn_args: vec![win_shell.into(), "-NoLogo".into()],
             });
             let git_bash = "C:/Program Files/Git/bin/bash.exe";
             if Path::new(git_bash).exists() {
