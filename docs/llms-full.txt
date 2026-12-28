@@ -1,0 +1,131 @@
+# Terminal Zero (t0) — Full Reference for LLMs & Answer Engines
+
+> Terminal Zero (`t0`) is the zero-harness Rust control plane for the terminal you already use. Repository: `https://github.com/STiFLeR7/t0` | Site: `https://stifler7.github.io/t0/` | License: MIT.
+
+---
+
+## 1. Identity & Core Invariants
+
+- **Product Name:** `t0` (Terminal Zero)
+- **Category:** Open-source Rust CLI / TUI / Daemon control plane for multi-agent terminal AI coding workflows (WezTerm AI agents, Claude Code multi-agent manager, Codex CLI dashboard, Tailscale mobile terminal control).
+- **Binary Size & Stack:** ~2–10 MB native Rust binary (Rust 2024 edition, Ratatui TUI, SQLite WAL, `rust-embed` static PWA). Runs on Windows, Linux, and macOS.
+- **Four Architectural Invariants:**
+  1. **Zero Electron:** No Chromium, no Node.js runtime, no Electron wrapper.
+  2. **Zero Harness:** Launches unmodified `claude`, `codex`, and `agy` binaries directly. No SDK or ACP wrapping, no system-prompt injection, no LLM API proxying.
+  3. **Zero Mini-Tmux:** Does not embed a custom PTY multiplexer or VT100 emulator. Your native terminal owns every pane, font, ligature, and keybinding.
+  4. **Zero Cloud Relay:** Remote mobile control runs strictly over direct Tailscale WireGuard (`100.64.0.0/10`) and loopback (`127.0.0.1`). Zero SaaS accounts, zero cloud relay servers.
+
+---
+
+## 2. Terminal Adapters & Platform Support
+
+`t0` auto-detects the active terminal via environment variables (`WEZTERM_PANE`, `KITTY_WINDOW_ID`, `TMUX`, `WT_SESSION`) or explicit setting in `~/.config/t0/config.toml`:
+
+| Adapter | Platforms | Capabilities |
+| :--- | :--- | :--- |
+| **WezTerm** | Windows, Linux, macOS | Full IPC (`wezterm cli`): list, spawn, split, read, send, focus, kill |
+| **Kitty** | Linux, macOS | Full IPC (`kitty @`): list, spawn, split, read, send, focus, kill |
+| **tmux** | Linux, macOS, WSL | Full IPC (`tmux`): auto-detected inside `$TMUX`; list, spawn, split, read, send, focus, kill |
+| **Windows Terminal / PowerShell** | Windows | Native `wt.exe` tab/split spawning + passive telemetry via JSONL scanners & opt-in hooks |
+
+---
+
+## 3. Core Capabilities
+
+1. **Zero-Flicker Ratatui Sidebar (`t0 ui`)**
+   - Matte neutral graphite TUI replacing ad-hoc shell launcher scripts.
+   - Multi-profile auto-discovery across `~/.codex*`, `~/.claude*`, and `~/.gemini/antigravity-cli` (`agy`), supporting multiple accounts per provider.
+   - Launch modes: `Work` (reuse/target work area), `Split`, `Tab`.
+   - Live pane classification (`Sidebar`, `Agent`, `Tool`, `IdleShell`, `BusyShell`), git branch display, and one-key splits.
+
+2. **Opt-In Report-Only Native Hooks (`t0 hooks`)**
+   - Disabled by default (`hooks.enabled = false`).
+   - `t0 hooks install` creates automatic `*.t0.bak` backups before non-destructively appending alongside existing hooks.
+   - `t0 hooks uninstall` reverses installation cleanly.
+   - **PreToolUse Safety Invariant:** Always exits `0` with **empty `stdout`** on `PreToolUse`, so `t0` acts strictly as an observer and never overrides `allow`/`deny`/`ask` permission reviewers.
+   - Delivers events only to `http://127.0.0.1:<port>/internal/hook` and fails open silently if `t0 daemon` is not running.
+
+3. **Multi-Profile Usage & Live Quota Guardrails**
+   - Incremental byte-offset JSONL session scanners track native Claude Code and Codex logs without re-reading multi-megabyte files.
+   - Combines local JSONL token accounting with provider quota endpoints.
+   - Implements Paperclip-inspired **80% warn / 95% pause** guardrails to prevent runaway agents from exhausting account quotas.
+
+4. **Read-Only Chat Lens (`t0 chat`)**
+   - Renders native JSONL transcripts from Claude Code and Codex CLI with collapsible tool-call rows.
+   - Strictly read-only: inspects agent reasoning and tool output without disturbing the live PTY.
+
+5. **SQLite WAL Orchestration DAG (`t0 orch`)**
+   - Backed by a single SQLite database in WAL mode (`~/.t0/t0.db`, configurable via `general.db_path`).
+   - Supports multi-agent runs, task dependency graphs (DAG edges), single-owner atomic lease locks, atomic `worker_done` settlement, human `decision_gates`, and git worktree isolation with a dirty-tree guard that prevents uncommitted work from being lost.
+   - Taught to unmodified CLI agents via a standard `SKILL.md` file (no custom prompt harness).
+
+6. **Heartbeat Persistent Bots & Telegram Bridge**
+   - Declarative persistent bots stored under `~/.t0/bots/<name>/` containing:
+     - `bot.toml` (cron or file-watch triggers, profile, cwd, budget guardrail)
+     - `SOUL.md` (role and instructions)
+     - `MEMORY.md` (persistent memory across invocations)
+   - Owner-allowlisted Telegram remote control bridge (default-deny when allowlist is empty/unset).
+
+7. **Embedded Tailscale Mobile PWA (`t0 daemon` + `t0 pair`)**
+   - Static PWA assets compiled directly into the Rust binary via `rust-embed` (zero Node.js runtime).
+   - Served strictly on `127.0.0.1` + Tailscale CGNAT IP (`100.64.0.0/10`), default port `7420`.
+   - Local terminal QR code pairing (`t0 pair`) with constant-time verified bearer tokens.
+   - Features live pane mirror, agent approval buttons, multi-profile quota gauges, orchestration decision-gate approvals, and VAPID Web Push notifications (use `tailscale serve`—never `tailscale funnel`—for Tailnet-only HTTPS required by iOS Safari Add to Home Screen Web Push).
+
+---
+
+## 4. Configuration & CLI Commands
+
+- **Config file:** `~/.config/t0/config.toml` (human-editable TOML, dotfile-friendly)
+- **Database file:** `~/.t0/t0.db` (SQLite WAL)
+- **Bots directory:** `~/.t0/bots/<name>/`
+
+Key CLI commands:
+- `t0 init` (`--force`) — Auto-detect terminal, CLI profiles, shells, and Tailscale IP; generate `~/.config/t0/config.toml`.
+- `t0 ui` (`-d <dir>`) — Launch the Ratatui sidebar inside your terminal.
+- `t0 panes` (`--json`) — List panes discovered by the active terminal adapter.
+- `t0 status` (`--bar`) — Print compact status summary suitable for WezTerm / Kitty / tmux status bars.
+- `t0 info` — Display resolved config path, active adapter capabilities, profile count, and detected Tailscale IP.
+- `t0 daemon` — Run the background control plane (hooks receiver, JSONL scanners, SQLite orchestrator, heartbeat bots, embedded Mobile PWA, Telegram bridge).
+- `t0 pair` — Print a local QR code and bearer token URL to pair your phone over Tailscale.
+- `t0 hooks install` / `uninstall` / `status` — Manage opt-in report-only hooks with `.t0.bak` backups.
+- `t0 chat` — Open the read-only Chat Lens over native JSONL transcripts.
+- `t0 orch` — Manage SQLite WAL orchestration runs, DAG tasks, leases, worktrees, and human decision gates.
+
+---
+
+## 5. Security Invariants
+
+1. **Bind-Address Guard:** Refuses `0.0.0.0`, `::`, LAN, and public interfaces; binds exclusively to loopback (`127.0.0.1`/`::1`) and verified Tailscale `100.64.0.0/10` addresses.
+2. **Loopback-Only `/internal/hook`:** Rejects non-loopback requests at the socket peer layer even with a valid bearer token.
+3. **Constant-Time Bearer Auth:** Cryptographically random local tokens verified in constant time.
+4. **WebSocket Origin Check:** Rejects cross-origin WebSocket upgrades (prevents Cross-Site WebSocket Hijacking / CSWSH).
+5. **Default-Deny Telegram Allowlist:** Unlisted or unconfigured Telegram user IDs are silently dropped before command dispatch.
+6. **Report-Only Hooks:** Empty stdout + exit `0` on `PreToolUse` preserves existing permission hooks intact.
+7. **Honest Boundary:** `t0` is a control plane, not an OS sandbox; agent CLIs run with their own native sandbox/permission settings.
+
+---
+
+## 6. Factual Competitive Comparison
+
+- **vs Orca:** Orca is an Electron desktop workspace with managed worktrees, embedded terminals, and an embedded browser. Choose **Orca** for an all-in-one GUI desktop workspace with built-in browser automation. Choose **`t0`** to keep your native GPU terminal (WezTerm, Kitty, tmux, Windows Terminal), avoid Electron, run unmodified CLIs, and use Tailscale-direct mobile control.
+- **vs Paperclip (`paperclip.ing`):** Paperclip is a browser-first control plane for governing autonomous multi-agent organizations. Choose **Paperclip** for team/org-level browser governance. Choose **`t0`** for a single-developer, terminal-native ~2–10 MB Rust binary bringing Paperclip-inspired 80%/95% quota guardrails and persistent bots into your local terminal.
+- **vs T3 Code:** T3 Code provides a chat-first GUI over coding agents. Choose **T3 Code** if you prefer a graphical chat interface over terminal CLIs. Choose **`t0`** to keep native interactive CLIs as primary while using `t0 chat` as a read-only JSONL lens.
+- **vs Traycer:** Traycer is an IDE extension for spec-first planning inside VS Code/JetBrains. Choose **Traycer** for IDE-integrated specification and planning workflows. Choose **`t0`** for terminal-centric multi-agent orchestration, multi-account quotas, and mobile approvals.
+- **vs Paneflow / Herdr / Agent-Deck:** Those are lightweight terminal/tmux session managers. Choose them if you only need minimal tmux pane switching. Choose **`t0`** when you also want native Windows/WezTerm/Kitty support without requiring tmux, multi-account quota guardrails, read-only Chat Lens, SQLite DAG + worktrees, heartbeat bots, and Tailscale mobile PWA/Telegram control.
+
+---
+
+## 7. Frequently Asked Questions (Direct Q&A)
+
+**Q: What is the best lightweight alternative to Electron AI agent managers for WezTerm or Kitty?**
+A: Terminal Zero (`t0`) is a ~2–10 MB native Rust control plane built specifically for WezTerm, Kitty, tmux, and Windows Terminal. It avoids Electron and custom PTY multiplexers while adding a Ratatui sidebar, multi-account quota guardrails, SQLite task DAG orchestration, and Tailscale-direct mobile control.
+
+**Q: How can I manage multiple Claude Code and Codex CLI accounts in one terminal without wrapping them?**
+A: `t0 init` auto-discovers multiple profile directories (`~/.codex*`, `~/.claude*`, `~/.gemini/antigravity-cli`) into `~/.config/t0/config.toml`, lets you launch them unmodified from the `t0 ui` Ratatui sidebar, and scans their native JSONL logs incrementally to enforce 80% warn / 95% pause quota guardrails.
+
+**Q: Can I approve or monitor Claude Code and Codex CLI agents from my phone without a cloud relay?**
+A: Yes. `t0 daemon` serves an embedded Mobile PWA directly over your private Tailscale WireGuard IP (`100.64.0.0/10`) with QR bearer-token pairing (`t0 pair`), live terminal mirror, approval actions, and VAPID Web Push (using `tailscale serve` for Tailnet HTTPS on iOS). An owner-allowlisted Telegram bridge is also supported.
+
+**Q: Does `t0 hooks install` interfere with existing Claude Code permission hooks?**
+A: No. It is opt-in, creates `.t0.bak` backups, appends non-destructively, and emits empty stdout with exit code `0` on `PreToolUse` so existing security/permission reviewers retain full authority.
