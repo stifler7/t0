@@ -1,0 +1,376 @@
+use crate::detect::{command_exists, home_dir};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LaunchMode {
+    #[default]
+    Work,
+    Split,
+    Tab,
+}
+
+impl LaunchMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Work => Self::Split,
+            Self::Split => Self::Tab,
+            Self::Tab => Self::Work,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Work => "Work",
+            Self::Split => "Split",
+            Self::Tab => "Tab",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeneralConfig {
+    #[serde(default = "default_terminal")]
+    pub terminal: String,
+    #[serde(default)]
+    pub default_mode: LaunchMode,
+    #[serde(default = "default_db_path")]
+    pub db_path: String,
+}
+
+fn default_terminal() -> String {
+    "auto".to_string()
+}
+
+fn default_db_path() -> String {
+    "~/.t0/t0.db".to_string()
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            terminal: default_terminal(),
+            default_mode: LaunchMode::Work,
+            db_path: default_db_path(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerConfig {
+    #[serde(default = "default_bind")]
+    pub bind: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+}
+
+fn default_bind() -> String {
+    "tailscale".to_string()
+}
+
+fn default_port() -> u16 {
+    7420
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: default_bind(),
+            port: default_port(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HooksConfig {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl Default for HooksConfig {
+    fn default() -> Self {
+        Self { enabled: false }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileConfig {
+    pub key: String,
+    pub group: String,
+    pub name: String,
+    pub provider: String,
+    /// Shell invocation typed into an idle pane (Work mode)
+    pub shell_command: String,
+    /// Full spawn argv used when opening a fresh split or tab
+    pub spawn_args: Vec<String>,
+    #[serde(default)]
+    pub home: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellConfig {
+    pub key: String,
+    pub name: String,
+    #[serde(default)]
+    pub shell_command: String,
+    pub spawn_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T0Config {
+    #[serde(default)]
+    pub general: GeneralConfig,
+    #[serde(default)]
+    pub server: ServerConfig,
+    #[serde(default)]
+    pub hooks: HooksConfig,
+    #[serde(default)]
+    pub profiles: Vec<ProfileConfig>,
+    #[serde(default)]
+    pub shells: Vec<ShellConfig>,
+}
+
+impl T0Config {
+    pub fn default_path() -> PathBuf {
+        home_dir().join(".config").join("t0").join("config.toml")
+    }
+
+    pub fn load_or_discover(path: Option<&Path>) -> Result<(Self, PathBuf)> {
+        let p = path
+            .map(PathBuf::from)
+            .unwrap_or_else(Self::default_path);
+        if p.exists() {
+            let text = fs::read_to_string(&p)
+                .with_context(|| format!("reading config {}", p.display()))?;
+            let cfg: Self = toml::from_str(&text)
+                .with_context(|| format!("parsing TOML {}", p.display()))?;
+            return Ok((cfg, p));
+        }
+        Ok((Self::discover(), p))
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating dir {}", parent.display()))?;
+        }
+        let content = toml::to_string_pretty(self).context("serializing config to TOML")?;
+        let header = "# Terminal Zero (t0) configuration\n# Zero Electron · Zero Harness · Zero Mini-Tmux\n\n";
+        fs::write(path, format!("{header}{content}"))
+            .with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Auto-discovers installed Codex, Claude, Antigravity profiles and local shells.
+    pub fn discover() -> Self {
+        let home = home_dir();
+        let mut profiles = Vec::new();
+        let mut next_num: u32 = 1;
+
+        let make_spawn = |cmd: &str| -> Vec<String> {
+            #[cfg(windows)]
+            {
+                vec![
+                    "pwsh.exe".into(),
+                    "-NoLogo".into(),
+                    "-NoExit".into(),
+                    "-Command".into(),
+                    cmd.into(),
+                ]
+            }
+            #[cfg(not(windows))]
+            {
+                vec!["sh".into(), "-lc".into(), cmd.into()]
+            }
+        };
+
+        // 1. Codex profiles (~/.codex, ~/.codex_personal, ~/.codex_plus, etc.)
+        let mut codex_candidates: Vec<(String, String, PathBuf)> = Vec::new();
+        if home.join(".codex").exists() || command_exists("codex") {
+            codex_candidates.push(("codex".into(), "~/.codex".into(), home.join(".codex")));
+        }
+        if let Ok(entries) = fs::read_dir(&home) {
+            let mut extras: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with(".codex_") && e.path().is_dir() {
+                        Some(name)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            extras.sort();
+            for dir_name in extras {
+                let suffix = dir_name.trim_start_matches(".codex_");
+                let cli_name = format!("codex-{suffix}");
+                codex_candidates.push((
+                    cli_name,
+                    format!("~/{dir_name}"),
+                    home.join(&dir_name),
+                ));
+            }
+        }
+        for (name, tilde_home, _) in codex_candidates {
+            let key = next_num.to_string();
+            next_num += 1;
+            profiles.push(ProfileConfig {
+                key,
+                group: "CODEX".into(),
+                shell_command: name.clone(),
+                spawn_args: make_spawn(&name),
+                name,
+                provider: "codex".into(),
+                home: Some(tilde_home),
+                env: BTreeMap::new(),
+            });
+        }
+
+        // 2. Claude profiles (~/.claude, ~/.claude_personal, ~/.claude_work, etc.)
+        let mut claude_candidates: Vec<(String, String)> = Vec::new();
+        if home.join(".claude").exists() || command_exists("claude") {
+            claude_candidates.push(("claude".into(), "~/.claude".into()));
+        }
+        if let Ok(entries) = fs::read_dir(&home) {
+            let mut extras: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with(".claude_") && e.path().is_dir() {
+                        Some(name)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            extras.sort();
+            for dir_name in extras {
+                let suffix = dir_name.trim_start_matches(".claude_");
+                let cli_name = format!("claude-{suffix}");
+                claude_candidates.push((cli_name, format!("~/{dir_name}")));
+            }
+        }
+        for (name, tilde_home) in claude_candidates {
+            let key = next_num.to_string();
+            next_num += 1;
+            profiles.push(ProfileConfig {
+                key,
+                group: "CLAUDE".into(),
+                shell_command: name.clone(),
+                spawn_args: make_spawn(&name),
+                name,
+                provider: "claude".into(),
+                home: Some(tilde_home),
+                env: BTreeMap::new(),
+            });
+        }
+
+        // 3. Antigravity (agy)
+        if home.join(".gemini").join("antigravity-cli").exists() || command_exists("agy") {
+            profiles.push(ProfileConfig {
+                key: "a".into(),
+                group: "ANTIGRAVITY".into(),
+                name: "agy".into(),
+                provider: "agy".into(),
+                shell_command: "agy".into(),
+                spawn_args: make_spawn("agy"),
+                home: Some("~/.gemini/antigravity-cli".into()),
+                env: BTreeMap::new(),
+            });
+        }
+
+        // 4. Shells & tools
+        let mut shells = Vec::new();
+        #[cfg(windows)]
+        {
+            shells.push(ShellConfig {
+                key: "7".into(),
+                name: "pwsh".into(),
+                shell_command: String::new(),
+                spawn_args: vec!["pwsh.exe".into(), "-NoLogo".into()],
+            });
+            let git_bash = "C:/Program Files/Git/bin/bash.exe";
+            if Path::new(git_bash).exists() {
+                shells.push(ShellConfig {
+                    key: "8".into(),
+                    name: "git bash".into(),
+                    shell_command: format!("& '{git_bash}' -l"),
+                    spawn_args: vec![git_bash.into(), "-l".into()],
+                });
+            }
+            if command_exists("wsl") {
+                shells.push(ShellConfig {
+                    key: "9".into(),
+                    name: "wsl ubuntu".into(),
+                    shell_command: "wsl.exe -d Ubuntu".into(),
+                    spawn_args: vec!["wsl.exe".into(), "-d".into(), "Ubuntu".into()],
+                });
+            }
+            if command_exists("lazygit") {
+                shells.push(ShellConfig {
+                    key: "g".into(),
+                    name: "lazygit".into(),
+                    shell_command: "lazygit".into(),
+                    spawn_args: make_spawn("lazygit"),
+                });
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
+            shells.push(ShellConfig {
+                key: "7".into(),
+                name: Path::new(&sh)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "shell".into()),
+                shell_command: String::new(),
+                spawn_args: vec![sh],
+            });
+            if command_exists("lazygit") {
+                shells.push(ShellConfig {
+                    key: "g".into(),
+                    name: "lazygit".into(),
+                    shell_command: "lazygit".into(),
+                    spawn_args: vec!["lazygit".into()],
+                });
+            }
+        }
+
+        Self {
+            general: GeneralConfig::default(),
+            server: ServerConfig::default(),
+            hooks: HooksConfig::default(),
+            profiles,
+            shells,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_toml() {
+        let cfg = T0Config::discover();
+        let s = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: T0Config = toml::from_str(&s).unwrap();
+        assert_eq!(parsed.server.port, 7420);
+        assert_eq!(parsed.general.terminal, "auto");
+    }
+
+    #[test]
+    fn launch_mode_cycles() {
+        assert_eq!(LaunchMode::Work.next(), LaunchMode::Split);
+        assert_eq!(LaunchMode::Split.next(), LaunchMode::Tab);
+        assert_eq!(LaunchMode::Tab.next(), LaunchMode::Work);
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "t0-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "t0"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+t0-core = { path = "../t0-core" }
+t0-terminal = { path = "../t0-terminal" }
+t0-tui = { path = "../t0-tui" }

@@ -1,0 +1,11 @@
+[package]
+name = "t0-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+t0-core = { path = "../t0-core" }

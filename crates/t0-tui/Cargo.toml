@@ -1,0 +1,12 @@
+[package]
+name = "t0-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+t0-core = { path = "../t0-core" }
+t0-terminal = { path = "../t0-terminal" }
