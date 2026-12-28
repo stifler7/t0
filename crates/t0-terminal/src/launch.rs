@@ -102,6 +102,7 @@ pub fn launch_in_work_area(
     }
 }
 
+#[cfg(any(windows, test))]
 fn escape_ps_single_quoted(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -151,5 +152,20 @@ fn format_shell_command(
             String::new()
         };
         format!("{prefix}{shell_command}\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_ps_single_quoted;
+
+    #[test]
+    fn test_escape_ps_single_quoted_neutralizes_quotes_and_control_chars() {
+        assert_eq!(escape_ps_single_quoted("it's"), "it''s");
+        assert_eq!(
+            escape_ps_single_quoted("a\u{2018}b\u{2019}c\u{201A}d\u{201B}e"),
+            "a\u{2018}\u{2018}b\u{2019}\u{2019}c\u{201A}\u{201A}d\u{201B}\u{201B}e"
+        );
+        assert_eq!(escape_ps_single_quoted("hi\r\n\0there"), "hithere");
     }
 }
