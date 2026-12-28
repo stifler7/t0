@@ -1,31 +1,33 @@
-# Terminal Zero (`t0`) brand kit (v0.2.0)
+# t0 Identity
 
-The full 10-section identity board is `t0-brand-board.jpg`.
+Write the name as `t0` (lowercase `t`, digit `0`).
+**t0 = Terminal Zero · Harness Zero · Electron Zero.**
 
-**Logomark:** `mark.svg`. A Swiss-precision geometric `t` paired with a dotted stadium `0` — the crossbar aligns cleanly to the zero cap height and the stem locks to the baseline. Use `mark-mono.svg` on light single-colour grounds and `mark-white.svg` on dark ones.
+## Palette
 
-**Colours:**
+| Role | Hex |
+| --- | --- |
+| Obsidian Canvas | `#090B0A` |
+| Surface | `#121614` |
+| Light Cut-in | `#FFFFFF` |
+| Primary Ink (dark) | `#FFFFFF` |
+| Secondary Ink | `#8B9590` |
+| Phosphor Mint | `#4ADE80` / `#22C55E` |
+| Coral (error / pause only) | `#F87171` |
 
-| Name | Hex | Role |
-| --- | --- | --- |
-| Graphite Canvas | `#0C0C0E` | Primary background |
-| Surface | `#141417` | Cards, panels, sidebar |
-| Hairline | `#27272C` | 1 px dividers & borders |
-| Paper Ink | `#F4F4F5` | Primary typography & light CTA |
-| Secondary Ink | `#A1A1AA` | Metadata & labels |
-| Cobalt | `#2563EB` | Brand gradient & primary links |
-| Emerald | `#10B981` | Zero-dot, `WORK` state, Tailscale online |
-| Amber | `#EAB308` | `APPR` waiting state & 80% quota warning |
-| Sky | `#0EA5E9` | `ASK` question state |
+## Typography
 
-**Type:** Inter (400, 500, 600, 700) for display and UI, JetBrains Mono (400, 500, 600) with tabular numerals for code, pane IDs, quotas, and CLI snippets.
+- Display and UI: `Inter` (500, 600, `-0.035em` display tracking)
+- Commands, pane IDs, tabular figures: `JetBrains Mono` (500, 600)
 
-**Files:**
-- Vector marks: `mark.svg`, `mark-white.svg`, `mark-mono.svg`.
-- App icons: `icon-light-1024.png`, `icon-night-1024.png`.
-- Favicon: `favicon-32.png`.
-- Transparent mark PNG: `mark-512.png`.
-- README hero banner: `readme-hero.png` (1600×800).
-- Social preview: `social-card-1200x630.png`. Upload it under GitHub Settings → General → Social preview.
+## Assets
 
-Clear space around the mark equals the `t` stem width (56 of 512 units). Minimum size is 16 px for the mark and 84 px wide for the lockup.
+| File | Use |
+| --- | --- |
+| `mark.svg` | Dark squircle with mint rim sheen |
+| `mark-white.svg` | Transparent mark for dark backgrounds |
+| `mark-mono.svg` | Transparent mark for white backgrounds |
+| `favicon-32.png` | Browser favicon fallback |
+| `icon-192.png` / `icon-512.png` | PWA and app icons |
+| `social-card-1200x630.png` | OpenGraph and social preview |
+| `t0-brand-board.jpg` | Design system reference board |

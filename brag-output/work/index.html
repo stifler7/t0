@@ -2,1145 +2,970 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>Terminal Zero (t0) v0.2.0 — Launch Video</title>
+<title>t0 — v0.2.0 Launch Film (24s · 118 BPM)</title>
 <style>
+  @font-face {
+    font-family: "T0 Inter";
+    src: url("/fonts/inter-latin-variable.woff2") format("woff2");
+    font-weight: 500 600;
+    font-style: normal;
+  }
+  @font-face {
+    font-family: "T0 Mono";
+    src: url("/fonts/JetBrainsMono-Medium.ttf") format("truetype");
+    font-weight: 500;
+    font-style: normal;
+  }
+  @font-face {
+    font-family: "T0 Mono";
+    src: url("/fonts/JetBrainsMono-SemiBold.ttf") format("truetype");
+    font-weight: 600;
+    font-style: normal;
+  }
+
   * { box-sizing: border-box; margin: 0; padding: 0; }
   :root {
-    --bg: #0C0C0E;
-    --surface: #141417;
-    --surface-2: #1A1A1E;
-    --surface-3: #202026;
+    --canvas: #090B0A;
+    --raised: #0E110F;
+    --surface: #121614;
+    --surface-hi: #181E1A;
+    --sel: #192A20;
+    --ink: #FFFFFF;
+    --ink-2: #8B9590;
+    --ink-light-2: #536159;
+    --mint: #4ADE80;
+    --mint-strong: #22C55E;
+    --coral: #F87171;
     --hair: rgba(255,255,255,0.08);
-    --hair-strong: rgba(255,255,255,0.14);
-    --ink: #F4F4F5;
-    --ink-2: #A1A1AA;
-    --ink-3: #63636E;
-    --cobalt: #2563EB;
-    --emerald: #10B981;
-    --amber: #EAB308;
-    --sky: #0EA5E9;
+    --hair-hi: rgba(255,255,255,0.14);
+    --rim: rgba(74,222,128,0.28);
   }
   html, body {
     width: 1920px;
     height: 1080px;
     overflow: hidden;
-    background: var(--bg);
+    background: var(--canvas);
     color: var(--ink);
-    font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    font-family: "T0 Inter", sans-serif;
+    font-weight: 500;
+    font-synthesis: none;
     -webkit-font-smoothing: antialiased;
   }
   .mono {
-    font-family: 'JetBrains Mono', 'Cascadia Code', ui-monospace, Consolas, monospace;
+    font-family: "T0 Mono", monospace;
     font-variant-numeric: tabular-nums;
+    font-variant-ligatures: none;
   }
   .stage {
     position: relative;
     width: 1920px;
     height: 1080px;
     overflow: hidden;
-    background: var(--bg);
+    background: var(--canvas);
   }
-  /* Subtle vertical architectural hairlines */
-  .grid-bg {
+  .scene {
     position: absolute;
     inset: 0;
-    background-image: repeating-linear-gradient(
-      to right,
-      rgba(255,255,255,0.028) 0px,
-      rgba(255,255,255,0.028) 1px,
-      transparent 1px,
-      transparent 160px
-    );
-    pointer-events: none;
+    display: none;
   }
-  /* Ambient signal glows (controlled softly by render(t)) */
-  .glow-a {
+  .scene.on { display: block; }
+
+  /* Reusable 4-point glint */
+  .glint {
     position: absolute;
-    width: 1100px;
-    height: 1100px;
-    border-radius: 50%;
-    background: radial-gradient(circle, rgba(37,99,235,0.22) 0%, rgba(37,99,235,0.0) 68%);
+    width: 32px;
+    height: 32px;
     pointer-events: none;
-    will-change: transform, opacity;
-  }
-  .glow-b {
-    position: absolute;
-    width: 980px;
-    height: 980px;
-    border-radius: 50%;
-    background: radial-gradient(circle, rgba(16,185,129,0.16) 0%, rgba(16,185,129,0.0) 68%);
-    pointer-events: none;
-    will-change: transform, opacity;
+    transform-origin: 50% 50%;
   }
 
-  .scene {
+  /* S01: Kinetic Hook (0-60) */
+  #s1 { background: var(--canvas); }
+  .s1-center {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .s1-mask {
+    overflow: hidden;
+    width: 1680px;
+    padding: 12px 24px;
+    height: 176px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+  }
+  .s1-line {
+    font-size: 132px;
+    font-weight: 600;
+    letter-spacing: -0.04em;
+    line-height: 1.04;
+    white-space: nowrap;
+    position: absolute;
+  }
+  .s1-line span { color: var(--mint); }
+
+  /* S02: Icon Reveal (61-121) */
+  #s2 { background: var(--canvas); }
+  .s2-horizon {
+    position: absolute;
+    left: 50%;
+    top: 68%;
+    width: 920px;
+    height: 104px;
+    transform: translate(-50%, -50%);
+    background: radial-gradient(ellipse 460px 52px at 50% 50%, rgba(74,222,128,0.16), rgba(74,222,128,0.04) 48%, transparent 100%);
+  }
+  .s2-icon-wrap {
+    position: absolute;
+    left: 50%;
+    top: 48%;
+    width: 348px;
+    height: 348px;
+    margin-left: -174px;
+    margin-top: -174px;
+    transform-style: preserve-3d;
+  }
+  .s2-sheen {
+    position: absolute;
+    top: 12px;
+    left: 16%;
+    width: 140px;
+    height: 2px;
+    background: linear-gradient(90deg, transparent, rgba(74,222,128,0.85), transparent);
+    opacity: 0;
+  }
+
+  /* S03 & S04: Perspective Workspace & Sidebar Macro Zoom (122-274) */
+  #s3 { background: var(--canvas); }
+  .s3-kicker {
+    position: absolute;
+    left: 120px;
+    top: 76px;
+    display: flex;
+    align-items: baseline;
+    gap: 28px;
+    z-index: 4;
+  }
+  .s3-head {
+    font-size: 64px;
+    font-weight: 600;
+    letter-spacing: -0.035em;
+    line-height: 1;
+  }
+  .s3-head span { color: var(--mint); }
+  .s3-cmd { font-size: 26px; color: var(--ink-2); }
+
+  .ws-cam {
+    position: absolute;
+    left: 172px;
+    top: 176px;
+    width: 1576px;
+    height: 830px;
+    transform-origin: 0 0;
+  }
+  .ws-plane {
+    width: 1576px;
+    height: 830px;
+    border-radius: 20px;
+    border: 1px solid transparent;
+    background:
+      linear-gradient(var(--surface), var(--surface)) padding-box,
+      linear-gradient(155deg, var(--rim) 0%, var(--hair-hi) 30%, var(--hair) 65%) border-box;
+    box-shadow: 0 36px 96px rgba(0,0,0,0.65);
+    overflow: hidden;
+    display: grid;
+    grid-template-columns: 380px 1fr;
+  }
+  .ws-side {
+    background: var(--raised);
+    border-right: 1px solid var(--hair);
+    padding: 32px 26px;
+    display: flex;
+    flex-direction: column;
+    gap: 28px;
+  }
+  .ws-brand {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 18px;
+    border-bottom: 1px solid var(--hair);
+  }
+  .ws-mode {
+    font-family: "T0 Mono", monospace;
+    font-size: 14px;
+    color: var(--mint);
+    letter-spacing: 0.04em;
+  }
+  .ws-label {
+    font-family: "T0 Mono", monospace;
+    font-size: 12px;
+    color: var(--ink-2);
+    letter-spacing: 0.1em;
+    margin-bottom: 12px;
+  }
+  .ws-row {
+    position: relative;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 15px 16px;
+    border-radius: 10px;
+    font-size: 18px;
+    color: var(--ink-2);
+    margin-bottom: 6px;
+    border: 1px solid transparent;
+  }
+  .ws-row.active {
+    background: var(--sel);
+    color: var(--ink);
+    border-color: rgba(74,222,128,0.22);
+    border-left: 3px solid var(--mint);
+  }
+  .ws-row-top-rim {
+    position: absolute;
+    left: 10%;
+    right: 10%;
+    top: -1px;
+    height: 1px;
+    background: linear-gradient(90deg, transparent, var(--mint), transparent);
+    opacity: 0;
+  }
+  .ws-row .st { font-family: "T0 Mono", monospace; font-size: 15px; }
+  .ws-row.active .st { color: var(--mint); font-weight: 600; }
+  .ws-foot {
+    margin-top: auto;
+    padding-top: 16px;
+    border-top: 1px solid var(--hair);
+    font-size: 14px;
+    color: var(--ink-2);
+    display: flex;
+    justify-content: space-between;
+  }
+  .ws-panes {
+    display: grid;
+    grid-template-rows: 1fr 1fr;
+    background: var(--canvas);
+  }
+  .ws-pane {
+    padding: 30px 36px;
+    border-bottom: 1px solid var(--hair);
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .ws-pane:last-child { border-bottom: none; }
+  .ws-pane-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--hair);
+    font-size: 18px;
+  }
+  .ws-pane-head b { color: var(--ink); font-weight: 600; }
+  .ws-pane-head span { color: var(--ink-2); }
+  .ws-term {
+    font-size: 20px;
+    line-height: 1.72;
+    color: var(--ink-2);
+  }
+  .ws-term .w { color: var(--ink); }
+  .ws-term .m { color: var(--mint); }
+  .ws-dim-veil {
+    position: absolute;
+    inset: 0;
+    background: rgba(9,11,10,0);
+    pointer-events: none;
+  }
+
+  /* S05: Quotas (275-396) */
+  #s5 { background: var(--canvas); }
+  .s5-wrap {
     position: absolute;
     inset: 0;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    opacity: 0;
-    pointer-events: none;
+    padding: 0 140px;
   }
-
-  /* Scene 1: Hook */
-  .hook-wrap {
-    text-align: center;
-    max-width: 1460px;
-  }
-  .hook-line {
-    font-size: 86px;
-    font-weight: 700;
-    letter-spacing: -0.045em;
-    line-height: 1.08;
-    color: var(--ink);
-  }
-  .hook-line-2 {
-    margin-top: 12px;
-    font-size: 86px;
-    font-weight: 700;
-    letter-spacing: -0.045em;
-    line-height: 1.08;
-    color: var(--ink-2);
-  }
-  .hook-line-2 em {
-    font-style: normal;
-    color: var(--emerald);
-  }
-  .hook-strip {
-    margin-top: 54px;
-    display: inline-flex;
-    align-items: center;
-    gap: 18px;
-    padding: 14px 28px;
-    border-radius: 999px;
-    background: rgba(20,20,23,0.9);
-    border: 1px solid var(--hair-strong);
-  }
-  .hook-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 10px;
-    font-size: 22px;
-    color: var(--ink-2);
-    letter-spacing: -0.01em;
-  }
-  .hook-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--emerald);
-  }
-  .hook-sep {
-    width: 1px;
-    height: 20px;
-    background: var(--hair-strong);
-  }
-
-  /* Scene 2: Reveal */
-  .reveal-wrap {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-  }
-  .reveal-mark {
-    width: 164px;
-    height: 164px;
-    margin-bottom: 34px;
-    filter: drop-shadow(0 24px 60px rgba(0,0,0,0.65));
-  }
-  .reveal-title-row {
-    display: flex;
-    align-items: center;
-    gap: 24px;
-    margin-bottom: 20px;
-  }
-  .reveal-title {
-    font-size: 112px;
-    font-weight: 700;
-    letter-spacing: -0.05em;
-    line-height: 0.96;
-    color: var(--ink);
-  }
-  .v-pill {
-    padding: 9px 18px;
-    border-radius: 999px;
-    font-size: 22px;
+  .s5-head {
+    font-size: 82px;
     font-weight: 600;
-    color: var(--emerald);
-    background: rgba(16,185,129,0.10);
-    border: 1px solid rgba(16,185,129,0.34);
-    transform: translateY(4px);
+    letter-spacing: -0.04em;
+    margin-bottom: 64px;
   }
-  .reveal-sub {
-    font-size: 30px;
-    font-weight: 400;
-    color: var(--ink-2);
-    letter-spacing: -0.02em;
-    max-width: 980px;
-    line-height: 1.38;
-  }
-  .reveal-meta {
-    margin-top: 52px;
-    display: flex;
-    align-items: center;
-    gap: 14px;
-  }
-  .meta-chip {
-    padding: 10px 20px;
-    border-radius: 999px;
-    font-size: 18px;
-    color: var(--ink-2);
-    background: var(--surface);
-    border: 1px solid var(--hair-strong);
-  }
-  .meta-chip.accent {
-    color: var(--ink);
-    border-color: rgba(37,99,235,0.4);
-    background: rgba(37,99,235,0.10);
-  }
-
-  /* Scene 3: Live Workspace */
-  .ws-header {
-    width: 1620px;
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    margin-bottom: 24px;
-  }
-  .ws-title {
-    font-size: 36px;
-    font-weight: 650;
-    letter-spacing: -0.03em;
-    color: var(--ink);
-  }
-  .ws-sub {
-    font-size: 20px;
-    color: var(--ink-2);
-  }
-  .term-frame {
-    width: 1620px;
-    height: 760px;
-    background: var(--surface);
-    border: 1px solid var(--hair-strong);
-    border-radius: 16px;
-    overflow: hidden;
-    box-shadow: 0 38px 90px rgba(0,0,0,0.62);
-    display: flex;
-    flex-direction: column;
-  }
-  .term-chrome {
-    height: 52px;
-    padding: 0 22px;
-    background: #101013;
-    border-bottom: 1px solid var(--hair);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 16px;
-    color: var(--ink-2);
-  }
-  .term-dots { display: flex; gap: 8px; margin-right: 14px; }
-  .term-dots span { width: 11px; height: 11px; border-radius: 50%; background: rgba(255,255,255,0.14); }
-  .term-left { display: flex; align-items: center; }
-  .term-status { display: flex; align-items: center; gap: 18px; font-size: 15px; }
-  .live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--emerald); margin-right: 6px; }
-  .term-body {
-    flex: 1;
+  .s5-head span { color: var(--mint); }
+  .s5-grid {
+    width: 1460px;
     display: grid;
-    grid-template-columns: 380px 1fr;
-    min-height: 0;
+    grid-template-columns: 440px 1fr;
+    gap: 44px;
+    align-items: stretch;
   }
-  .sidebar {
-    background: #0F0F12;
-    border-right: 1px solid var(--hair);
-    padding: 24px 22px;
-    display: flex;
-    flex-direction: column;
-    gap: 24px;
-  }
-  .sb-brand {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding-bottom: 16px;
-    border-bottom: 1px solid var(--hair);
-  }
-  .sb-brand-l { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 600; }
-  .sb-mode {
-    font-size: 13px;
-    padding: 4px 10px;
-    border-radius: 6px;
-    background: var(--surface-2);
-    border: 1px solid var(--hair-strong);
-    color: var(--ink-2);
-  }
-  .sb-sec-label {
-    font-size: 12px;
-    letter-spacing: 0.1em;
-    color: var(--ink-3);
-    text-transform: uppercase;
-    margin-bottom: 12px;
-  }
-  .sb-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 10px 12px;
-    border-radius: 8px;
-    font-size: 15px;
-    margin-bottom: 6px;
-    color: var(--ink-2);
-    background: transparent;
+  .q-card {
+    border-radius: 20px;
     border: 1px solid transparent;
-  }
-  .sb-row.active {
-    background: rgba(255,255,255,0.035);
-    border-color: var(--hair);
-    color: var(--ink);
-  }
-  .sb-row.warn {
-    background: rgba(234,179,8,0.08);
-    border-color: rgba(234,179,8,0.38);
-    color: var(--ink);
-  }
-  .badge-pill {
-    font-size: 12px;
-    font-weight: 600;
-    padding: 3px 9px;
-    border-radius: 5px;
-    letter-spacing: 0.04em;
-  }
-  .b-work { color: var(--emerald); background: rgba(16,185,129,0.12); border: 1px solid rgba(16,185,129,0.3); }
-  .b-appr { color: var(--amber); background: rgba(234,179,8,0.14); border: 1px solid rgba(234,179,8,0.42); }
-  .b-idle { color: var(--ink-3); background: rgba(255,255,255,0.04); border: 1px solid var(--hair); }
-  .b-ok { color: var(--sky); background: rgba(14,165,233,0.12); border: 1px solid rgba(14,165,233,0.3); }
-  .sb-foot {
-    margin-top: auto;
-    padding-top: 14px;
-    border-top: 1px solid var(--hair);
-    font-size: 13px;
-    color: var(--ink-3);
-    display: flex;
-    justify-content: space-between;
-  }
-
-  .panes-col {
-    display: grid;
-    grid-template-rows: 1fr 1fr;
-    background: var(--bg);
-  }
-  .pane {
-    padding: 22px 26px;
+    background:
+      linear-gradient(var(--surface), var(--surface)) padding-box,
+      linear-gradient(155deg, var(--rim) 0%, var(--hair-hi) 30%, var(--hair) 65%) border-box;
+    padding: 44px 48px;
     display: flex;
     flex-direction: column;
+    justify-content: center;
+  }
+  .ring-box {
     position: relative;
-    border-bottom: 1px solid var(--hair);
+    width: 320px;
+    height: 320px;
+    margin: 0 auto 18px;
   }
-  .pane:last-child { border-bottom: none; }
-  .pane-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 16px;
-    padding-bottom: 10px;
-    border-bottom: 1px solid var(--hair);
-    font-size: 15px;
-  }
-  .pane-id { color: var(--ink); font-weight: 600; }
-  .pane-path { color: var(--ink-3); margin-left: 10px; font-size: 14px; }
-  .pane-lines {
-    font-size: 17px;
-    line-height: 1.72;
-    color: var(--ink-2);
-  }
-  .pane-lines .hi { color: var(--ink); }
-  .pane-lines .g { color: var(--emerald); }
-  .pane-lines .a { color: var(--amber); }
-  .pane-lines .s { color: var(--sky); }
-  .pane-lines .d { color: var(--ink-3); }
-  .pane-amber-ring {
+  .ring-center {
     position: absolute;
     inset: 0;
-    border: 2px solid var(--amber);
-    pointer-events: none;
-    opacity: 0;
-    box-shadow: inset 0 0 42px rgba(234,179,8,0.12);
-  }
-  .hook-toast {
-    position: absolute;
-    right: 26px;
-    bottom: 22px;
     display: flex;
+    flex-direction: column;
     align-items: center;
-    gap: 12px;
-    padding: 11px 18px;
-    border-radius: 10px;
-    background: #17171B;
-    border: 1px solid rgba(234,179,8,0.46);
-    box-shadow: 0 14px 34px rgba(0,0,0,0.55);
-    font-size: 15px;
-    color: var(--ink);
-    opacity: 0;
+    justify-content: center;
   }
-  .hook-toast .dim { color: var(--ink-2); }
-
-  /* Scene 4: Mobile Direct + Quotas */
-  .m-grid {
-    width: 1540px;
-    display: grid;
-    grid-template-columns: 1fr 460px;
-    gap: 96px;
-    align-items: center;
-  }
-  .m-left-kicker {
-    font-size: 15px;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    color: var(--emerald);
-    margin-bottom: 16px;
-    font-weight: 600;
-  }
-  .m-left-h {
-    font-size: 62px;
-    font-weight: 700;
-    letter-spacing: -0.04em;
-    line-height: 1.06;
-    margin-bottom: 20px;
-  }
-  .m-left-p {
-    font-size: 24px;
-    color: var(--ink-2);
-    line-height: 1.46;
-    margin-bottom: 42px;
-    max-width: 720px;
-  }
-  .quota-card {
-    background: var(--surface);
-    border: 1px solid var(--hair-strong);
-    border-radius: 16px;
-    padding: 28px 30px;
-  }
-  .qc-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 22px;
-    font-size: 15px;
-    color: var(--ink-2);
-  }
-  .qc-title { font-size: 18px; font-weight: 600; color: var(--ink); }
-  .q-row { margin-bottom: 18px; }
+  .ring-pct { font-size: 64px; font-weight: 500; letter-spacing: -0.03em; color: var(--ink); }
+  .ring-sub { font-size: 18px; color: var(--ink-2); margin-top: 4px; }
+  .q-row { margin-bottom: 34px; }
   .q-row:last-child { margin-bottom: 0; }
   .q-top {
     display: flex;
     justify-content: space-between;
-    align-items: center;
-    font-size: 16px;
-    margin-bottom: 8px;
+    align-items: baseline;
+    font-size: 26px;
+    margin-bottom: 14px;
   }
+  .q-top .val { font-size: 24px; }
   .q-track {
     position: relative;
-    height: 10px;
-    background: rgba(255,255,255,0.06);
-    border-radius: 999px;
+    height: 12px;
+    border-radius: 6px;
+    background: #1C231F;
     overflow: hidden;
   }
   .q-fill {
     height: 100%;
-    border-radius: 999px;
-    width: 0%;
+    border-radius: 6px;
+    clip-path: inset(0 100% 0 0);
   }
-  .q-mark-80 {
-    position: absolute;
-    left: 80%;
-    top: 0;
-    bottom: 0;
-    width: 2px;
-    background: rgba(234,179,8,0.5);
-  }
-  .q-mark-95 {
-    position: absolute;
-    left: 95%;
-    top: 0;
-    bottom: 0;
-    width: 2px;
-    background: rgba(239,68,68,0.55);
-  }
-  .qc-foot {
-    margin-top: 22px;
-    padding-top: 16px;
-    border-top: 1px solid var(--hair);
+  .q-tick-80 { position: absolute; left: 80%; top: 0; bottom: 0; width: 2px; background: rgba(255,255,255,0.42); }
+  .q-tick-95 { position: absolute; left: 95%; top: 0; bottom: 0; width: 2px; background: rgba(248,113,113,0.75); }
+  .s5-legend {
+    margin-top: 44px;
+    font-size: 20px;
+    color: var(--ink-2);
     display: flex;
-    justify-content: space-between;
-    font-size: 14px;
-    color: var(--ink-3);
+    gap: 48px;
   }
+  .s5-legend b { color: var(--ink); font-weight: 500; }
+  .s5-legend .c { color: var(--coral); }
 
-  /* Phone mockup */
-  .phone {
-    width: 420px;
-    height: 780px;
-    background: #0F0F12;
-    border: 1px solid rgba(255,255,255,0.18);
-    border-radius: 44px;
-    padding: 18px;
-    box-shadow: 0 44px 100px rgba(0,0,0,0.72);
-    position: relative;
-    display: flex;
-    flex-direction: column;
-  }
-  .phone-notch {
-    width: 118px;
-    height: 22px;
-    border-radius: 999px;
-    background: #060608;
-    margin: 2px auto 14px;
-  }
-  .phone-url {
-    background: var(--surface-2);
-    border: 1px solid var(--hair);
-    border-radius: 12px;
-    padding: 10px 14px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    font-size: 14px;
-    color: var(--ink);
-    margin-bottom: 18px;
-  }
-  .phone-url .wg { color: var(--emerald); font-size: 12px; }
-  .phone-top {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 18px;
-    padding: 0 4px;
-  }
-  .phone-brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 19px; }
-  .phone-live { font-size: 13px; color: var(--emerald); }
-  .appr-card {
-    background: var(--surface);
-    border: 1px solid rgba(234,179,8,0.42);
-    border-radius: 16px;
-    padding: 20px;
-    margin-bottom: 16px;
-    position: relative;
-  }
-  .appr-card.done {
-    border-color: rgba(16,185,129,0.46);
-    background: rgba(16,185,129,0.06);
-  }
-  .appr-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 12px;
-    font-size: 14px;
-  }
-  .appr-cmd {
-    background: var(--bg);
-    border: 1px solid var(--hair);
-    border-radius: 10px;
-    padding: 12px 14px;
-    font-size: 14px;
-    line-height: 1.5;
-    color: var(--ink);
-    margin-bottom: 16px;
-  }
-  .appr-btns {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
-    position: relative;
-  }
-  .p-btn {
-    height: 46px;
-    border-radius: 10px;
+  /* S06: Pure White Approval Cut-in (397-487) */
+  #s6 { background: var(--canvas); }
+  .s6-left {
+    position: absolute;
+    left: 0; top: 0; width: 960px; height: 1080px;
+    background: var(--canvas);
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 15px;
-    font-weight: 600;
-    border: 1px solid var(--hair-strong);
+    padding: 0 72px;
   }
-  .p-btn-yes {
-    background: var(--emerald);
-    color: #052e16;
-    border-color: var(--emerald);
+  .s6-pane {
+    width: 100%;
+    border-radius: 20px;
+    border: 1px solid transparent;
+    background:
+      linear-gradient(var(--surface), var(--surface)) padding-box,
+      linear-gradient(155deg, var(--rim) 0%, var(--hair-hi) 30%, var(--hair) 65%) border-box;
+    padding: 40px 44px;
   }
-  .p-btn-no {
-    background: var(--surface-2);
-    color: var(--ink-2);
+  .s6-pane-head {
+    display: flex;
+    justify-content: space-between;
+    padding-bottom: 20px;
+    margin-bottom: 24px;
+    border-bottom: 1px solid var(--hair);
+    font-size: 22px;
   }
-  .appr-confirmed {
-    display: none;
-    height: 46px;
-    border-radius: 10px;
-    align-items: center;
-    justify-content: center;
-    font-size: 15px;
-    font-weight: 600;
-    color: var(--emerald);
-    background: rgba(16,185,129,0.14);
-    border: 1px solid rgba(16,185,129,0.4);
-  }
-  .tap-ring {
+  .s6-pane-body { font-size: 23px; line-height: 1.7; color: var(--ink-2); }
+  .s6-pane-body .w { color: var(--ink); }
+  .s6-right {
     position: absolute;
-    left: -3px;
-    top: -3px;
-    width: calc(50% + 1px);
-    height: 52px;
-    border-radius: 12px;
-    border: 2px solid rgba(255,255,255,0.85);
-    background: rgba(16,185,129,0.10);
-    pointer-events: none;
-    opacity: 0;
-  }
-  .phone-pane-mini {
-    background: var(--surface);
-    border: 1px solid var(--hair);
-    border-radius: 14px;
-    padding: 14px 16px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    font-size: 14px;
-    margin-bottom: 10px;
-  }
-  .phone-foot {
-    margin-top: auto;
-    padding: 12px 6px 4px;
-    display: flex;
-    justify-content: space-between;
-    font-size: 12px;
-    color: var(--ink-3);
-    border-top: 1px solid var(--hair);
-  }
-
-  /* Scene 5: Outro */
-  .outro-wrap {
+    left: 960px; top: 0; width: 960px; height: 1080px;
+    background: #FFFFFF;
+    color: #090B0A;
     display: flex;
     flex-direction: column;
-    align-items: center;
-    text-align: center;
+    justify-content: center;
+    padding: 0 120px;
   }
-  .outro-mark { width: 88px; height: 88px; margin-bottom: 30px; }
-  .outro-h {
-    font-size: 84px;
-    font-weight: 700;
-    letter-spacing: -0.045em;
-    line-height: 1.04;
-    margin-bottom: 18px;
-  }
-  .outro-h span { color: var(--emerald); }
-  .outro-sub {
-    font-size: 26px;
-    color: var(--ink-2);
-    letter-spacing: -0.015em;
+  .s6-h {
+    font-size: 92px;
+    font-weight: 600;
+    letter-spacing: -0.042em;
+    line-height: 1.0;
     margin-bottom: 52px;
   }
-  .outro-pills {
+  .s6-btn {
+    width: 396px;
+    height: 112px;
+    border-radius: 12px;
+    background: var(--mint-strong);
+    color: #090B0A;
+    font-size: 38px;
+    font-weight: 600;
     display: flex;
-    gap: 20px;
     align-items: center;
+    justify-content: center;
+    gap: 14px;
+    transform-origin: 50% 50%;
   }
-  .o-pill {
-    padding: 20px 30px;
-    border-radius: 14px;
-    background: var(--surface);
-    border: 1px solid var(--hair-strong);
+  .s6-deny {
+    margin-top: 26px;
+    margin-left: 138px;
+    font-size: 26px;
+    font-weight: 500;
+    color: #536159;
+  }
+
+  /* S07: Mint/Obsidian Transcript Split (488-609) */
+  #s7 { background: var(--canvas); }
+  .s7-left {
+    position: absolute;
+    left: 0; top: 0; width: 730px; height: 1080px;
+    background: var(--mint-strong);
+    color: #090B0A;
     display: flex;
     flex-direction: column;
-    align-items: flex-start;
-    gap: 6px;
-    min-width: 260px;
-    text-align: left;
+    justify-content: center;
+    padding: 0 96px;
   }
-  .o-pill.primary {
-    border-color: rgba(16,185,129,0.45);
-    background: rgba(16,185,129,0.08);
-  }
-  .o-pill-label {
-    font-size: 12px;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    color: var(--ink-3);
-  }
-  .o-pill-cmd {
-    font-size: 22px;
+  .s7-h {
+    font-size: 80px;
     font-weight: 600;
+    letter-spacing: -0.04em;
+    line-height: 1.02;
+    margin-bottom: 24px;
+  }
+  .s7-sub {
+    font-size: 28px;
+    font-weight: 500;
+    color: rgba(9,11,10,0.78);
+    letter-spacing: -0.015em;
+  }
+  .s7-right {
+    position: absolute;
+    left: 730px; top: 0; width: 1190px; height: 1080px;
+    background: var(--canvas);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 90px;
+  }
+  .s7-card {
+    width: 100%;
+    border-radius: 20px;
+    border: 1px solid transparent;
+    background:
+      linear-gradient(var(--surface), var(--surface)) padding-box,
+      linear-gradient(155deg, var(--rim) 0%, var(--hair-hi) 30%, var(--hair) 65%) border-box;
+    padding: 40px 44px;
+  }
+  .s7-cmd {
+    font-size: 24px;
+    color: var(--mint);
+    padding-bottom: 22px;
+    margin-bottom: 24px;
+    border-bottom: 1px solid var(--hair);
+  }
+  .s7-line {
+    font-size: 22px;
+    line-height: 1.55;
+    padding: 18px 0;
+    border-bottom: 1px solid var(--hair);
     color: var(--ink);
   }
-  .outro-foot {
-    margin-top: 52px;
-    font-size: 18px;
-    color: var(--ink-3);
-    letter-spacing: 0.02em;
+  .s7-line:last-child { border-bottom: none; padding-bottom: 0; }
+  .s7-role { color: var(--ink-2); margin-right: 14px; }
+  .s7-ok { color: var(--mint); margin-right: 14px; }
+
+  /* S08: Obsidian Lockup -> White Outro Snap (610-719) */
+  #s8a {
+    background: var(--canvas);
+    display: none;
+  }
+  #s8a.on {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+  .s8a-manifesto {
+    margin-top: 44px;
+    font-size: 38px;
+    font-weight: 500;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+  .s8a-manifesto span { color: var(--mint); margin: 0 18px; }
+
+  #s8b {
+    background: #FFFFFF;
+    color: #090B0A;
+    display: none;
+  }
+  #s8b.on {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+  .s8b-cmd {
+    margin-top: 48px;
+    font-size: 56px;
+    font-weight: 500;
+    color: #090B0A;
+    letter-spacing: -0.02em;
+  }
+  .s8b-url {
+    margin-top: 22px;
+    font-size: 30px;
+    font-weight: 500;
+    color: #536159;
+    letter-spacing: -0.01em;
   }
 </style>
 </head>
 <body>
-<div class="stage">
-  <div class="grid-bg"></div>
-  <div class="glow-a" id="glowA"></div>
-  <div class="glow-b" id="glowB"></div>
+<div class="stage" id="stage">
 
-  <!-- SCENE 1: Hook (0.0 - 3.2s) -->
-  <section class="scene" id="scene1">
-    <div class="hook-wrap">
-      <div class="hook-line" id="hLine1">Your agents live in terminals.</div>
-      <div class="hook-line-2" id="hLine2">Why wrap them in <em>Electron</em>?</div>
-      <div class="hook-strip mono" id="hStrip">
-        <span class="hook-pill"><span class="hook-dot"></span>0 Electron</span>
-        <span class="hook-sep"></span>
-        <span class="hook-pill"><span class="hook-dot"></span>0 PTY proxy</span>
-        <span class="hook-sep"></span>
-        <span class="hook-pill"><span class="hook-dot"></span>0 cloud relay</span>
+  <!-- S01: Kinetic Hook (0-60) -->
+  <section class="scene" id="s1">
+    <div class="s1-center">
+      <div class="s1-mask">
+        <div class="s1-line" id="s1Line1">Your <span>terminal.</span></div>
+        <div class="s1-line" id="s1Line2">Zero <span>harness.</span></div>
       </div>
     </div>
+    <svg class="glint" id="glint1" viewBox="0 0 64 64" fill="#FFFFFF" style="left:1376px;top:468px;opacity:0;">
+      <path d="M32 0C34 23 41 30 64 32C41 34 34 41 32 64C30 41 23 34 0 32C23 30 30 23 32 0Z"/>
+    </svg>
   </section>
 
-  <!-- SCENE 2: Reveal (3.2 - 7.2s) -->
-  <section class="scene" id="scene2">
-    <div class="reveal-wrap">
-      <svg class="reveal-mark" id="rMark" viewBox="0 0 512 512" fill="none">
+  <!-- S02: Icon Reveal (61-121) -->
+  <section class="scene" id="s2">
+    <div class="s2-horizon" id="s2Horizon"></div>
+    <div class="s2-icon-wrap" id="s2Icon">
+      <svg width="348" height="348" viewBox="0 0 512 512" fill="none">
         <defs>
-          <linearGradient id="t0-zero-r" x1="252" y1="156" x2="440" y2="428" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stop-color="#3B82F6"/>
-            <stop offset="100%" stop-color="#10B981"/>
+          <linearGradient id="rim2" x1="96" y1="16" x2="386" y2="496" gradientUnits="userSpaceOnUse">
+            <stop stop-color="#4ADE80" stop-opacity=".35"/>
+            <stop offset=".32" stop-color="#FFFFFF" stop-opacity=".16"/>
+            <stop offset="1" stop-color="#FFFFFF" stop-opacity=".08"/>
           </linearGradient>
         </defs>
-        <rect x="20" y="20" width="472" height="472" rx="112" fill="#0C0C0E"/>
-        <rect x="21" y="21" width="470" height="470" rx="111" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="2"/>
-        <rect x="116" y="88" width="56" height="332" rx="28" fill="#F4F4F5"/>
-        <rect x="74" y="160" width="140" height="52" rx="26" fill="#F4F4F5"/>
-        <rect x="276" y="186" width="136" height="208" rx="68" stroke="url(#t0-zero-r)" stroke-width="52"/>
-        <circle cx="344" cy="290" r="20" fill="#10B981"/>
+        <path d="M256 16C374 16 433 16 466 49C496 79 496 138 496 256C496 374 496 433 463 466C433 496 374 496 256 496C138 496 79 496 46 463C16 433 16 374 16 256C16 138 16 79 49 46C79 16 138 16 256 16Z" fill="#121614" stroke="url(#rim2)" stroke-width="2"/>
+        <path d="M122 100H164V166H222V206H164V326Q164 350 188 350H222V390H184Q122 390 122 328V206H84V166H122Z" fill="#FFFFFF"/>
+        <path fill="#FFFFFF" fill-rule="evenodd" d="M320 134H360Q428 134 428 202V322Q428 390 360 390H320Q252 390 252 322V202Q252 134 320 134ZM320 174H360Q388 174 388 202V322Q388 350 360 350H320Q292 350 292 322V202Q292 174 320 174Z"/>
+        <circle cx="340" cy="262" r="12" fill="#4ADE80"/>
       </svg>
-      <div class="reveal-title-row" id="rTitleRow">
-        <div class="reveal-title">Terminal Zero</div>
-        <div class="v-pill mono">v0.2.0</div>
-      </div>
-      <div class="reveal-sub" id="rSub">The zero-harness Rust control plane for the terminal you already use.</div>
-      <div class="reveal-meta mono" id="rMeta">
-        <span class="meta-chip accent">t0</span>
-        <span class="meta-chip">WezTerm · Kitty · tmux · WT</span>
-        <span class="meta-chip">claude · codex · agy</span>
-        <span class="meta-chip">Tailscale Direct</span>
-      </div>
+      <div class="s2-sheen" id="s2Sheen"></div>
     </div>
   </section>
 
-  <!-- SCENE 3: Live Workspace (7.2 - 11.8s) -->
-  <section class="scene" id="scene3">
-    <div class="ws-header" id="wsHeader">
-      <div class="ws-title">Native panes. Zero PTY proxy.</div>
-      <div class="ws-sub mono">t0 ui · report-only PreToolUse hooks</div>
+  <!-- S03 & S04: Perspective Workspace + Macro Focus Lock (122-274) -->
+  <section class="scene" id="s3">
+    <div class="s3-kicker" id="s3Kicker">
+      <div class="s3-head" id="s3Head">Native <span>control.</span></div>
+      <div class="s3-cmd mono" id="s3Cmd">t0 ui</div>
     </div>
-    <div class="term-frame" id="wsFrame">
-      <div class="term-chrome mono">
-        <div class="term-left">
-          <div class="term-dots"><span></span><span></span><span></span></div>
-          <span>wezterm · acme-api · main</span>
-        </div>
-        <div class="term-status">
-          <span><span class="live-dot"></span>t0 daemon</span>
-          <span style="color:var(--ink-3)">100.64.0.10:7420</span>
-        </div>
-      </div>
-      <div class="term-body">
-        <aside class="sidebar">
-          <div class="sb-brand">
-            <div class="sb-brand-l">
-              <svg width="26" height="26" viewBox="0 0 512 512" fill="none">
-                <rect x="20" y="20" width="472" height="472" rx="112" fill="#0C0C0E"/>
-                <rect x="21" y="21" width="470" height="470" rx="111" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="6"/>
-                <rect x="116" y="88" width="56" height="332" rx="28" fill="#F4F4F5"/>
-                <rect x="74" y="160" width="140" height="52" rx="26" fill="#F4F4F5"/>
-                <rect x="276" y="186" width="136" height="208" rx="68" stroke="#3B82F6" stroke-width="52"/>
-                <circle cx="344" cy="290" r="20" fill="#10B981"/>
-              </svg>
-              <span>Terminal Zero</span>
-            </div>
-            <span class="sb-mode mono">Work</span>
+    <div class="ws-cam" id="wsCam">
+      <div class="ws-plane">
+        <aside class="ws-side">
+          <div class="ws-brand">
+            <img src="/mark-white.svg" width="32" height="32" alt="">
+            <span class="ws-mode">WORK</span>
           </div>
-
           <div>
-            <div class="sb-sec-label mono">Profiles</div>
-            <div class="sb-row mono active"><span>[1] codex-plus</span><span style="color:var(--sky)">74%</span></div>
-            <div class="sb-row mono"><span>[2] claude-work</span><span style="color:var(--emerald)">38%</span></div>
-            <div class="sb-row mono"><span>[a] agy</span><span style="color:var(--emerald)">16%</span></div>
+            <div class="ws-label">PROFILES</div>
+            <div class="ws-row mono"><span>[1] codex-plus</span><span class="st">74%</span></div>
+            <div class="ws-row mono"><span>[2] claude-work</span><span class="st">38%</span></div>
+            <div class="ws-row mono"><span>[a] agy</span><span class="st">16%</span></div>
           </div>
-
           <div>
-            <div class="sb-sec-label mono">Active Panes (native IPC)</div>
-            <div class="sb-row mono active">
-              <span>#14 claude-work</span>
-              <span class="badge-pill b-work">WORK</span>
-            </div>
-            <div class="sb-row mono" id="sbPane18">
+            <div class="ws-label">PANES</div>
+            <div class="ws-row mono"><span>#14 claude-work</span><span class="st">WORK</span></div>
+            <div class="ws-row active mono" id="wsRow18">
+              <div class="ws-row-top-rim" id="wsRim18"></div>
               <span>#18 codex-plus</span>
-              <span class="badge-pill b-work" id="sbBadge18">WORK</span>
+              <span class="st" id="wsState18">WORK</span>
             </div>
-            <div class="sb-row mono">
-              <span>#19 pwsh</span>
-              <span class="badge-pill b-idle">IDLE</span>
-            </div>
+            <div class="ws-row mono"><span>#19 pwsh</span><span class="st">IDLE</span></div>
           </div>
-
-          <div class="sb-foot mono">
-            <span>L launch · P panes</span>
-            <span>U usage · O orch</span>
+          <div class="ws-foot mono">
+            <span>Enter focus</span>
+            <span>q quit</span>
           </div>
         </aside>
-
-        <div class="panes-col">
-          <div class="pane">
-            <div class="pane-head mono">
-              <div><span class="pane-id">#14 · claude-work</span><span class="pane-path">~/dev/acme-api</span></div>
-              <span class="badge-pill b-work">UNMODIFIED CLI</span>
+        <div class="ws-panes">
+          <div class="ws-pane">
+            <div class="ws-pane-head mono">
+              <b>#14 · claude-work</b>
+              <span>~/dev/acme-api</span>
             </div>
-            <div class="pane-lines mono">
-              <div><span class="d">$</span> <span class="hi">claude</span></div>
-              <div><span class="s">›</span> Checking auth middleware tests in <span class="hi">src/middleware/auth.rs</span></div>
-              <div><span class="g">✓</span> cargo test --package acme-auth <span class="d">(12 passed, 0 failed)</span></div>
-              <div><span class="d">  read-only JSONL lens · no PTY wrapper · no prompt injection</span></div>
+            <div class="ws-term mono">
+              <div><span style="color:var(--ink-2);">$</span> <span class="w">claude</span></div>
+              <div>Checking auth middleware tests in <span class="w">src/auth.rs</span></div>
+              <div><span class="m">ok</span> cargo test --workspace</div>
             </div>
           </div>
-
-          <div class="pane" id="pane18">
-            <div class="pane-amber-ring" id="pane18Ring"></div>
-            <div class="pane-head mono">
-              <div><span class="pane-id">#18 · codex-plus</span><span class="pane-path">~/dev/acme-api</span></div>
-              <span class="badge-pill b-work" id="pane18Badge">WORK</span>
+          <div class="ws-pane">
+            <div class="ws-pane-head mono">
+              <b>#18 · codex-plus</b>
+              <span>~/dev/acme-api</span>
             </div>
-            <div class="pane-lines mono">
-              <div><span class="d">$</span> <span class="hi">codex</span></div>
-              <div><span class="s">›</span> Updating token refresh expiry guard in <span class="hi">src/auth.rs</span></div>
-              <div id="pane18Prompt" style="opacity:0.25"><span class="a">?</span> Apply patch to <span class="hi">src/auth.rs</span> (+18 −4)? <span class="a">[y/n]</span></div>
-            </div>
-            <div class="hook-toast mono" id="hookToast">
-              <span class="badge-pill b-appr">APPR</span>
-              <span>hook: PreToolUse</span>
-              <span class="dim">· 0 bytes stdout</span>
+            <div class="ws-term mono">
+              <div><span style="color:var(--ink-2);">$</span> <span class="w">codex</span></div>
+              <div>Updating token expiry guard in <span class="w">src/auth.rs</span></div>
+              <div id="wsPrompt18" style="color:#FFFFFF;opacity:0.25;">Apply patch to src/auth.rs?</div>
             </div>
           </div>
         </div>
       </div>
     </div>
+    <div class="ws-dim-veil" id="wsVeil"></div>
   </section>
 
-  <!-- SCENE 4: Mobile Direct + Quotas (11.8 - 15.6s) -->
-  <section class="scene" id="scene4">
-    <div class="m-grid">
-      <div id="mLeft">
-        <div class="m-left-kicker mono">Tailscale Direct · WireGuard</div>
-        <h2 class="m-left-h">Approve from your phone. Zero cloud relay.</h2>
-        <p class="m-left-p">Embedded Rust Mobile PWA paired over a local QR token. Multi-profile quotas track every account with 80% warn and 95% pause guardrails.</p>
-
-        <div class="quota-card">
-          <div class="qc-head">
-            <span class="qc-title">Multi-Profile Quotas</span>
-            <span class="mono">80% warn · 95% pause</span>
-          </div>
-          <div class="q-row mono">
-            <div class="q-top"><span>codex-plus</span><span style="color:var(--sky)" id="qVal1">0% · OK</span></div>
-            <div class="q-track"><div class="q-fill" id="qBar1" style="background:var(--sky)"></div><div class="q-mark-80"></div><div class="q-mark-95"></div></div>
-          </div>
-          <div class="q-row mono">
-            <div class="q-top"><span>codex-personal</span><span style="color:var(--amber)" id="qVal2">0% · WARN</span></div>
-            <div class="q-track"><div class="q-fill" id="qBar2" style="background:var(--amber)"></div><div class="q-mark-80"></div><div class="q-mark-95"></div></div>
-          </div>
-          <div class="q-row mono">
-            <div class="q-top"><span>claude-work</span><span style="color:var(--emerald)" id="qVal3">0% · OK</span></div>
-            <div class="q-track"><div class="q-fill" id="qBar3" style="background:var(--emerald)"></div><div class="q-mark-80"></div><div class="q-mark-95"></div></div>
-          </div>
-          <div class="q-row mono">
-            <div class="q-top"><span>agy</span><span style="color:var(--emerald)" id="qVal4">0% · OK</span></div>
-            <div class="q-track"><div class="q-fill" id="qBar4" style="background:var(--emerald)"></div><div class="q-mark-80"></div><div class="q-mark-95"></div></div>
-          </div>
-          <div class="qc-foot mono">
-            <span>Incremental byte-offset JSONL</span>
-            <span>No double-counting</span>
-          </div>
-        </div>
-      </div>
-
-      <div class="phone" id="phone">
-        <div class="phone-notch"></div>
-        <div class="phone-url mono">
-          <span>100.64.0.10:7420</span>
-          <span class="wg">● WireGuard</span>
-        </div>
-        <div class="phone-top">
-          <div class="phone-brand">
-            <svg width="24" height="24" viewBox="0 0 512 512" fill="none">
-              <rect x="20" y="20" width="472" height="472" rx="112" fill="#0C0C0E"/>
-              <rect x="21" y="21" width="470" height="470" rx="111" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="6"/>
-              <rect x="116" y="88" width="56" height="332" rx="28" fill="#F4F4F5"/>
-              <rect x="74" y="160" width="140" height="52" rx="26" fill="#F4F4F5"/>
-              <rect x="276" y="186" width="136" height="208" rx="68" stroke="#3B82F6" stroke-width="52"/>
-              <circle cx="344" cy="290" r="20" fill="#10B981"/>
+  <!-- S05: Quotas (275-396) -->
+  <section class="scene" id="s5">
+    <div class="s5-wrap" id="s5Wrap">
+      <h2 class="s5-head">Know your <span>limits.</span></h2>
+      <div class="s5-grid">
+        <div class="q-card" style="align-items:center;">
+          <div class="ring-box">
+            <svg width="320" height="320" viewBox="0 0 320 320">
+              <circle cx="160" cy="160" r="132" fill="none" stroke="#1C231F" stroke-width="12"/>
+              <circle id="qRing" cx="160" cy="160" r="132" fill="none" stroke="#4ADE80" stroke-width="12"
+                stroke-dasharray="829.38046" stroke-dashoffset="829.38046"
+                transform="rotate(-90 160 160)"/>
             </svg>
-            <span>mobile</span>
+            <div class="ring-center">
+              <div class="ring-pct mono">74%</div>
+              <div class="ring-sub mono">codex-plus</div>
+            </div>
           </div>
-          <span class="phone-live mono">3 panes live</span>
         </div>
-
-        <div class="appr-card" id="apprCard">
-          <div class="appr-head mono">
-            <span style="color:var(--ink);font-weight:600">#18 · codex-plus</span>
-            <span class="badge-pill b-appr" id="apprBadge">APPR</span>
+        <div class="q-card">
+          <div class="q-row">
+            <div class="q-top"><span>codex-plus</span><span class="val mono" style="color:var(--mint);">74% · OK</span></div>
+            <div class="q-track"><div class="q-fill" id="qFill1" style="width:74%;background:#4ADE80;"></div><div class="q-tick-80"></div><div class="q-tick-95"></div></div>
           </div>
-          <div class="appr-cmd mono">
-            Apply patch to <strong>src/auth.rs</strong><br>
-            <span style="color:var(--ink-3)">+18 −4 · acme-api (main)</span>
+          <div class="q-row">
+            <div class="q-top"><span>claude-work</span><span class="val mono" style="color:#FFFFFF;">84% · WARN</span></div>
+            <div class="q-track"><div class="q-fill" id="qFill2" style="width:84%;background:#FFFFFF;"></div><div class="q-tick-80"></div><div class="q-tick-95"></div></div>
           </div>
-          <div class="appr-btns" id="apprBtns">
-            <div class="p-btn p-btn-yes" id="btnApprove">Approve (y)</div>
-            <div class="p-btn p-btn-no">Deny (n)</div>
-            <div class="tap-ring" id="tapRing"></div>
+          <div class="q-row">
+            <div class="q-top"><span>agy</span><span class="val mono" style="color:var(--mint);">16% · OK</span></div>
+            <div class="q-track"><div class="q-fill" id="qFill3" style="width:16%;background:#4ADE80;"></div><div class="q-tick-80"></div><div class="q-tick-95"></div></div>
           </div>
-          <div class="appr-confirmed mono" id="apprConfirmed">✓ Sent 'y' to pane #18</div>
         </div>
-
-        <div class="phone-pane-mini mono">
-          <span>#14 · claude-work</span>
-          <span class="badge-pill b-work">WORK</span>
-        </div>
-        <div class="phone-pane-mini mono">
-          <span>#19 · pwsh</span>
-          <span class="badge-pill b-idle">IDLE</span>
-        </div>
-
-        <div class="phone-foot mono">
-          <span>bearer auth · Origin checked</span>
-          <span>rust-embed PWA</span>
-        </div>
+      </div>
+      <div class="s5-legend mono">
+        <span><b>80%</b> Warn</span>
+        <span class="c">95% Pause</span>
       </div>
     </div>
   </section>
 
-  <!-- SCENE 5: Outro (15.6 - 20.0s) -->
-  <section class="scene" id="scene5">
-    <div class="outro-wrap">
-      <svg class="outro-mark" id="oMark" viewBox="0 0 512 512" fill="none">
-        <defs>
-          <linearGradient id="t0-zero-o" x1="252" y1="156" x2="440" y2="428" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stop-color="#3B82F6"/>
-            <stop offset="100%" stop-color="#10B981"/>
-          </linearGradient>
-        </defs>
-        <rect x="20" y="20" width="472" height="472" rx="112" fill="#0C0C0E"/>
-        <rect x="21" y="21" width="470" height="470" rx="111" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="2"/>
-        <rect x="116" y="88" width="56" height="332" rx="28" fill="#F4F4F5"/>
-        <rect x="74" y="160" width="140" height="52" rx="26" fill="#F4F4F5"/>
-        <rect x="276" y="186" width="136" height="208" rx="68" stroke="url(#t0-zero-o)" stroke-width="52"/>
-        <circle cx="344" cy="290" r="20" fill="#10B981"/>
-      </svg>
-      <h2 class="outro-h" id="oHead">Keep your terminal.<br><span>Keep your CLIs.</span></h2>
-      <div class="outro-sub" id="oSub">One native Rust binary. MIT licensed. Zero extra harness.</div>
-      <div class="outro-pills">
-        <div class="o-pill" id="oPill1">
-          <span class="o-pill-label mono">1 · Setup</span>
-          <span class="o-pill-cmd mono">t0 init</span>
+  <!-- S06: White Approval Cut-In (397-487) -->
+  <section class="scene" id="s6">
+    <div class="s6-left">
+      <div class="s6-pane">
+        <div class="s6-pane-head mono">
+          <strong style="color:#FFFFFF;">#18 · codex-plus</strong>
+          <span style="color:var(--mint);" id="s6Badge">APPR</span>
         </div>
-        <div class="o-pill" id="oPill2">
-          <span class="o-pill-label mono">2 · Launch</span>
-          <span class="o-pill-cmd mono">t0 ui</span>
-        </div>
-        <div class="o-pill primary" id="oPill3">
-          <span class="o-pill-label mono">3 · Source</span>
-          <span class="o-pill-cmd mono">github.com/STiFLeR7/t0</span>
+        <div class="s6-pane-body mono">
+          <div>$ <span class="w">codex</span></div>
+          <div style="margin-top:8px;">Updating token expiry guard in <span class="w">src/auth.rs</span></div>
+          <div style="margin-top:16px;color:#FFFFFF;">Apply patch to src/auth.rs?</div>
         </div>
       </div>
-      <div class="outro-foot mono" id="oFoot">t0 v0.2.0 · WezTerm · Kitty · tmux · Windows Terminal · Tailscale Direct</div>
+    </div>
+    <div class="s6-right">
+      <h2 class="s6-h" id="s6Head">Approve<br>anywhere.</h2>
+      <div class="s6-btn" id="s6Btn">Approve</div>
+      <div class="s6-deny" id="s6Deny">Deny</div>
     </div>
   </section>
+
+  <!-- S07: Mint / Obsidian Transcript Split (488-609) -->
+  <section class="scene" id="s7">
+    <div class="s7-left">
+      <h2 class="s7-h">Read the<br>conversation.</h2>
+      <div class="s7-sub">Native JSONL. Read-only.</div>
+    </div>
+    <div class="s7-right">
+      <div class="s7-card" id="s7Card">
+        <div class="s7-cmd mono">$ t0 chat claude-work</div>
+        <div class="s7-line mono" id="s7L1"><span class="s7-role">you &gt;</span>Check the auth expiry test suite</div>
+        <div class="s7-line mono" id="s7L2"><span class="s7-ok">[ok]</span>cargo test --package acme-auth</div>
+        <div class="s7-line mono" id="s7L3"><span class="s7-role">ai  &gt;</span>All tests pass with zero warnings.</div>
+      </div>
+    </div>
+    <svg class="glint" id="glint2" viewBox="0 0 64 64" fill="#FFFFFF" style="left:1740px;top:730px;opacity:0;">
+      <path d="M32 0C34 23 41 30 64 32C41 34 34 41 32 64C30 41 23 34 0 32C23 30 30 23 32 0Z"/>
+    </svg>
+  </section>
+
+  <!-- S08a: Obsidian Lockup (610-655) -->
+  <section class="scene" id="s8a">
+    <img src="/mark.svg" width="224" height="224" alt="">
+    <div class="s8a-manifesto">Terminal Zero<span>·</span>Harness Zero<span>·</span>Electron Zero</div>
+  </section>
+
+  <!-- S08b: Pure White Outro Snap (656-719) -->
+  <section class="scene" id="s8b">
+    <img src="/mark-mono.svg" width="176" height="176" alt="">
+    <div class="s8b-cmd mono" id="s8bCmd">t0 init</div>
+    <div class="s8b-url" id="s8bUrl">github.com/STiFLeR7/t0</div>
+    <svg class="glint" id="glint3" viewBox="0 0 64 64" fill="#22C55E" style="left:1022px;top:370px;opacity:0;">
+      <path d="M32 0C34 23 41 30 64 32C41 34 34 41 32 64C30 41 23 34 0 32C23 30 30 23 32 0Z"/>
+    </svg>
+  </section>
+
 </div>
 
 <script>
-  const clamp = (v, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v));
-  const prog = (t, a, b) => clamp((t - a) / (b - a));
-  const easeOut = x => 1 - Math.pow(1 - x, 3);
-  const easeInOut = x => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+const clamp = (v, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v));
+const prog = (f, a, b) => clamp((f - a) / (b - a));
+const easeOut = x => 1 - Math.pow(1 - x, 3);
+const easeCam = x => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+const lerp = (a, b, t) => a + (b - a) * t;
 
-  function windowAlpha(t, start, end, fi = 0.25, fo = 0.28) {
-    if (t < start || t > end) return 0;
-    const aIn = fi > 0 ? easeOut(prog(t, start, start + fi)) : 1;
-    const aOut = fo > 0 ? 1 - easeOut(prog(t, end - fo, end)) : 1;
-    return Math.min(aIn, aOut);
+const RING_CIRC = 2 * Math.PI * 132;
+
+function show(id, on) {
+  document.getElementById(id).classList.toggle('on', on);
+}
+
+function animateGlint(el, f, start) {
+  if (f < start || f > start + 10) {
+    el.style.opacity = '0';
+    return;
+  }
+  const p = (f - start) / 10;
+  const sc = p < 0.5 ? easeOut(p * 2) : 1 - easeOut((p - 0.5) * 2);
+  const rot = lerp(-12, 0, easeOut(p));
+  el.style.opacity = (sc > 0.02 ? 1 : 0).toString();
+  el.style.transform = `rotate(${rot.toFixed(1)}deg) scale(${sc.toFixed(3)})`;
+}
+
+function renderSceneAtFrame(frame) {
+  const s1 = frame <= 60;
+  const s2 = frame >= 61 && frame <= 121;
+  const s34 = frame >= 122 && frame <= 274;
+  const s5 = frame >= 275 && frame <= 396;
+  const s6 = frame >= 397 && frame <= 487;
+  const s7 = frame >= 488 && frame <= 609;
+  const s8a = frame >= 610 && frame <= 655;
+  const s8b = frame >= 656;
+
+  show('s1', s1);
+  show('s2', s2);
+  show('s3', s34);
+  show('s5', s5);
+  show('s6', s6);
+  show('s7', s7);
+  show('s8a', s8a);
+  show('s8b', s8b);
+
+  if (s1) {
+    const l1 = document.getElementById('s1Line1');
+    const l2 = document.getElementById('s1Line2');
+    if (frame < 31) {
+      const p = easeOut(prog(frame, 0, 10));
+      l1.style.opacity = '1';
+      l1.style.transform = `translate3d(0, ${lerp(56, 0, p).toFixed(1)}px, 0) scale(${lerp(0.985, 1, p).toFixed(4)})`;
+      l2.style.opacity = '0';
+    } else {
+      const pOut = easeOut(prog(frame, 31, 36));
+      l1.style.opacity = (1 - pOut).toFixed(3);
+      l1.style.transform = `translate3d(0, ${lerp(0, -140, pOut).toFixed(1)}px, 0)`;
+      const pIn = easeOut(prog(frame, 31, 41));
+      l2.style.opacity = '1';
+      l2.style.transform = `translate3d(0, ${lerp(140, 0, pIn).toFixed(1)}px, 0)`;
+    }
+    animateGlint(document.getElementById('glint1'), frame, 51);
   }
 
-  function rise(el, t, start, dur = 0.48, dist = 28) {
-    const p = easeOut(prog(t, start, start + dur));
-    el.style.opacity = p.toFixed(4);
-    el.style.transform = `translate3d(0, ${((1 - p) * dist).toFixed(2)}px, 0)`;
+  if (s2) {
+    const p = easeOut(prog(frame, 61, 92));
+    const icon = document.getElementById('s2Icon');
+    const rx = lerp(14, 0, p);
+    const ry = lerp(-10, 0, p);
+    const ty = lerp(36, 0, p);
+    const tz = lerp(-160, 0, p);
+    const sc = lerp(0.82, 1.0, p);
+    icon.style.transform = `perspective(1400px) translate3d(0, ${ty.toFixed(1)}px, ${tz.toFixed(1)}px) rotateX(${rx.toFixed(2)}deg) rotateY(${ry.toFixed(2)}deg) scale(${sc.toFixed(4)})`;
+    document.getElementById('s2Horizon').style.opacity = easeOut(prog(frame, 65, 96)).toFixed(3);
+    const sheen = document.getElementById('s2Sheen');
+    if (frame >= 76 && frame <= 104) {
+      const sp = prog(frame, 76, 104);
+      sheen.style.opacity = Math.sin(sp * Math.PI).toFixed(3);
+      sheen.style.transform = `translate3d(${lerp(-20, 140, sp).toFixed(1)}px, 0, 0)`;
+    } else {
+      sheen.style.opacity = '0';
+    }
   }
 
-  window.render = function(t) {
-    const glowA = document.getElementById('glowA');
-    const glowB = document.getElementById('glowB');
-    const scene1 = document.getElementById('scene1');
-    const scene2 = document.getElementById('scene2');
-    const scene3 = document.getElementById('scene3');
-    const scene4 = document.getElementById('scene4');
-    const scene5 = document.getElementById('scene5');
+  if (s34) {
+    const kicker = document.getElementById('s3Kicker');
+    const wsHead = document.getElementById('s3Head');
+    const wsCmd = document.getElementById('s3Cmd');
+    const cam = document.getElementById('wsCam');
+    const row18 = document.getElementById('wsRow18');
+    const rim18 = document.getElementById('wsRim18');
+    const st18 = document.getElementById('wsState18');
+    const pr18 = document.getElementById('wsPrompt18');
 
-    // Ambient glow choreography
-    if (t < 3.2) {
-      glowA.style.opacity = '0.28';
-      glowA.style.transform = 'translate3d(420px, -240px, 0)';
-      glowB.style.opacity = '0.18';
-      glowB.style.transform = 'translate3d(880px, 380px, 0)';
-    } else if (t < 7.2) {
-      const p = easeInOut(prog(t, 3.2, 4.4));
-      glowA.style.opacity = (0.35 + 0.4 * p).toFixed(3);
-      glowA.style.transform = `translate3d(${(260 + 180 * p).toFixed(1)}px, -180px, 0)`;
-      glowB.style.opacity = (0.25 + 0.45 * p).toFixed(3);
-      glowB.style.transform = `translate3d(${(720 - 120 * p).toFixed(1)}px, 140px, 0)`;
-    } else if (t < 11.8) {
-      glowA.style.opacity = '0.28';
-      glowA.style.transform = 'translate3d(-120px, -140px, 0)';
-      glowB.style.opacity = '0.22';
-      glowB.style.transform = 'translate3d(1080px, 320px, 0)';
-    } else if (t < 15.6) {
-      glowA.style.opacity = '0.32';
-      glowA.style.transform = 'translate3d(940px, -80px, 0)';
-      glowB.style.opacity = '0.34';
-      glowB.style.transform = 'translate3d(80px, 280px, 0)';
+    if (frame < 214) {
+      // S03: 3D tilted sweep into flat workspace
+      kicker.style.opacity = '1';
+      wsHead.innerHTML = 'Native <span>control.</span>';
+      wsCmd.style.opacity = '1';
+      const p1 = easeOut(prog(frame, 122, 168));
+      const p2 = easeCam(prog(frame, 168, 198));
+      const tx = frame < 168 ? lerp(160, 0, p1) : 0;
+      const ty = frame < 168 ? lerp(96, 10, p1) : lerp(10, 0, p2);
+      const rx = frame < 168 ? lerp(12, 4, p1) : lerp(4, 0, p2);
+      const ry = frame < 168 ? lerp(-18, -5, p1) : lerp(-5, 0, p2);
+      const rz = frame < 168 ? lerp(-2, 0, p1) : 0;
+      const sc = frame < 168 ? lerp(0.91, 1.0, p1) : 1.0;
+      cam.style.transform = `perspective(1400px) translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) rotateX(${rx.toFixed(2)}deg) rotateY(${ry.toFixed(2)}deg) rotateZ(${rz.toFixed(2)}deg) scale(${sc.toFixed(4)})`;
+      st18.textContent = 'WORK';
+      pr18.style.opacity = '0.25';
+      rim18.style.opacity = '0';
+      row18.style.borderColor = 'rgba(74,222,128,0.22)';
     } else {
-      glowA.style.opacity = '0.45';
-      glowA.style.transform = 'translate3d(380px, -200px, 0)';
-      glowB.style.opacity = '0.42';
-      glowB.style.transform = 'translate3d(680px, 240px, 0)';
+      // S04: 2.18x macro focus lock onto sidebar row #18
+      kicker.style.opacity = (1 - easeOut(prog(frame, 214, 224))).toFixed(3);
+      const pz = easeCam(prog(frame, 214, 244));
+      const sc = lerp(1.0, 2.18, pz);
+      // Center row #18 (approx local x=190, y=428 inside ws-cam) at (640, 560)
+      const tx = lerp(0, 640 - 190 * sc - 172, pz);
+      const ty = lerp(0, 560 - 428 * sc - 176, pz);
+      cam.style.transform = `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${sc.toFixed(4)})`;
+      const isAppr = frame >= 252;
+      st18.textContent = isAppr ? 'APPR' : 'WORK';
+      pr18.style.opacity = isAppr ? '1' : '0.25';
+      rim18.style.opacity = isAppr ? easeOut(prog(frame, 252, 262)).toFixed(3) : '0';
+      row18.style.borderColor = isAppr ? 'rgba(74,222,128,0.55)' : 'rgba(74,222,128,0.22)';
     }
+  }
 
-    // Scene 1: 0.0 - 3.2 (dip out by 3.16)
-    scene1.style.opacity = windowAlpha(t, 0.0, 3.16, 0.0, 0.28).toFixed(4);
-    rise(document.getElementById('hLine1'), t, 0.12, 0.48, 30);
-    rise(document.getElementById('hLine2'), t, 0.92, 0.48, 30);
-    rise(document.getElementById('hStrip'), t, 1.45, 0.42, 20);
-
-    // Scene 2: 3.2 - 7.2
-    scene2.style.opacity = windowAlpha(t, 3.22, 7.16, 0.26, 0.30).toFixed(4);
-    const mp = easeOut(prog(t, 3.25, 3.95));
-    const rMark = document.getElementById('rMark');
-    rMark.style.opacity = mp.toFixed(4);
-    rMark.style.transform = `translate3d(0, ${((1 - mp) * 26).toFixed(2)}px, 0) scale(${(0.92 + 0.08 * mp).toFixed(4)})`;
-    rise(document.getElementById('rTitleRow'), t, 3.45, 0.48, 28);
-    rise(document.getElementById('rSub'), t, 3.72, 0.46, 22);
-    rise(document.getElementById('rMeta'), t, 4.00, 0.46, 18);
-
-    // Scene 3: 7.2 - 11.8
-    scene3.style.opacity = windowAlpha(t, 7.22, 11.76, 0.24, 0.28).toFixed(4);
-    rise(document.getElementById('wsHeader'), t, 7.24, 0.42, 20);
-    const fp = easeOut(prog(t, 7.26, 7.82));
-    const wsFrame = document.getElementById('wsFrame');
-    wsFrame.style.opacity = fp.toFixed(4);
-    wsFrame.style.transform = `translate3d(0, ${((1 - fp) * 42).toFixed(2)}px, 0)`;
-
-    const hookFired = t >= 9.1;
-    const sbPane18 = document.getElementById('sbPane18');
-    const sbBadge18 = document.getElementById('sbBadge18');
-    const pane18Badge = document.getElementById('pane18Badge');
-    const pane18Prompt = document.getElementById('pane18Prompt');
-    const pane18Ring = document.getElementById('pane18Ring');
-    const hookToast = document.getElementById('hookToast');
-
-    if (hookFired) {
-      sbPane18.className = 'sb-row mono warn';
-      sbBadge18.className = 'badge-pill b-appr';
-      sbBadge18.textContent = 'APPR';
-      pane18Badge.className = 'badge-pill b-appr';
-      pane18Badge.textContent = 'APPR';
-      pane18Prompt.style.opacity = '1';
-      const pulse = prog(t, 9.1, 10.2);
-      const ringAlpha = pulse < 0.3 ? easeOut(pulse / 0.3) : 0.72 * (1 - (pulse - 0.3) / 0.7) + 0.28;
-      pane18Ring.style.opacity = clamp(ringAlpha, 0, 1).toFixed(3);
-      const tp = easeOut(prog(t, 9.1, 9.45));
-      hookToast.style.opacity = tp.toFixed(4);
-      hookToast.style.transform = `translate3d(0, ${((1 - tp) * 14).toFixed(2)}px, 0)`;
-    } else {
-      sbPane18.className = 'sb-row mono';
-      sbBadge18.className = 'badge-pill b-work';
-      sbBadge18.textContent = 'WORK';
-      pane18Badge.className = 'badge-pill b-work';
-      pane18Badge.textContent = 'WORK';
-      pane18Prompt.style.opacity = '0.25';
-      pane18Ring.style.opacity = '0';
-      hookToast.style.opacity = '0';
-    }
-
-    // Scene 4: 11.8 - 15.6
-    scene4.style.opacity = windowAlpha(t, 11.82, 15.56, 0.24, 0.28).toFixed(4);
-    rise(document.getElementById('mLeft'), t, 11.84, 0.45, 24);
-    const pp = easeOut(prog(t, 11.92, 12.48));
-    const phone = document.getElementById('phone');
-    phone.style.opacity = pp.toFixed(4);
-    phone.style.transform = `translate3d(${((1 - pp) * 56).toFixed(2)}px, 0, 0)`;
-
-    // Quota bar fills
-    const qp = easeOut(prog(t, 12.15, 13.35));
-    const bars = [
-      ['qBar1', 'qVal1', 74, 'OK'],
-      ['qBar2', 'qVal2', 84, 'WARN'],
-      ['qBar3', 'qVal3', 38, 'OK'],
-      ['qBar4', 'qVal4', 16, 'OK'],
+  if (s5) {
+    const rp = easeOut(prog(frame, 290, 344));
+    document.getElementById('qRing').setAttribute(
+      'stroke-dashoffset',
+      (RING_CIRC * (1 - 0.74 * rp)).toFixed(2)
+    );
+    const masks = [
+      ['qFill1', 305, 342],
+      ['qFill2', 313, 350],
+      ['qFill3', 321, 354],
     ];
-    for (const [bId, vId, pct, label] of bars) {
-      const cur = Math.round(pct * qp);
-      document.getElementById(bId).style.width = `${(pct * qp).toFixed(1)}%`;
-      document.getElementById(vId).textContent = `${cur}% · ${label}`;
+    for (const [id, a, b] of masks) {
+      const mp = easeOut(prog(frame, a, b));
+      document.getElementById(id).style.clipPath = `inset(0 ${((1 - mp) * 100).toFixed(1)}% 0 0)`;
     }
+  }
 
-    // Phone tap animation at t = 13.4s
-    const apprCard = document.getElementById('apprCard');
-    const apprBadge = document.getElementById('apprBadge');
-    const apprBtns = document.getElementById('apprBtns');
-    const apprConfirmed = document.getElementById('apprConfirmed');
-    const btnApprove = document.getElementById('btnApprove');
-    const tapRing = document.getElementById('tapRing');
+  if (s6) {
+    const hp = easeOut(prog(frame, 397, 412));
+    document.getElementById('s6Head').style.transform = `translate3d(0, ${lerp(20, 0, hp).toFixed(1)}px, 0)`;
+    document.getElementById('s6Head').style.opacity = hp.toFixed(3);
 
-    if (t >= 13.28 && t < 13.62) {
-      const tp = prog(t, 13.28, 13.62);
-      tapRing.style.opacity = (Math.sin(tp * Math.PI) * 0.9).toFixed(3);
-      tapRing.style.transform = `scale(${(0.98 + tp * 0.08).toFixed(3)})`;
-      btnApprove.style.transform = t >= 13.35 && t < 13.52 ? 'scale(0.96)' : 'scale(1)';
+    const btn = document.getElementById('s6Btn');
+    const deny = document.getElementById('s6Deny');
+    const badge = document.getElementById('s6Badge');
+    const bp = easeOut(prog(frame, 420, 432));
+    let sc = 1;
+    if (frame >= 443 && frame < 449) sc = 0.975;
+    btn.style.transform = `translate3d(0, ${lerp(18, 0, bp).toFixed(1)}px, 0) scale(${sc})`;
+    btn.style.opacity = bp.toFixed(3);
+    deny.style.opacity = frame >= 458 ? '0' : bp.toFixed(3);
+
+    if (frame >= 458) {
+      btn.textContent = '✓ Approval sent';
+      btn.style.background = '#090B0A';
+      btn.style.color = '#4ADE80';
+      btn.style.border = '2px solid #22C55E';
+      badge.textContent = 'SENT';
     } else {
-      tapRing.style.opacity = '0';
-      btnApprove.style.transform = 'scale(1)';
+      btn.textContent = 'Approve';
+      btn.style.background = '#22C55E';
+      btn.style.color = '#090B0A';
+      btn.style.border = 'none';
+      badge.textContent = 'APPR';
     }
+  }
 
-    if (t >= 13.55) {
-      apprCard.className = 'appr-card done';
-      apprBadge.className = 'badge-pill b-work';
-      apprBadge.textContent = 'SENT';
-      apprBtns.style.display = 'none';
-      apprConfirmed.style.display = 'flex';
-    } else {
-      apprCard.className = 'appr-card';
-      apprBadge.className = 'badge-pill b-appr';
-      apprBadge.textContent = 'APPR';
-      apprBtns.style.display = 'grid';
-      apprConfirmed.style.display = 'none';
+  if (s7) {
+    const cp = easeOut(prog(frame, 488, 518));
+    document.getElementById('s7Card').style.transform =
+      `perspective(1400px) translate3d(${lerp(56, 0, cp).toFixed(1)}px, ${lerp(28, 0, cp).toFixed(1)}px, 0) rotateY(${lerp(-8, 0, cp).toFixed(2)}deg) scale(${lerp(0.96, 1, cp).toFixed(4)})`;
+    document.getElementById('s7L1').style.opacity = easeOut(prog(frame, 524, 534)).toFixed(3);
+    document.getElementById('s7L2').style.opacity = easeOut(prog(frame, 538, 548)).toFixed(3);
+    document.getElementById('s7L3').style.opacity = easeOut(prog(frame, 552, 562)).toFixed(3);
+    animateGlint(document.getElementById('glint2'), frame, 595);
+  }
+
+  if (s8b) {
+    const p1 = easeOut(prog(frame, 662, 672));
+    const p2 = easeOut(prog(frame, 670, 680));
+    const cmd = document.getElementById('s8bCmd');
+    const url = document.getElementById('s8bUrl');
+    cmd.style.opacity = p1.toFixed(3);
+    cmd.style.transform = `translate3d(0, ${lerp(18, 0, p1).toFixed(1)}px, 0)`;
+    url.style.opacity = p2.toFixed(3);
+    url.style.transform = `translate3d(0, ${lerp(14, 0, p2).toFixed(1)}px, 0)`;
+    animateGlint(document.getElementById('glint3'), frame, 687);
+  }
+}
+
+window.render = function(t) {
+  const frame = Math.min(719, Math.max(0, Math.round(t * 30)));
+  renderSceneAtFrame(frame);
+};
+
+window.verifyFonts = async function() {
+  const checks = [
+    ['500 20px "T0 Inter"', 'Terminal Zero'],
+    ['600 132px "T0 Inter"', 'Zero harness.'],
+    ['500 32px "T0 Mono"', 't0 init #18 95%'],
+  ];
+  for (const [desc, sample] of checks) {
+    const faces = await document.fonts.load(desc, sample);
+    if (!faces.length || faces.some(f => f.status !== 'loaded')) {
+      throw new Error('Missing font: ' + desc);
     }
+  }
+  await document.fonts.ready;
+  return Array.from(document.fonts).map(f => f.family + ':' + f.weight + ':' + f.status);
+};
 
-    // Scene 5: 15.6 - 20.0
-    scene5.style.opacity = windowAlpha(t, 15.62, 20.0, 0.24, 0.0).toFixed(4);
-    rise(document.getElementById('oMark'), t, 15.65, 0.42, 20);
-    rise(document.getElementById('oHead'), t, 15.78, 0.46, 26);
-    rise(document.getElementById('oSub'), t, 15.96, 0.42, 20);
-    rise(document.getElementById('oPill1'), t, 16.20, 0.38, 22);
-    rise(document.getElementById('oPill2'), t, 16.55, 0.38, 22);
-    rise(document.getElementById('oPill3'), t, 16.90, 0.38, 22);
-    rise(document.getElementById('oFoot'), t, 17.18, 0.42, 14);
-  };
-
-  window.render(5.2);
+window.render(625 / 30);
 </script>
 </body>
 </html>

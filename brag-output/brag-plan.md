@@ -1,33 +1,17 @@
-# Terminal Zero (`t0`) v0.2.0: brag plan
+# t0 v0.2.0 — 24s Launch Film Plan
 
-**What it is:** `t0` (Terminal Zero) is a zero-harness Rust control plane for the terminal you already use.
-**For:** Developers running Claude Code, Codex, and Antigravity across WezTerm, Kitty, Windows Terminal, or tmux.
-**What sets it apart:** Zero Electron, zero PTY proxy/mini-tmux, zero prompt injection, and direct Tailscale mobile approvals in one native Rust binary.
-**Visual hook:** Two lines rise on matte graphite — "Your agents live in terminals." -> "Why wrap them in Electron?" — while a clean split contrast shows unmodified panes taking over.
-**Real thing shown:** The `t0 ui` Ratatui sidebar alongside unmodified `claude-work` and `codex-plus` panes, report-only hook state transition (`WORK` -> `APPR`), Tailscale Mobile PWA (`100.64.0.10:7420`), and multi-profile quota bars.
-**Tone:** `polished`, matte graphite, calm precision, zero hype.
-**Fictional stand-ins:** Repository `acme-api`, Tailscale IP `100.64.0.10`, pane IDs `#14`, `#18`, `#19`. Zero real secrets, emails, or hostnames.
+- **Format:** 1920×1080, 30 fps, exactly 720 frames (24.000 s)
+- **Audio:** 118 BPM, 4/4, E minor, 48 kHz stereo (percussive kick, sub-bass, hats, rim, UI clicks, risers, glint transient — no ambient pad)
+- **Palette:** Obsidian `#090B0A`, Surface `#121614`, Phosphor Mint `#4ADE80` / `#22C55E`, Pure White `#FFFFFF` polarity cuts, Coral `#F87171` (pause/error only)
+- **Fonts:** Bundled `Inter` variable (`500`, `600`) + `JetBrains Mono` (`500`, `600`) verified before capture
 
-## Identity
-
-- Canvas `#0C0C0E` with subtle vertical hairlines.
-- Surfaces `#141417`, borders `rgba(255,255,255,0.09)`.
-- Ink `#F4F4F5`, secondary `#A1A1AA`.
-- Signals: Cobalt `#2563EB`, Emerald `#10B981`, Amber `#EAB308`, Sky `#0EA5E9`.
-- Type: Inter (display/UI) + JetBrains Mono (tabular numerals, CLI).
-
-## Storyboard (20.0 s, 1920×1080, 30 fps, 96 BPM)
-
-| # | Time | Scene | On screen | Motion | Sound |
-|---|---|---|---|---|---|
-| 1 | 0.0–3.2 | Hook | "Your agents live in terminals." -> "Why wrap them in Electron?" with crisp architectural contrast strip (`0 Electron · 0 PTY proxy · 0 cloud`) | Clean line rises, subtle fade-out before beat 3.2 | Pad enters, soft tick |
-| 2 | 3.2–7.2 | Reveal | Geometric `t0` mark + **Terminal Zero** wordmark + `v0.2.0` pill + "The zero-harness Rust control plane for the terminal you already use." | Ambient cobalt/emerald glow drifts in, mark settles with ease-out | Whoosh into chord |
-| 3 | 7.2–11.8 | Live workspace | `t0 ui` sidebar next to `claude-work` and `codex-plus` panes; report-only hook flips pane `#18` from `WORK` to `APPR` (`0 bytes stdout`) | Window slides up, hook event pulses amber border once | Soft pitched ticks |
-| 4 | 11.8–15.6 | Mobile direct + quotas | Matte-graphite Mobile PWA (`100.64.0.10:7420`, WireGuard Direct) taps **Approve (y)**; quota bars settle across profiles | PWA slides in from right, cursor tap animates approve | Pluck + confirm chime |
-| 5 | 15.6–20.0 | Outro / Get it | "Keep your terminal. Keep your CLIs." + 3 glass pills: `t0 init`, `t0 ui`, `github.com/STiFLeR7/t0` | Pills rise sequentially, clean resolve | Resolve chord + fade |
-
-Durations: 3.2 + 4.0 + 4.6 + 3.8 + 4.4 = 20.0 s.
-
-## Honesty constraints
-
-No invented speed benchmarks, no fabricated star counts, no fake user quotes. Every displayed capability exists in `t0` v0.2.0.
+| Scene | Frames | Time (s) | Beat | Visual |
+| --- | --- | --- | --- | --- |
+| 01 | 0–60 | 0.000–2.033 | 0–4 | Kinetic hook: `Your terminal.` -> `Zero harness.` + 4-point glint |
+| 02 | 61–121 | 2.033–4.067 | 4–8 | Glass-rimmed obsidian `t0` squircle 3D perspective settle + mint horizon |
+| 03 | 122–213 | 4.067–7.133 | 8–14 | `Native control.` (`t0 ui`) perspective sweep into workspace |
+| 04 | 214–274 | 7.133–9.167 | 14–18 | `One glance.` 2.18× macro zoom on active row transitioning `WORK` -> `APPR` |
+| 05 | 275–396 | 9.167–13.233 | 18–26 | `Know your limits.` circular gauge + horizontal bars (80% Warn, 95% Pause) |
+| 06 | 397–487 | 13.233–16.267 | 26–32 | 1-frame pure `#FFFFFF` split cut-in: `Approve anywhere.` -> `✓ Approval sent` |
+| 07 | 488–609 | 16.267–20.333 | 32–40 | `#22C55E` / `#090B0A` split: `Read the conversation.` (`t0 chat <profile>`) |
+| 08 | 610–719 | 20.333–24.000 | 40–47.2 | Obsidian lockup -> 1-frame `#FFFFFF` snap at frame 656 (`t0 init`, URL, glint) |

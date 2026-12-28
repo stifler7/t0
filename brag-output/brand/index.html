@@ -2,427 +2,388 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>t0 — Terminal Zero Brand Identity v0.2.0</title>
+<title>t0 — Identity & Design System</title>
 <style>
+  @font-face {
+    font-family: "T0 Inter";
+    src: url("/fonts/inter-latin-variable.woff2") format("woff2");
+    font-weight: 500 600;
+    font-style: normal;
+  }
+  @font-face {
+    font-family: "T0 Mono";
+    src: url("/fonts/JetBrainsMono-Medium.ttf") format("truetype");
+    font-weight: 500;
+    font-style: normal;
+  }
+  @font-face {
+    font-family: "T0 Mono";
+    src: url("/fonts/JetBrainsMono-SemiBold.ttf") format("truetype");
+    font-weight: 600;
+    font-style: normal;
+  }
+
   * { box-sizing: border-box; margin: 0; padding: 0; }
   :root {
-    --bg: #0C0C0E;
-    --surface: #141417;
-    --surface-2: #1A1A1E;
+    --canvas: #090B0A;
+    --raised: #0E110F;
+    --surface: #121614;
+    --surface-hi: #181E1A;
+    --sel: #192A20;
+    --ink: #FFFFFF;
+    --ink-2: #8B9590;
+    --mint: #4ADE80;
+    --mint-strong: #22C55E;
+    --coral: #F87171;
     --hair: rgba(255,255,255,0.08);
-    --hair-strong: rgba(255,255,255,0.14);
-    --ink: #F4F4F5;
-    --ink-2: #A1A1AA;
-    --ink-3: #63636E;
-    --cobalt: #2563EB;
-    --emerald: #10B981;
-    --amber: #EAB308;
-    --sky: #0EA5E9;
+    --hair-hi: rgba(255,255,255,0.14);
+    --rim: rgba(74,222,128,0.28);
   }
-  body {
-    width: 1440px;
-    background: var(--bg);
+  html, body {
+    background: var(--canvas);
     color: var(--ink);
-    font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    font-family: "T0 Inter", sans-serif;
+    font-weight: 500;
+    font-synthesis: none;
     -webkit-font-smoothing: antialiased;
+  }
+  .mono { font-family: "T0 Mono", monospace; font-variant-numeric: tabular-nums; }
+
+  /* Standalone export targets */
+  #board {
+    width: 1440px;
     padding: 56px;
     display: flex;
     flex-direction: column;
     gap: 28px;
+    background: var(--canvas);
   }
-  .mono { font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace; font-variant-numeric: tabular-nums; }
-
   .sec {
-    background: var(--surface);
-    border: 1px solid var(--hair);
-    border-radius: 18px;
-    padding: 40px 44px;
     position: relative;
+    border-radius: 20px;
+    border: 1px solid transparent;
+    background:
+      linear-gradient(var(--surface), var(--surface)) padding-box,
+      linear-gradient(155deg, var(--rim) 0%, var(--hair-hi) 30%, var(--hair) 65%) border-box;
+    padding: 48px 52px;
     overflow: hidden;
   }
-  .sec-num {
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.12em;
+  .sec-light {
+    border-radius: 20px;
+    background: #FFFFFF;
+    color: #090B0A;
+    border: 1px solid rgba(9,11,10,0.08);
+    padding: 48px 52px;
+  }
+  .kicker {
+    font-family: "T0 Mono", monospace;
+    font-size: 12px;
+    letter-spacing: 0.08em;
     text-transform: uppercase;
-    color: var(--ink-3);
-    margin-bottom: 18px;
+    color: var(--ink-2);
+    margin-bottom: 24px;
     display: flex;
     justify-content: space-between;
   }
+  .sec-light .kicker { color: #536159; }
 
-  /* 01 Cover */
+  /* 01 Master cover */
   .cover {
-    padding: 52px 52px 48px;
     background:
-      radial-gradient(ellipse 50% 80% at 88% 18%, rgba(37,99,235,0.22), transparent 65%),
-      radial-gradient(ellipse 40% 70% at 72% 85%, rgba(16,185,129,0.14), transparent 65%),
-      var(--surface);
+      radial-gradient(ellipse 520px 80px at 50% 98%, rgba(74,222,128,0.12), transparent 100%),
+      linear-gradient(var(--canvas), var(--canvas)) padding-box,
+      linear-gradient(155deg, var(--rim) 0%, var(--hair-hi) 30%, var(--hair) 65%) border-box;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    padding: 72px 52px 68px;
   }
-  .cover-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 44px; }
-  .lockup { display: flex; align-items: center; gap: 12px; }
-  .lockup span { font-size: 18px; font-weight: 600; letter-spacing: -0.02em; }
-  .cover-hero { font-size: 128px; font-weight: 700; letter-spacing: -0.055em; line-height: 0.92; margin-bottom: 24px; }
-  .cover-hero span.zero { color: var(--emerald); }
-  .cover-sub { font-size: 24px; font-weight: 400; color: var(--ink-2); max-width: 720px; line-height: 1.38; letter-spacing: -0.02em; }
-  .cover-foot { margin-top: 44px; display: flex; justify-content: space-between; align-items: center; padding-top: 22px; border-top: 1px solid var(--hair); }
-  .chip-row { display: flex; gap: 10px; }
-  .chip { font-size: 12px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--hair-strong); background: rgba(255,255,255,0.03); color: var(--ink-2); }
+  .cover h1 {
+    margin-top: 32px;
+    font-size: 76px;
+    font-weight: 600;
+    letter-spacing: -0.04em;
+    line-height: 1.02;
+  }
+  .cover h1 span { color: var(--mint); }
+  .cover p {
+    margin-top: 20px;
+    font-size: 20px;
+    color: var(--ink-2);
+    letter-spacing: -0.01em;
+  }
+  .cover p strong { color: var(--ink); font-weight: 500; }
 
-  /* 02 & 03 Split */
-  .split-2 { display: grid; grid-template-columns: 1.15fr 1fr; gap: 40px; align-items: center; }
-  .h2 { font-size: 32px; font-weight: 600; letter-spacing: -0.03em; line-height: 1.14; margin-bottom: 14px; }
-  .lead { font-size: 15px; color: var(--ink-2); line-height: 1.62; }
-  .mark-stage {
-    height: 280px;
-    border-radius: 14px;
-    background: var(--bg);
+  /* 02 Construction */
+  .grid-2 { display: grid; grid-template-columns: 1.1fr 1fr; gap: 48px; align-items: center; }
+  .blueprint {
+    background: var(--canvas);
     border: 1px solid var(--hair);
-    display: grid;
-    place-items: center;
-  }
-  .grid-stage {
-    height: 280px;
     border-radius: 14px;
-    background-color: var(--bg);
-    background-image:
-      linear-gradient(rgba(255,255,255,0.04) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(255,255,255,0.04) 1px, transparent 1px);
-    background-size: 28px 28px;
-    border: 1px solid var(--hair);
-    display: grid;
-    place-items: center;
+    height: 300px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
     position: relative;
+    background-image:
+      linear-gradient(rgba(74,222,128,0.05) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(74,222,128,0.05) 1px, transparent 1px);
+    background-size: 24px 24px;
   }
-  .grid-cap { position: absolute; bottom: 12px; left: 16px; font-size: 11px; color: var(--ink-3); }
+  .h2 { font-size: 36px; font-weight: 600; letter-spacing: -0.03em; line-height: 1.12; margin-bottom: 14px; }
+  .body { font-size: 16px; color: var(--ink-2); line-height: 1.55; margin-bottom: 24px; }
+  .specs { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px 24px; font-size: 13px; color: var(--ink-2); }
+  .specs div { border-top: 1px solid var(--hair); padding-top: 10px; display: flex; justify-content: space-between; }
+  .specs b { color: var(--ink); font-weight: 500; }
 
-  /* 04 Logo Versions */
-  .ver-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
-  .ver-card {
-    height: 164px;
-    border-radius: 12px;
-    border: 1px solid var(--hair);
+  .size-ladder { display: flex; align-items: flex-end; gap: 36px; margin-top: 32px; padding-top: 24px; border-top: 1px solid var(--hair); }
+  .sz { display: flex; flex-direction: column; align-items: center; gap: 10px; font-size: 12px; color: var(--ink-2); }
+
+  /* 03 Polarity */
+  .pol-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+  .pol-box {
+    border-radius: 14px;
+    height: 280px;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 12px;
-    position: relative;
+    gap: 20px;
   }
-  .ver-lbl { position: absolute; bottom: 10px; left: 14px; font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; opacity: 0.65; }
-  .v-dark { background: #0C0C0E; color: #F4F4F5; }
-  .v-light { background: #F4F4F5; color: #111113; }
-  .v-cobalt { background: #2563EB; color: #FFFFFF; }
-  .v-emerald { background: #10B981; color: #09090B; }
+  .pol-dark { background: #090B0A; border: 1px solid var(--hair); }
+  .pol-white { background: #FFFFFF; border: 1px solid rgba(9,11,10,0.1); color: #090B0A; }
+  .pol-label { font-family: "T0 Mono", monospace; font-size: 13px; }
 
-  /* 05 Color System */
-  .swatch-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 18px; }
-  .sw { border-radius: 12px; border: 1px solid var(--hair); overflow: hidden; background: var(--bg); }
-  .sw-chip { height: 92px; }
-  .sw-meta { padding: 12px 14px; }
-  .sw-name { font-size: 13px; font-weight: 600; color: var(--ink); }
-  .sw-hex { font-size: 11.5px; color: var(--ink-2); margin-top: 3px; }
-  .prop-bar { height: 14px; border-radius: 7px; overflow: hidden; display: flex; gap: 2px; margin-top: 8px; }
-  .prop-leg { display: flex; justify-content: space-between; font-size: 11px; color: var(--ink-3); margin-top: 8px; }
+  /* 04 Tokens */
+  .swatches { display: grid; grid-template-columns: repeat(5, 1fr); gap: 14px; margin-bottom: 32px; }
+  .sw { border-radius: 12px; overflow: hidden; border: 1px solid var(--hair); background: var(--canvas); }
+  .sw-top { height: 84px; }
+  .sw-bot { padding: 12px 14px; font-size: 13px; }
+  .sw-bot div { color: var(--ink-2); font-size: 12px; margin-top: 2px; }
+  .type-grid { display: grid; grid-template-columns: 1.1fr 1fr; gap: 36px; border-top: 1px solid var(--hair); padding-top: 28px; }
+  .type-big { font-size: 56px; font-weight: 600; letter-spacing: -0.04em; line-height: 1.04; }
+  .type-big span { color: var(--mint); }
+  .mono-sample { font-size: 24px; font-weight: 500; margin-top: 14px; color: var(--ink); }
 
-  /* 06 Typography */
-  .type-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; }
-  .type-spec { font-size: 64px; font-weight: 700; letter-spacing: -0.045em; line-height: 1; margin: 12px 0; }
-  .type-row { padding: 14px 0; border-top: 1px solid var(--hair); }
-  .type-row .lbl { font-size: 10.5px; color: var(--ink-3); text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 6px; }
+  /* 05 Components */
+  .comp-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 20px; }
+  .comp-card { background: var(--canvas); border: 1px solid var(--hair); border-radius: 14px; padding: 22px; }
+  .sb-item { display: flex; justify-content: space-between; align-items: center; padding: 12px 14px; border-radius: 8px; font-size: 14px; color: var(--ink-2); margin-bottom: 6px; }
+  .sb-item.active { background: var(--sel); color: var(--ink); border-left: 2px solid var(--mint); }
+  .bar-wrap { margin-bottom: 16px; }
+  .bar-top { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 6px; }
+  .bar-track { height: 6px; background: #1E2521; border-radius: 3px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 3px; }
+  .appr-btn { width: 100%; height: 48px; border-radius: 8px; background: var(--mint-strong); color: #090B0A; font-weight: 600; font-size: 16px; display: flex; align-items: center; justify-content: center; margin-top: 18px; }
 
-  /* 07 Interface Elements */
-  .ui-grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 24px; align-items: start; }
-  .pill-stack { display: flex; flex-direction: column; gap: 10px; }
-  .ipill {
-    height: 52px; padding: 0 10px 0 18px; border-radius: 999px;
-    border: 1px solid var(--hair-strong); background: var(--bg);
-    display: flex; align-items: center; justify-content: space-between;
-  }
-  .ipill-l { display: flex; align-items: center; gap: 14px; }
-  .ipill-k { font-size: 10.5px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--ink-3); }
-  .ipill-v { font-size: 14px; color: var(--ink); }
-  .ipill-go { width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--hair-strong); display: grid; place-items: center; color: var(--ink-2); font-size: 14px; }
-  .state-row { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
-  .st { font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 6px; }
-  .st-w { background: rgba(16,185,129,0.14); color: #34D399; }
-  .st-a { background: rgba(234,179,8,0.14); color: #FACC15; }
-  .st-q { background: rgba(14,165,233,0.14); color: #38BDF8; }
-  .st-i { background: rgba(255,255,255,0.06); color: #A1A1AA; }
-  .term-mini { background: var(--bg); border: 1px solid var(--hair); border-radius: 10px; padding: 16px 18px; font-size: 12.5px; line-height: 1.75; color: var(--ink-2); }
-
-  /* 08 App Icon Ladder */
-  .icon-row { display: flex; align-items: flex-end; gap: 28px; padding: 16px 0 4px; }
-  .icon-item { display: flex; flex-direction: column; align-items: center; gap: 10px; }
-  .icon-box { display: grid; place-items: center; }
-  .icon-cap { font-size: 11px; color: var(--ink-3); }
-
-  /* 09 Social Card Preview */
-  .social-prev {
-    border-radius: 14px;
-    border: 1px solid var(--hair-strong);
-    padding: 40px 44px;
+  /* 06 Social & Outro export */
+  #social {
+    width: 1200px;
+    height: 630px;
     background:
-      radial-gradient(ellipse 46% 90% at 88% 50%, rgba(37,99,235,0.28), transparent 65%),
-      radial-gradient(ellipse 35% 70% at 96% 88%, rgba(16,185,129,0.20), transparent 65%),
-      #0C0C0E;
-    display: grid;
-    grid-template-columns: 1.15fr 1fr;
-    gap: 32px;
-    align-items: center;
+      radial-gradient(ellipse 680px 120px at 50% 96%, rgba(74,222,128,0.16), transparent 100%),
+      #090B0A;
+    padding: 72px 84px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
   }
+  #social h1 {
+    font-size: 86px;
+    font-weight: 600;
+    letter-spacing: -0.042em;
+    line-height: 1.02;
+    margin-top: 28px;
+  }
+  #social h1 span { color: var(--mint); }
+  #social .sub { font-size: 24px; color: var(--ink-2); letter-spacing: -0.015em; }
+  #social .foot { display: flex; justify-content: space-between; align-items: center; padding-top: 24px; border-top: 1px solid var(--hair); font-size: 18px; color: var(--ink-2); }
 
-  /* 10 Voice */
-  .voice-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 16px; }
-  .v-box { background: var(--bg); border: 1px solid var(--hair); border-radius: 12px; padding: 20px 22px; font-size: 13.5px; line-height: 1.65; color: var(--ink-2); }
-  .v-box h4 { font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase; margin-bottom: 10px; }
-  .v-do h4 { color: var(--emerald); }
-  .v-dont h4 { color: #EF4444; }
-  .foot-line { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--ink-3); padding: 8px 4px 0; }
+  #icon-export {
+    width: 512px;
+    height: 512px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+  }
 </style>
 </head>
 <body>
 
-  <!-- 01 COVER -->
+<div id="board">
+  <!-- 01 Master -->
   <section class="sec cover">
-    <div class="cover-top">
-      <div class="lockup">
-        <img src="../../assets/brand/mark.svg" width="38" height="38" alt="t0">
-        <span>Terminal Zero</span>
-      </div>
-      <span class="mono" style="font-size:12px;color:var(--ink-3);letter-spacing:0.1em">BRAND IDENTITY · V0.2.0</span>
-    </div>
-    <div class="cover-hero">t<span class="zero">0</span></div>
-    <div class="cover-sub">The zero-harness Rust control plane for the terminal you already use.</div>
-    <div class="cover-foot">
-      <div class="chip-row mono">
-        <span class="chip">WezTerm · Kitty · WT · tmux</span>
-        <span class="chip">Zero Electron</span>
-        <span class="chip">Zero Mini-Tmux</span>
-        <span class="chip">Tailscale Direct</span>
-      </div>
-      <div class="mono" style="font-size:13px;color:var(--ink-2);text-align:right">github.com/STiFLeR7/t0 · MIT</div>
-    </div>
+    <div class="kicker" style="width:100%;margin-bottom:48px;"><span>01 · Master Identity</span><span>t0 · Obsidian &amp; Phosphor Mint</span></div>
+    <svg width="168" height="168" viewBox="0 0 512 512" fill="none">
+      <defs>
+        <linearGradient id="rim1" x1="96" y1="16" x2="386" y2="496" gradientUnits="userSpaceOnUse">
+          <stop stop-color="#4ADE80" stop-opacity=".35"/>
+          <stop offset=".32" stop-color="#FFFFFF" stop-opacity=".16"/>
+          <stop offset="1" stop-color="#FFFFFF" stop-opacity=".08"/>
+        </linearGradient>
+      </defs>
+      <path d="M256 16C374 16 433 16 466 49C496 79 496 138 496 256C496 374 496 433 463 466C433 496 374 496 256 496C138 496 79 496 46 463C16 433 16 374 16 256C16 138 16 79 49 46C79 16 138 16 256 16Z" fill="#121614" stroke="url(#rim1)" stroke-width="2"/>
+      <path d="M122 100H164V166H222V206H164V326Q164 350 188 350H222V390H184Q122 390 122 328V206H84V166H122Z" fill="#FFFFFF"/>
+      <path fill="#FFFFFF" fill-rule="evenodd" d="M320 134H360Q428 134 428 202V322Q428 390 360 390H320Q252 390 252 322V202Q252 134 320 134ZM320 174H360Q388 174 388 202V322Q388 350 360 350H320Q292 350 292 322V202Q292 174 320 174Z"/>
+      <circle cx="340" cy="262" r="12" fill="#4ADE80"/>
+    </svg>
+    <h1>Your terminal. <span>Zero harness.</span></h1>
+    <p><strong>Terminal Zero</strong> · <strong>Harness Zero</strong> · <strong>Electron Zero</strong></p>
   </section>
 
-  <!-- 02 LOGOMARK -->
+  <!-- 02 Construction -->
   <section class="sec">
-    <div class="sec-num"><span>02 · Logomark</span><span class="mono">512 × 512</span></div>
-    <div class="split-2">
-      <div>
-        <div class="h2">One stem. One zero.<br>Zero extra layers.</div>
-        <p class="lead">The <strong style="color:var(--ink)">t</strong> crossbar aligns directly to the stadium <strong style="color:var(--ink)">0</strong> cap height and locks to a shared baseline. Inside the zero sits a single emerald dot — representing a live, unmodified agent pane running inside your own terminal emulator.</p>
-      </div>
-      <div class="mark-stage">
-        <img src="../../assets/brand/mark.svg" width="184" height="184" alt="t0 mark">
-      </div>
-    </div>
-  </section>
-
-  <!-- 03 CONSTRUCTION -->
-  <section class="sec">
-    <div class="sec-num"><span>03 · Construction</span><span class="mono">Grid · Stroke · Clear Space</span></div>
-    <div class="split-2">
-      <div class="grid-stage">
-        <svg viewBox="0 0 512 512" width="220" height="220" fill="none">
-          <rect x="20" y="20" width="472" height="472" rx="112" stroke="rgba(255,255,255,0.22)" stroke-dasharray="6 6" stroke-width="2"/>
-          <line x1="74" y1="160" x2="438" y2="160" stroke="#0EA5E9" stroke-opacity="0.55" stroke-dasharray="4 4" stroke-width="1.5"/>
-          <line x1="74" y1="420" x2="438" y2="420" stroke="#0EA5E9" stroke-opacity="0.55" stroke-dasharray="4 4" stroke-width="1.5"/>
-          <rect x="116" y="88" width="56" height="332" rx="28" stroke="#F4F4F5" stroke-width="2"/>
-          <rect x="74" y="160" width="140" height="52" rx="26" stroke="#F4F4F5" stroke-width="2"/>
-          <rect x="276" y="186" width="136" height="208" rx="68" stroke="#3B82F6" stroke-width="52" stroke-opacity="0.35"/>
-          <rect x="276" y="186" width="136" height="208" rx="68" stroke="#3B82F6" stroke-width="2"/>
-          <circle cx="344" cy="290" r="20" stroke="#10B981" stroke-width="2.5"/>
+    <div class="kicker"><span>02 · Construction &amp; Optical Sizes</span><span>512 Grid</span></div>
+    <div class="grid-2">
+      <div class="blueprint">
+        <svg width="240" height="240" viewBox="0 0 512 512" fill="none">
+          <path d="M256 16C374 16 433 16 466 49C496 79 496 138 496 256C496 374 496 433 463 466C433 496 374 496 256 496C138 496 79 496 46 463C16 433 16 374 16 256C16 138 16 79 49 46C79 16 138 16 256 16Z" stroke="#4ADE80" stroke-opacity=".45" stroke-width="2"/>
+          <path d="M122 100H164V166H222V206H164V326Q164 350 188 350H222V390H184Q122 390 122 328V206H84V166H122Z" stroke="#FFFFFF" stroke-width="2"/>
+          <path stroke="#FFFFFF" stroke-width="2" d="M320 134H360Q428 134 428 202V322Q428 390 360 390H320Q252 390 252 322V202Q252 134 320 134ZM320 174H360Q388 174 388 202V322Q388 350 360 350H320Q292 350 292 322V202Q292 174 320 174Z"/>
+          <circle cx="340" cy="262" r="12" fill="#4ADE80"/>
         </svg>
-        <span class="grid-cap mono">stem = 56u · bar = 52u · clear space ≥ 56u</span>
       </div>
       <div>
-        <div class="h2">A 512 grid, one stroke weight.</div>
-        <p class="lead">Optical balance at 16 px favicon scale and crisp presence at 1024 px app icon scale. Never recolor the dot to neon hues, never stretch the stadium ring, and keep at least one stem-width (`56/512`) of clear space around the lockup.</p>
-        <div class="mono" style="margin-top:16px;font-size:12px;color:var(--ink-3);line-height:1.8">
-          tile: 472×472 · rx: 112 · padding: 20<br>
-          min mark: 16 px · min lockup: 84 px wide
+        <div class="h2">Architectural geometry. One signal dot.</div>
+        <p class="body">Flat cap, square crossbar, straight zero walls inside a continuous-corner obsidian squircle. No gradient fills inside glyphs.</p>
+        <div class="specs mono">
+          <div><span>ViewBox</span><b>512 × 512</b></div>
+          <div><span>Tile fill</span><b>#121614</b></div>
+          <div><span>t stem / bar</span><b>42 / 40 u</b></div>
+          <div><span>0 wall</span><b>40 u</b></div>
+          <div><span>Cursor dot</span><b>r = 12 u</b></div>
+          <div><span>Rim sheen</span><b>#4ADE80 · 28%</b></div>
         </div>
       </div>
     </div>
+    <div class="size-ladder mono">
+      <div class="sz"><img src="/mark.svg" width="96" height="96" alt=""><span>96px</span></div>
+      <div class="sz"><img src="/mark.svg" width="64" height="64" alt=""><span>64px</span></div>
+      <div class="sz"><img src="/mark.svg" width="48" height="48" alt=""><span>48px</span></div>
+      <div class="sz"><img src="/mark.svg" width="32" height="32" alt=""><span>32px</span></div>
+      <div class="sz"><img src="/mark.svg" width="24" height="24" alt=""><span>24px</span></div>
+      <div class="sz"><img src="/mark.svg" width="16" height="16" alt=""><span>16px</span></div>
+    </div>
   </section>
 
-  <!-- 04 LOGO VERSIONS -->
-  <section class="sec">
-    <div class="sec-num"><span>04 · Logo Versions</span><span class="mono">6 Approved Treatments</span></div>
-    <div class="ver-grid">
-      <div class="ver-card v-dark">
-        <div class="lockup"><img src="../../assets/brand/mark.svg" width="44" height="44"><span style="font-size:20px;font-weight:600;letter-spacing:-0.025em">Terminal Zero</span></div>
-        <span class="ver-lbl mono">Primary · Dark</span>
+  <!-- 03 Polarity -->
+  <section class="sec-light">
+    <div class="kicker"><span>03 · Polarity Contrast</span><span>Dark &amp; Pure White Cut-in</span></div>
+    <div class="pol-grid">
+      <div class="pol-box pol-dark">
+        <img src="/mark-white.svg" width="96" height="96" alt="">
+        <span class="pol-label" style="color:#8B9590;">#090B0A · mark-white.svg</span>
       </div>
-      <div class="ver-card v-light">
-        <div class="lockup"><img src="../../assets/brand/mark-mono.svg" width="44" height="44"><span style="font-size:20px;font-weight:600;letter-spacing:-0.025em">Terminal Zero</span></div>
-        <span class="ver-lbl mono">Mono · Light</span>
-      </div>
-      <div class="ver-card v-cobalt">
-        <div class="lockup"><img src="../../assets/brand/mark-white.svg" width="44" height="44"><span style="font-size:20px;font-weight:600;letter-spacing:-0.025em">Terminal Zero</span></div>
-        <span class="ver-lbl mono">White · Cobalt</span>
-      </div>
-      <div class="ver-card v-dark" style="flex-direction:column;gap:8px">
-        <img src="../../assets/brand/mark.svg" width="48" height="48">
-        <span style="font-size:15px;font-weight:600;letter-spacing:-0.02em">Terminal Zero</span>
-        <span class="ver-lbl mono">Stacked</span>
-      </div>
-      <div class="ver-card v-light">
-        <img src="../../assets/brand/mark-mono.svg" width="60" height="60">
-        <span class="ver-lbl mono">Mark Only · Light</span>
-      </div>
-      <div class="ver-card v-emerald">
-        <img src="../../assets/brand/mark-mono.svg" width="60" height="60">
-        <span class="ver-lbl mono">Mark Only · Emerald</span>
+      <div class="pol-box pol-white">
+        <img src="/mark-mono.svg" width="96" height="96" alt="">
+        <span class="pol-label" style="color:#536159;">#FFFFFF · mark-mono.svg</span>
       </div>
     </div>
   </section>
 
-  <!-- 05 COLOR SYSTEM -->
+  <!-- 04 Color & Type -->
   <section class="sec">
-    <div class="sec-num"><span>05 · Colour System</span><span class="mono">Matte Graphite · Signal Accents Only</span></div>
-    <div class="swatch-grid">
-      <div class="sw"><div class="sw-chip" style="background:#0C0C0E;border-bottom:1px solid var(--hair)"></div><div class="sw-meta"><div class="sw-name">Graphite Canvas</div><div class="sw-hex mono">#0C0C0E · 12 12 14</div></div></div>
-      <div class="sw"><div class="sw-chip" style="background:#141417;border-bottom:1px solid var(--hair)"></div><div class="sw-meta"><div class="sw-name">Surface</div><div class="sw-hex mono">#141417 · 20 20 23</div></div></div>
-      <div class="sw"><div class="sw-chip" style="background:#F4F4F5"></div><div class="sw-meta"><div class="sw-name">Paper Ink</div><div class="sw-hex mono">#F4F4F5 · 244 244 245</div></div></div>
-      <div class="sw"><div class="sw-chip" style="background:linear-gradient(135deg,#2563EB,#10B981)"></div><div class="sw-meta"><div class="sw-name">Signal Spectrum</div><div class="sw-hex mono">#2563EB → #10B981</div></div></div>
+    <div class="kicker"><span>04 · Color &amp; Typography</span><span>Single Accent · Tabular Mono</span></div>
+    <div class="swatches mono">
+      <div class="sw"><div class="sw-top" style="background:#090B0A;border-bottom:1px solid var(--hair);"></div><div class="sw-bot">Canvas<div>#090B0A</div></div></div>
+      <div class="sw"><div class="sw-top" style="background:#121614;border-bottom:1px solid var(--hair);"></div><div class="sw-bot">Surface<div>#121614</div></div></div>
+      <div class="sw"><div class="sw-top" style="background:#FFFFFF;"></div><div class="sw-bot">Ink / Light<div>#FFFFFF</div></div></div>
+      <div class="sw"><div class="sw-top" style="background:#4ADE80;"></div><div class="sw-bot">Phosphor Mint<div>#4ADE80</div></div></div>
+      <div class="sw"><div class="sw-top" style="background:#F87171;"></div><div class="sw-bot">Coral (Error)<div>#F87171</div></div></div>
     </div>
-    <div class="prop-bar">
-      <div style="width:52%;background:#0C0C0E;border:1px solid var(--hair)"></div>
-      <div style="width:28%;background:#1D1D22"></div>
-      <div style="width:12%;background:#F4F4F5"></div>
-      <div style="width:5%;background:#2563EB"></div>
-      <div style="width:3%;background:#10B981"></div>
-    </div>
-    <div class="prop-leg mono"><span>Canvas 52%</span><span>Surface 28%</span><span>Ink 12%</span><span>Cobalt 5%</span><span>Signals 3%</span></div>
-  </section>
-
-  <!-- 06 TYPOGRAPHY -->
-  <section class="sec">
-    <div class="sec-num"><span>06 · Typography</span><span class="mono">Inter + JetBrains Mono</span></div>
     <div class="type-grid">
       <div>
-        <div class="mono" style="font-size:11px;color:var(--ink-3)">DISPLAY &amp; UI · INTER</div>
-        <div class="type-spec">Aa Ee 01</div>
-        <p style="font-size:14px;color:var(--ink-2)">Regular 400 · Medium 500 · Semibold 600 · Bold 700</p>
-        <div class="type-row" style="margin-top:20px">
-          <div class="lbl mono">CODE &amp; TELEMETRY · JETBRAINS MONO</div>
-          <div class="mono" style="font-size:26px;font-weight:500;letter-spacing:-0.02em">t0 orch spawn --worktree</div>
-          <div class="mono" style="font-size:13px;color:var(--ink-3);margin-top:6px">0123456789 · 100.64.0.10:7420 · 71.4% · tabular-nums</div>
-        </div>
+        <div class="type-big">Inter <span>600.</span></div>
+        <p class="body" style="margin-top:10px;margin-bottom:0;">Weights 500 and 600, display tracking −0.035em. Two-tone contrast carries hierarchy without pill clutter.</p>
       </div>
       <div>
-        <div class="type-row" style="border-top:none;padding-top:0">
-          <div class="lbl mono">H1 · 38 PX / -3.5%</div>
-          <div style="font-size:32px;font-weight:600;letter-spacing:-0.035em;line-height:1.1">Keep your terminal.<br>Keep your CLIs.</div>
-        </div>
-        <div class="type-row">
-          <div class="lbl mono">BODY · 15 PX / 1.6</div>
-          <div style="font-size:15px;color:var(--ink-2);line-height:1.6">WezTerm, Kitty, Windows Terminal, and tmux own every PTY natively. t0 adds status, quotas, orchestration, and Tailscale mobile control without wrapping a single agent.</div>
-        </div>
+        <div class="mono" style="font-size:12px;color:var(--ink-2);text-transform:uppercase;letter-spacing:0.08em;">JetBrains Mono · Tabular</div>
+        <div class="mono-sample mono">t0 init · #14 · 84%</div>
+        <p class="body" style="margin-top:10px;margin-bottom:0;">Reserved for CLI commands, pane IDs, terminal output, and numeric alignment.</p>
       </div>
     </div>
   </section>
 
-  <!-- 07 INTERFACE ELEMENTS -->
+  <!-- 05 Components -->
   <section class="sec">
-    <div class="sec-num"><span>07 · Interface Elements</span><span class="mono">Hairline Controls &amp; Signals</span></div>
-    <div class="ui-grid">
-      <div class="pill-stack">
-        <div class="ipill"><div class="ipill-l"><span class="ipill-k mono">Init</span><span class="ipill-v mono">t0 init</span></div><span class="ipill-go">↗</span></div>
-        <div class="ipill"><div class="ipill-l"><span class="ipill-k mono">Sidebar</span><span class="ipill-v mono">t0 ui</span></div><span class="ipill-go">↗</span></div>
-        <div class="ipill"><div class="ipill-l"><span class="ipill-k mono">Mobile</span><span class="ipill-v mono">t0 daemon &amp;&amp; t0 pair</span></div><span class="ipill-go">↗</span></div>
+    <div class="kicker"><span>05 · Product Components</span><span>Obsidian · Mint · White Action</span></div>
+    <div class="comp-grid">
+      <div class="comp-card">
+        <div class="mono" style="font-size:12px;color:var(--ink-2);margin-bottom:14px;">SIDEBAR FOCUS</div>
+        <div class="sb-item active"><span>claude-work</span><span class="mono" style="color:var(--mint);">APPR</span></div>
+        <div class="sb-item"><span>codex-plus</span><span class="mono">WORK</span></div>
+        <div class="sb-item"><span>pwsh</span><span class="mono">IDLE</span></div>
       </div>
-      <div>
-        <div class="state-row mono">
-          <span class="st st-w">WORK</span>
-          <span class="st st-a">APPR</span>
-          <span class="st st-q">ASK</span>
-          <span class="st st-i">IDLE</span>
-          <span class="chip mono" style="padding:3px 10px">v0.2.0</span>
+      <div class="comp-card">
+        <div class="mono" style="font-size:12px;color:var(--ink-2);margin-bottom:14px;">QUOTA GUARDRAILS</div>
+        <div class="bar-wrap">
+          <div class="bar-top"><span>codex-plus</span><span class="mono" style="color:var(--mint);">74%</span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:74%;background:#4ADE80;"></div></div>
         </div>
-        <div class="term-mini mono">
-          <div style="color:#63636E"># report-only hook (PreToolUse -> empty stdout)</div>
-          <div><span style="color:#10B981">✓</span> pane #18 codex-plus · <span style="color:#EAB308">WAIT_APPROVAL</span></div>
-          <div><span style="color:#0EA5E9">●</span> pushed directly to Tailscale PWA (100.64.0.10)</div>
+        <div class="bar-wrap">
+          <div class="bar-top"><span>claude-work</span><span class="mono">84% WARN</span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:84%;background:#FFFFFF;"></div></div>
+        </div>
+        <div class="bar-wrap" style="margin-bottom:0;">
+          <div class="bar-top"><span>codex-personal</span><span class="mono" style="color:var(--coral);">96% PAUSE</span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:96%;background:#F87171;"></div></div>
         </div>
       </div>
-    </div>
-  </section>
-
-  <!-- 08 APP ICON & FAVICON -->
-  <section class="sec">
-    <div class="sec-num"><span>08 · App Icon &amp; Favicon</span><span class="mono">1024 → 16 PX Scale Ladder</span></div>
-    <div class="icon-row">
-      <div class="icon-item">
-        <div class="icon-box" style="width:120px;height:120px;border-radius:30px;background:#F4F4F5"><img src="../../assets/brand/mark-mono.svg" width="90" height="90"></div>
-        <span class="icon-cap mono">Light · 1024</span>
-      </div>
-      <div class="icon-item">
-        <div class="icon-box" style="width:120px;height:120px"><img src="../../assets/brand/mark.svg" width="120" height="120"></div>
-        <span class="icon-cap mono">Night · 1024</span>
-      </div>
-      <div class="icon-item">
-        <div class="icon-box" style="width:76px;height:76px"><img src="../../assets/brand/mark.svg" width="76" height="76"></div>
-        <span class="icon-cap mono">76 px</span>
-      </div>
-      <div class="icon-item">
-        <div class="icon-box" style="width:48px;height:48px"><img src="../../assets/brand/mark.svg" width="48" height="48"></div>
-        <span class="icon-cap mono">48 px</span>
-      </div>
-      <div class="icon-item">
-        <div class="icon-box" style="width:32px;height:32px"><img src="../../assets/brand/mark.svg" width="32" height="32"></div>
-        <span class="icon-cap mono">32 px</span>
-      </div>
-      <div class="icon-item">
-        <div class="icon-box" style="width:16px;height:16px"><img src="../../assets/brand/mark.svg" width="16" height="16"></div>
-        <span class="icon-cap mono">16 px</span>
+      <div class="comp-card" style="background:#FFFFFF;color:#090B0A;border-color:rgba(9,11,10,0.08);">
+        <div class="mono" style="font-size:12px;color:#536159;margin-bottom:8px;">WHITE CUT-IN</div>
+        <div style="font-size:24px;font-weight:600;letter-spacing:-0.03em;">Approve anywhere.</div>
+        <div class="appr-btn">Approve</div>
       </div>
     </div>
   </section>
 
-  <!-- 09 IN USE · SOCIAL CARD -->
-  <section class="sec">
-    <div class="sec-num"><span>09 · In Use · Social Card</span><span class="mono">1200 × 630 Preview</span></div>
-    <div class="social-prev">
-      <div>
-        <div class="lockup" style="margin-bottom:18px"><img src="../../assets/brand/mark.svg" width="34" height="34"><span>Terminal Zero</span></div>
-        <div style="font-size:38px;font-weight:700;letter-spacing:-0.04em;line-height:1.06;margin-bottom:12px">Your terminal.<br><span style="color:#10B981">Zero harness.</span></div>
-        <div style="font-size:15px;color:var(--ink-2)">Rust control plane for Claude Code, Codex &amp; Agy panes with Tailscale mobile approvals.</div>
-      </div>
-      <div class="term-mini mono" style="font-size:12px;background:rgba(12,12,14,0.88)">
-        <div style="color:#63636E">t0 · WezTerm · 7 profiles</div>
-        <div><span style="color:#10B981">●</span> coord   claude-work  WORK</div>
-        <div><span style="color:#EAB308">◐</span> kc066   codex-plus   APPR</div>
-        <div><span style="color:#0EA5E9">◐</span> kc067   codex-pers   ASK</div>
-        <div style="border-top:1px solid var(--hair);margin-top:8px;padding-top:8px;color:#A1A1AA">100.64.0.10:7420 · WireGuard direct</div>
-      </div>
+  <!-- 06 Final Lockup -->
+  <section class="sec-light" style="display:flex;align-items:center;justify-content:space-between;padding:40px 52px;">
+    <div style="display:flex;align-items:center;gap:20px;">
+      <img src="/mark-mono.svg" width="56" height="56" alt="">
+      <div class="mono" style="font-size:26px;font-weight:500;">t0 init</div>
     </div>
+    <div style="font-size:20px;color:#536159;">github.com/STiFLeR7/t0</div>
   </section>
+</div>
 
-  <!-- 10 VOICE -->
-  <section class="sec">
-    <div class="sec-num"><span>10 · Voice</span><span class="mono">Direct, Calm, Verifiable</span></div>
-    <div class="h2">Claim only what the binary does.</div>
-    <div class="voice-grid">
-      <div class="v-box v-do">
-        <h4>Do</h4>
-        <p>“Your terminal emulator owns every PTY. t0 reads native JSONL logs and receives optional report-only hooks.”</p>
-        <p style="margin-top:10px">“Zero Electron, zero mini-tmux, zero cloud relay.”</p>
-      </div>
-      <div class="v-box v-dont">
-        <h4>Don't</h4>
-        <p>“Supercharge your 10× autonomous AI workforce.”</p>
-        <p style="margin-top:10px">Invented latency benchmarks, fake star counts, neon hype copy, or emojis in UI chrome.</p>
-      </div>
-    </div>
-  </section>
-
-  <div class="foot-line mono">
-    <span>t0 · Terminal Zero · Brand Kit v0.2.0</span>
-    <span>github.com/STiFLeR7/t0 · MIT License</span>
+<!-- Offscreen standalone exports -->
+<div id="social">
+  <div>
+    <img src="/mark.svg" width="76" height="76" alt="">
+    <h1>Your terminal.<br><span>Zero harness.</span></h1>
   </div>
+  <div>
+    <div class="sub" style="margin-bottom:24px;">Terminal Zero · Harness Zero · Electron Zero</div>
+    <div class="foot mono">
+      <span>WezTerm · Kitty · tmux · Windows Terminal</span>
+      <span style="color:#FFFFFF;">github.com/STiFLeR7/t0</span>
+    </div>
+  </div>
+</div>
 
+<div id="icon-export">
+  <img src="/mark.svg" width="512" height="512" alt="">
+</div>
+
+<script>
+window.verifyFonts = async function() {
+  const checks = [
+    ['500 20px "T0 Inter"', 'Terminal Zero'],
+    ['600 76px "T0 Inter"', 'Zero harness.'],
+    ['500 24px "T0 Mono"', 't0 init #14 84%'],
+  ];
+  for (const [desc, sample] of checks) {
+    const faces = await document.fonts.load(desc, sample);
+    if (!faces.length || faces.some(f => f.status !== 'loaded')) {
+      throw new Error('Font failed to load: ' + desc);
+    }
+  }
+  await document.fonts.ready;
+  return Array.from(document.fonts).map(f => f.family + ':' + f.weight + ':' + f.status);
+};
+</script>
 </body>
 </html>

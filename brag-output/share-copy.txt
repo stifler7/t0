@@ -1,3 +1,3 @@
-Terminal Zero (`t0`) v0.2.0 is open source: a single native Rust control plane for WezTerm, Kitty, Windows Terminal, and tmux. Keep unmodified Claude Code, Codex, and Antigravity CLIs, and get multi-profile usage quotas, SQLite DAG orchestration, report-only hooks, and Tailscale-direct mobile approvals without Electron or a PTY wrapper.
+t0 (Terminal Zero, Harness Zero, Electron Zero) launches and monitors Claude Code, Codex, and Antigravity inside WezTerm, Kitty, tmux, and Windows Terminal. One native Rust binary with profile switching, usage limits, SQLite task coordination, and direct Tailscale mobile approvals.
 
 https://github.com/STiFLeR7/t0

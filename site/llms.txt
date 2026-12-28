@@ -1,23 +1,13 @@
-# Terminal Zero (t0)
+# t0
 
-> Terminal Zero (`t0`) is an open-source, zero-harness Rust control plane (~2–10 MB native binary, MIT License) for running and orchestrating unmodified terminal AI coding agents (`claude`, `codex`, `agy`) inside WezTerm, Kitty, tmux, or Windows Terminal with multi-profile quota guardrails, read-only JSONL Chat Lens, SQLite WAL task orchestration, persistent heartbeat bots, and direct Tailscale mobile control.
+> Terminal Zero, Harness Zero, Electron Zero. Rust control plane for running Claude Code, Codex, and Antigravity in WezTerm, Kitty, tmux, and Windows Terminal.
 
-Core invariants:
-- **Zero Electron**: Single native Rust binary (~2–10 MB); zero Chromium, zero Node.js runtime; Mobile PWA embedded via `rust-embed`.
-- **Zero Harness**: Unmodified `claude`, `codex`, and `agy` CLIs; no SDK/ACP wrapping, no prompt injection.
-- **Zero Mini-Tmux**: Your host terminal owns every PTY natively.
-- **Zero Cloud Relay**: Strictly `127.0.0.1` + Tailscale WireGuard (`100.64.0.0/10`).
+## Documentation
 
-## Primary Pages
-
-- [Terminal Zero Homepage](https://stifler7.github.io/t0/): Overview, invariants, terminal adapters, competitive comparison matrix, quick start, and FAQ.
-- [GitHub Repository & README](https://github.com/STiFLeR7/t0): Source code, release binaries (Windows x64, Linux x64, macOS arm64), and installation instructions.
-
-## Technical Documentation
-
-- [Architecture & SQLite WAL Design](https://github.com/STiFLeR7/t0/blob/main/docs/architecture.md): Process boundaries, terminal adapter trait, SQLite WAL DAG schema, incremental JSONL scanners, and heartbeat bots.
-- [Competitive Comparison](https://github.com/STiFLeR7/t0/blob/main/docs/comparison.md): Honest comparison against Orca, Paperclip, T3 Code, Traycer, Paneflow, Herdr, and Agent-Deck.
-- [Report-Only Hooks Specification](https://github.com/STiFLeR7/t0/blob/main/docs/hooks.md): Opt-in `t0 hooks install` / `uninstall`, `.t0.bak` backups, and empty `stdout` on `PreToolUse`.
-- [Tailscale Mobile PWA & iOS Web Push](https://github.com/STiFLeR7/t0/blob/main/docs/tailscale-mobile.md): Direct Tailscale setup, `tailscale serve` HTTPS for iOS Web Push, QR pairing (`t0 pair`), and threat model.
-- [Security Model & Threat Boundaries](https://github.com/STiFLeR7/t0/blob/main/docs/security.md): Bind-address guard, loopback-only `/internal/hook`, constant-time bearer auth, WebSocket Origin check, and default-deny Telegram allowlist.
-- [Full LLM Documentation Bundle](https://github.com/STiFLeR7/t0/blob/main/docs/llms-full.txt): Complete self-contained technical and comparative context.
+- [README](https://github.com/STiFLeR7/t0/blob/master/README.md)
+- [Architecture](https://github.com/STiFLeR7/t0/blob/master/docs/architecture.md)
+- [When to use t0](https://github.com/STiFLeR7/t0/blob/master/docs/comparison.md)
+- [Hooks](https://github.com/STiFLeR7/t0/blob/master/docs/hooks.md)
+- [Mobile access over Tailscale](https://github.com/STiFLeR7/t0/blob/master/docs/tailscale-mobile.md)
+- [Security](https://github.com/STiFLeR7/t0/blob/master/docs/security.md)
+- [Full reference](https://github.com/STiFLeR7/t0/blob/master/docs/llms-full.txt)
