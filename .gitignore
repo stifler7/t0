@@ -3,3 +3,10 @@ Cargo.lock
 *.bak
 .DS_Store
 Thumbs.db
+brag-output/brag.mp4
+brag-output/brag.jpg
+brag-output/work/frames/
+brag-output/work/stills/
+brag-output/work/*.wav
+brag-output/work/*.mp4
+brag-output/brand/_*.png

@@ -85,16 +85,10 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HooksConfig {
     #[serde(default)]
     pub enabled: bool,
-}
-
-impl Default for HooksConfig {
-    fn default() -> Self {
-        Self { enabled: false }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,14 +136,12 @@ impl T0Config {
     }
 
     pub fn load_or_discover(path: Option<&Path>) -> Result<(Self, PathBuf)> {
-        let p = path
-            .map(PathBuf::from)
-            .unwrap_or_else(Self::default_path);
+        let p = path.map(PathBuf::from).unwrap_or_else(Self::default_path);
         if p.exists() {
             let text = fs::read_to_string(&p)
                 .with_context(|| format!("reading config {}", p.display()))?;
-            let cfg: Self = toml::from_str(&text)
-                .with_context(|| format!("parsing TOML {}", p.display()))?;
+            let cfg: Self =
+                toml::from_str(&text).with_context(|| format!("parsing TOML {}", p.display()))?;
             return Ok((cfg, p));
         }
         Ok((Self::discover(), p))
@@ -211,11 +203,7 @@ impl T0Config {
             for dir_name in extras {
                 let suffix = dir_name.trim_start_matches(".codex_");
                 let cli_name = format!("codex-{suffix}");
-                codex_candidates.push((
-                    cli_name,
-                    format!("~/{dir_name}"),
-                    home.join(&dir_name),
-                ));
+                codex_candidates.push((cli_name, format!("~/{dir_name}"), home.join(&dir_name)));
             }
         }
         for (name, tilde_home, _) in codex_candidates {

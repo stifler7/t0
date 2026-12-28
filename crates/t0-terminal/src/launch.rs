@@ -20,9 +20,7 @@ pub fn work_panes_in_current_tab(backend: &dyn TerminalBackend, all: &[PaneInfo]
         .find(|p| p.pane_id == my_id)
         .map(|p| p.tab_id.as_str());
     all.iter()
-        .filter(|p| {
-            p.pane_id != my_id && my_tab.map(|t| p.tab_id.as_str() == t).unwrap_or(true)
-        })
+        .filter(|p| p.pane_id != my_id && my_tab.map(|t| p.tab_id.as_str() == t).unwrap_or(true))
         .cloned()
         .collect()
 }
@@ -44,7 +42,10 @@ pub fn launch_in_work_area(
     };
     let work_panes = work_panes_in_current_tab(backend, &all_panes);
 
-    if matches!(layout, ForceLayout::Tab | ForceLayout::UseMode(LaunchMode::Tab)) {
+    if matches!(
+        layout,
+        ForceLayout::Tab | ForceLayout::UseMode(LaunchMode::Tab)
+    ) {
         backend.spawn_tab(work_dir, spawn_args)?;
         return Ok(format!("Tab: {label}"));
     }
@@ -69,20 +70,22 @@ pub fn launch_in_work_area(
     }
 
     // Otherwise split cleanly inside the work area (never shrinking the left t0 sidebar).
-    let (target_id, dir, percent) = if let Some(largest) = work_panes
-        .iter()
-        .max_by_key(|p| p.cols * p.rows)
-    {
-        let dir = match layout {
-            ForceLayout::SplitRight => SplitDirection::Right,
-            ForceLayout::SplitDown => SplitDirection::Bottom,
-            _ if largest.cols >= 130 => SplitDirection::Right,
-            _ => SplitDirection::Bottom,
+    let (target_id, dir, percent) =
+        if let Some(largest) = work_panes.iter().max_by_key(|p| p.cols * p.rows) {
+            let dir = match layout {
+                ForceLayout::SplitRight => SplitDirection::Right,
+                ForceLayout::SplitDown => SplitDirection::Bottom,
+                _ if largest.cols >= 130 => SplitDirection::Right,
+                _ => SplitDirection::Bottom,
+            };
+            (Some(largest.pane_id.as_str()), dir, 50u8)
+        } else {
+            (
+                backend.self_pane_id().as_deref().map(|_| ""),
+                SplitDirection::Right,
+                82u8,
+            )
         };
-        (Some(largest.pane_id.as_str()), dir, 50u8)
-    } else {
-        (backend.self_pane_id().as_deref().map(|_| ""), SplitDirection::Right, 82u8)
-    };
 
     let own = backend.self_pane_id();
     let resolved_target = match target_id {
@@ -99,6 +102,23 @@ pub fn launch_in_work_area(
     }
 }
 
+fn escape_ps_single_quoted(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        // PowerShell accepts ASCII ' plus Unicode curly single quotes as string delimiters.
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(ch);
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn format_shell_command(
     label: &str,
     shell_command: &str,
@@ -107,9 +127,9 @@ fn format_shell_command(
 ) -> String {
     #[cfg(windows)]
     {
-        let safe_label = label.replace('\'', "''");
+        let safe_label = escape_ps_single_quoted(label);
         let prefix = if cd_first {
-            let safe_dir = work_dir.to_string_lossy().replace('\'', "''");
+            let safe_dir = escape_ps_single_quoted(&work_dir.to_string_lossy());
             format!("Set-Location -LiteralPath '{safe_dir}'; ")
         } else {
             String::new()
@@ -120,7 +140,12 @@ fn format_shell_command(
     {
         let _ = label;
         let prefix = if cd_first {
-            let safe_dir = work_dir.to_string_lossy().replace('\'', "'\\''");
+            let clean: String = work_dir
+                .to_string_lossy()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            let safe_dir = clean.replace('\'', "'\\''");
             format!("cd '{safe_dir}' && ")
         } else {
             String::new()

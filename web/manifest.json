@@ -1,0 +1,19 @@
+{
+  "name": "Terminal Zero (t0)",
+  "short_name": "t0",
+  "description": "Zero-harness control plane for terminal AI agents",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0c0c0e",
+  "theme_color": "#0c0c0e",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' rx='36' fill='%23141417'/%3E%3Crect x='1' y='1' width='190' height='190' rx='35' fill='none' stroke='rgba(255,255,255,0.12)' stroke-width='2'/%3E%3Ctext x='96' y='118' text-anchor='middle' font-family='ui-monospace,SFMono-Regular,Menlo,monospace' font-size='76' font-weight='600' fill='%23f4f4f5'%3Et0%3C/text%3E%3C/svg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

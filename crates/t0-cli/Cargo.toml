@@ -12,8 +12,15 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+chrono = "0.4"
 clap.workspace = true
 serde_json.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 t0-core = { path = "../t0-core" }
 t0-terminal = { path = "../t0-terminal" }
+t0-store = { path = "../t0-store" }
+t0-agents = { path = "../t0-agents" }
+t0-orch = { path = "../t0-orch" }
+t0-bots = { path = "../t0-bots" }
+t0-server = { path = "../t0-server" }
 t0-tui = { path = "../t0-tui" }

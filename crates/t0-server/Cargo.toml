@@ -1,0 +1,24 @@
+[package]
+name = "t0-server"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Authenticated HTTP/WebSocket control-plane server and embedded Mobile PWA for Terminal Zero (t0)"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+mime_guess = "2"
+qrcode = "0.14"
+rand = "0.8"
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+t0-core = { path = "../t0-core" }
+t0-terminal = { path = "../t0-terminal" }
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

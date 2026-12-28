@@ -9,4 +9,5 @@ anyhow.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
 t0-core = { path = "../t0-core" }
+t0-store = { path = "../t0-store" }
 t0-terminal = { path = "../t0-terminal" }

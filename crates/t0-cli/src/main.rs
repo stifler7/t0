@@ -1,8 +1,19 @@
-use anyhow::Result;
+mod daemon;
+
+use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use t0_agents::{
+    fetch_live_quotas, handle_hook_stdin, install_hooks, read_recent_transcript,
+    recommend_next_profile, scan_all_profiles, uninstall_hooks,
+};
+use t0_bots::{default_bots_dir, discover_bots, init_sample_bot};
 use t0_core::{T0Config, expand_tilde, tailscale_ip};
-use t0_terminal::{PaneKind, detect_backend};
+use t0_orch::{OrchEngine, SpawnWorkerRequest};
+use t0_server::{load_or_create_token, pairing_url, render_pairing_qr};
+use t0_store::Store;
+use t0_terminal::{PaneKind, SplitDirection, detect_backend};
 
 #[derive(Parser)]
 #[command(
@@ -23,42 +34,220 @@ struct Cli {
 enum Commands {
     /// Auto-discover host terminal, local profiles (.codex*, .claude*, agy), and write config.toml
     Init {
-        /// Overwrite an existing config.toml
         #[arg(long)]
         force: bool,
     },
     /// Launch the Ratatui sidebar inside your terminal
     Ui {
-        /// Initial working directory
         #[arg(long, short = 'd')]
         workdir: Option<PathBuf>,
+    },
+    /// Run the local + Tailscale HTTP/WebSocket daemon & embedded Mobile PWA
+    Daemon {
+        /// Bind target: `tailscale`, `127.0.0.1`, or an explicit Tailscale IP
+        #[arg(long)]
+        bind: Option<String>,
+        /// Port (default from config.toml: 7420)
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Print Mobile PWA Tailscale URL and terminal QR code
+    Pair {
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Report-only hook handler invoked by Claude / Codex / Agy native hooks (<25ms, zero stdout)
+    Hook {
+        /// Provider name: claude | codex | agy
+        provider: String,
+    },
+    /// Manage opt-in report-only hooks in native agent configs (with .t0.bak backups)
+    Hooks {
+        #[command(subcommand)]
+        action: HooksAction,
+    },
+    /// Multi-profile incremental JSONL token usage and live provider quotas
+    Usage {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        quotas: bool,
+    },
+    /// Read-only transcript lens for a profile's most recent session JSONL
+    Chat {
+        /// Profile name from config.toml (e.g. codex-plus, claude-work, agy)
+        profile: String,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// SQLite WAL multi-agent DAG orchestrator
+    Orch {
+        #[command(subcommand)]
+        action: OrchAction,
+    },
+    /// Persistent SOUL.md / MEMORY.md heartbeat bots
+    Bot {
+        #[command(subcommand)]
+        action: BotAction,
     },
     /// List panes discovered via the active terminal adapter
     Panes {
         #[arg(long)]
         json: bool,
     },
-    /// Compact status output (useful for WezTerm / Kitty tab bars)
+    /// Compact status output (for WezTerm / Kitty tab bars)
     Status {
         #[arg(long)]
         bar: bool,
     },
-    /// Print resolved config path and active terminal adapter
+    /// Print resolved config, adapter capabilities, and Tailscale status
     Info,
+}
+
+#[derive(Subcommand)]
+enum HooksAction {
+    Install,
+    Uninstall,
+}
+
+#[derive(Subcommand)]
+enum OrchAction {
+    RunCreate {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        objective: String,
+    },
+    Runs {
+        #[arg(long)]
+        json: bool,
+    },
+    TaskCreate {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        spec: String,
+        /// Comma-separated task dependency IDs
+        #[arg(long, default_value = "")]
+        deps: String,
+    },
+    Tasks {
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Spawn {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        worktree: bool,
+        #[arg(long, default_value_t = 1800)]
+        lease_secs: i64,
+    },
+    Ask {
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        question: String,
+        #[arg(long)]
+        options: Option<String>,
+    },
+    Reply {
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        id: i64,
+        #[arg(long)]
+        body: String,
+    },
+    Done {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        dispatch: String,
+        #[arg(long, default_value_t = true)]
+        ok: bool,
+        #[arg(long)]
+        summary: String,
+    },
+    GateCreate {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        question: String,
+        #[arg(long)]
+        options: String,
+    },
+    GateResolve {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        resolution: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum BotAction {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Init {
+        name: String,
+        #[arg(long, default_value = "codex")]
+        profile: String,
+    },
+}
+
+fn open_store(cfg: &T0Config) -> Result<Store> {
+    let db_path = expand_tilde(&cfg.general.db_path);
+    Store::open(&db_path)
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let cfg_override = cli.config.as_deref();
     match cli.command.unwrap_or(Commands::Ui { workdir: None }) {
-        Commands::Init { force } => cmd_init(cli.config.as_deref(), force),
-        Commands::Ui { workdir } => cmd_ui(cli.config.as_deref(), workdir),
-        Commands::Panes { json } => cmd_panes(cli.config.as_deref(), json),
-        Commands::Status { bar } => cmd_status(cli.config.as_deref(), bar),
-        Commands::Info => cmd_info(cli.config.as_deref()),
+        Commands::Init { force } => cmd_init(cfg_override, force),
+        Commands::Ui { workdir } => cmd_ui(cfg_override, workdir),
+        Commands::Daemon { bind, port } => cmd_daemon(cfg_override, bind, port),
+        Commands::Pair { port } => cmd_pair(cfg_override, port),
+        Commands::Hook { provider } => cmd_hook(cfg_override, &provider),
+        Commands::Hooks { action } => cmd_hooks(cfg_override, action),
+        Commands::Usage { json, quotas } => cmd_usage(cfg_override, json, quotas),
+        Commands::Chat {
+            profile,
+            limit,
+            json,
+        } => cmd_chat(cfg_override, &profile, limit, json),
+        Commands::Orch { action } => cmd_orch(cfg_override, action),
+        Commands::Bot { action } => cmd_bot(action),
+        Commands::Panes { json } => cmd_panes(cfg_override, json),
+        Commands::Status { bar } => cmd_status(cfg_override, bar),
+        Commands::Info => cmd_info(cfg_override),
     }
 }
 
-fn cmd_init(config_override: Option<&std::path::Path>, force: bool) -> Result<()> {
+fn cmd_init(config_override: Option<&Path>, force: bool) -> Result<()> {
     let path = config_override
         .map(PathBuf::from)
         .unwrap_or_else(T0Config::default_path);
@@ -69,9 +258,14 @@ fn cmd_init(config_override: Option<&std::path::Path>, force: bool) -> Result<()
     }
     let cfg = T0Config::discover();
     cfg.save(&path)?;
+    let _ = open_store(&cfg)?;
     let backend = detect_backend(&cfg.general.terminal);
-    println!("Initialized Terminal Zero (t0) config:");
+    println!("Initialized Terminal Zero (t0):");
     println!("  config   : {}", path.display());
+    println!(
+        "  database : {}",
+        expand_tilde(&cfg.general.db_path).display()
+    );
     println!("  terminal : {} (auto)", backend.name());
     println!(
         "  profiles : {} ({})",
@@ -83,22 +277,15 @@ fn cmd_init(config_override: Option<&std::path::Path>, force: bool) -> Result<()
             .join(", ")
     );
     println!(
-        "  shells   : {}",
-        cfg.shells
-            .iter()
-            .map(|s| format!("[{}] {}", s.key, s.name))
-            .collect::<Vec<_>>()
-            .join(", ")
+        "  tailscale: {}",
+        tailscale_ip()
+            .map(|ip| format!("{ip}:{}", cfg.server.port))
+            .unwrap_or_else(|| "not detected (localhost only)".into())
     );
-    if let Some(ip) = tailscale_ip() {
-        println!("  tailscale: {ip}:{}", cfg.server.port);
-    } else {
-        println!("  tailscale: not detected (localhost only)");
-    }
     Ok(())
 }
 
-fn cmd_ui(config_override: Option<&std::path::Path>, workdir: Option<PathBuf>) -> Result<()> {
+fn cmd_ui(config_override: Option<&Path>, workdir: Option<PathBuf>) -> Result<()> {
     let (cfg, _) = T0Config::load_or_discover(config_override)?;
     let backend = detect_backend(&cfg.general.terminal);
     let dir = workdir
@@ -108,7 +295,361 @@ fn cmd_ui(config_override: Option<&std::path::Path>, workdir: Option<PathBuf>) -
     Ok(())
 }
 
-fn cmd_panes(config_override: Option<&std::path::Path>, json: bool) -> Result<()> {
+fn cmd_daemon(
+    config_override: Option<&Path>,
+    bind: Option<String>,
+    port: Option<u16>,
+) -> Result<()> {
+    let (cfg, _) = T0Config::load_or_discover(config_override)?;
+    let store = Arc::new(open_store(&cfg)?);
+    let backend: Arc<dyn t0_terminal::TerminalBackend> =
+        Arc::from(detect_backend(&cfg.general.terminal));
+    daemon::run_daemon(cfg, backend, store, bind.as_deref(), port)
+}
+
+fn cmd_pair(config_override: Option<&Path>, port_override: Option<u16>) -> Result<()> {
+    let (cfg, _) = T0Config::load_or_discover(config_override)?;
+    let port = port_override.unwrap_or(cfg.server.port);
+    let host = tailscale_ip().unwrap_or_else(|| "127.0.0.1".into());
+    let ip: std::net::IpAddr = host
+        .parse()
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let addr = std::net::SocketAddr::new(ip, port);
+    let token = load_or_create_token(&daemon::token_path())?;
+    let url = pairing_url(addr, &token);
+    let qr = render_pairing_qr(&url)?;
+    println!("Scan on your phone (Tailscale connected):\n");
+    println!("{qr}");
+    println!("URL  : http://{host}:{port}/  (token embedded in QR)");
+    println!("Tip  : run `t0 daemon` so the server is listening.");
+    Ok(())
+}
+
+fn cmd_hook(config_override: Option<&Path>, provider: &str) -> Result<()> {
+    let port = T0Config::load_or_discover(config_override)
+        .map(|(c, _)| c.server.port)
+        .unwrap_or(7420);
+    let endpoint = format!("http://127.0.0.1:{port}/internal/hook");
+    // Hard invariant: never write stdout, never fail the calling CLI.
+    let _ = handle_hook_stdin(provider, &endpoint, 256 * 1024);
+    Ok(())
+}
+
+fn cmd_hooks(config_override: Option<&Path>, action: HooksAction) -> Result<()> {
+    let (cfg, _) = T0Config::load_or_discover(config_override)?;
+    match action {
+        HooksAction::Install => {
+            let exe = std::env::current_exe().context("resolving current t0 executable path")?;
+            let modified = install_hooks(&cfg, &exe)?;
+            println!("Installed report-only t0 hooks ({} files):", modified.len());
+            for f in modified {
+                println!("  {f}");
+            }
+        }
+        HooksAction::Uninstall => {
+            let modified = uninstall_hooks(&cfg)?;
+            println!("Removed t0-managed hooks ({} files):", modified.len());
+            for f in modified {
+                println!("  {f}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_usage(config_override: Option<&Path>, json_out: bool, include_quotas: bool) -> Result<()> {
+    let (cfg, _) = T0Config::load_or_discover(config_override)?;
+    let store = open_store(&cfg)?;
+    let summary = scan_all_profiles(&cfg, &store)?;
+    let daily = store.list_usage_daily(14)?;
+    let quotas = if include_quotas {
+        fetch_live_quotas(&cfg, &store)
+    } else {
+        Vec::new()
+    };
+
+    if json_out {
+        let recommended: serde_json::Map<String, serde_json::Value> = ["codex", "claude", "agy"]
+            .iter()
+            .filter_map(|prov| {
+                recommend_next_profile(prov, &cfg.profiles, &quotas)
+                    .map(|p| ((*prov).to_string(), serde_json::json!(p.name)))
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "summary": summary,
+                "daily": daily,
+                "quotas": quotas,
+                "recommended_profiles": recommended,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!(
+        "Scanned {} file(s) ({} new lines) | Total new tokens: in={} out={} cache_r={}",
+        summary.files_scanned,
+        summary.lines_processed,
+        summary.input_tokens,
+        summary.output_tokens,
+        summary.cache_read_tokens
+    );
+    if !daily.is_empty() {
+        println!("\n14-Day Daily Usage (SQLite WAL):");
+        for row in daily.iter().take(20) {
+            println!(
+                "  {}  {:<16} in={:<9} out={:<8} cache_r={}",
+                row.day, row.profile, row.input_tokens, row.output_tokens, row.cache_read_tokens
+            );
+        }
+    }
+    if !quotas.is_empty() {
+        println!("\nLive Quotas:");
+        for q in &quotas {
+            println!(
+                "  {:<16} {:<6} {:>5.1}%  [{:?}]  src={}",
+                q.profile, q.window_name, q.used_percent, q.guardrail, q.source
+            );
+        }
+        for prov in ["codex", "claude", "agy"] {
+            if let Some(rec) = recommend_next_profile(prov, &cfg.profiles, &quotas) {
+                println!("Recommended {prov} profile: {}", rec.name);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_chat(
+    config_override: Option<&Path>,
+    profile_name: &str,
+    limit: usize,
+    json_out: bool,
+) -> Result<()> {
+    let (cfg, _) = T0Config::load_or_discover(config_override)?;
+    let prof = cfg
+        .profiles
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(profile_name))
+        .ok_or_else(|| anyhow!("unknown profile '{profile_name}'"))?;
+    let home = prof
+        .home
+        .as_deref()
+        .map(expand_tilde)
+        .ok_or_else(|| anyhow!("profile '{profile_name}' has no configured home dir"))?;
+    let entries = read_recent_transcript(&home, &prof.provider, limit)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+        return Ok(());
+    }
+    if entries.is_empty() {
+        println!("No transcript entries found in {}", home.display());
+        return Ok(());
+    }
+    for e in entries {
+        match e {
+            t0_agents::TranscriptEntry::User { text } => println!("you > {text}"),
+            t0_agents::TranscriptEntry::Assistant { text } => println!("ai  > {text}"),
+            t0_agents::TranscriptEntry::ToolCall {
+                name, summary, ok, ..
+            } => {
+                let mark = if ok { "ok" } else { "err" };
+                println!("  [{mark}] {name}: {summary}");
+            }
+            t0_agents::TranscriptEntry::Question { text, options } => {
+                println!("  [?] {text} ({})", options.join(" | "));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_orch(config_override: Option<&Path>, action: OrchAction) -> Result<()> {
+    let (cfg, _) = T0Config::load_or_discover(config_override)?;
+    let store = open_store(&cfg)?;
+    let backend = detect_backend(&cfg.general.terminal);
+    let engine = OrchEngine::new(&store, backend.as_ref());
+
+    match action {
+        OrchAction::RunCreate {
+            id,
+            name,
+            objective,
+        } => {
+            let run = engine.create_run(&id, &name, &objective)?;
+            println!("{}", serde_json::to_string_pretty(&run)?);
+        }
+        OrchAction::Runs { json } => {
+            let runs = store.list_runs()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&runs)?);
+            } else {
+                for r in runs {
+                    println!("{:<12} {:<10} {} — {}", r.id, r.status, r.name, r.objective);
+                }
+            }
+        }
+        OrchAction::TaskCreate {
+            id,
+            run,
+            name,
+            spec,
+            deps,
+        } => {
+            let dep_vec: Vec<String> = deps
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            let task = engine.add_task(&id, &run, &name, &spec, &dep_vec)?;
+            println!("{}", serde_json::to_string_pretty(&task)?);
+        }
+        OrchAction::Tasks { run, json } => {
+            let tasks = store.list_tasks(&run)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&tasks)?);
+            } else {
+                for t in tasks {
+                    println!(
+                        "{:<12} {:<10} {:<18} deps={:?}",
+                        t.id, t.status, t.name, t.deps
+                    );
+                }
+            }
+        }
+        OrchAction::Spawn {
+            task,
+            profile,
+            repo,
+            worktree,
+            lease_secs,
+        } => {
+            let prof = cfg
+                .profiles
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(&profile))
+                .ok_or_else(|| anyhow!("unknown profile '{profile}'"))?
+                .clone();
+            let repo_root = repo
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let res = engine.spawn_worker(&SpawnWorkerRequest {
+                task_id: task,
+                profile: prof,
+                repo_root,
+                use_worktree: worktree,
+                lease_secs,
+                split_dir: Some(SplitDirection::Right),
+            })?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        OrchAction::Ask {
+            run,
+            task,
+            question,
+            options,
+        } => {
+            let opts = options.map(|o| {
+                o.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+            });
+            let id = engine.ask(&run, task.as_deref(), &question, opts.as_deref())?;
+            println!("{{\"message_id\":{id}}}");
+        }
+        OrchAction::Reply { run, id, body } => {
+            let msg_id = engine.reply(&run, None, id, &body)?;
+            println!("{{\"message_id\":{msg_id}}}");
+        }
+        OrchAction::Done {
+            task,
+            dispatch,
+            ok,
+            summary,
+        } => {
+            let promoted = engine.done(&task, &dispatch, ok, &summary)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "settled": task,
+                    "promoted": promoted
+                }))?
+            );
+        }
+        OrchAction::GateCreate {
+            id,
+            run,
+            task,
+            question,
+            options,
+        } => {
+            let opts: Vec<String> = options
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            let g = engine.gate_create(&id, &run, task.as_deref(), &question, &opts)?;
+            println!("{}", serde_json::to_string_pretty(&g)?);
+        }
+        OrchAction::GateResolve { id, resolution } => {
+            let g = engine.gate_resolve(&id, &resolution)?;
+            println!("{}", serde_json::to_string_pretty(&g)?);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_bot(action: BotAction) -> Result<()> {
+    let dir = default_bots_dir();
+    match action {
+        BotAction::List { json } => {
+            let bots = discover_bots(&dir)?;
+            if json {
+                let items: Vec<_> = bots
+                    .iter()
+                    .map(|b| {
+                        serde_json::json!({
+                            "name": b.config.name,
+                            "profile": b.config.profile,
+                            "schedule": b.config.schedule,
+                            "enabled": b.config.enabled,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else if bots.is_empty() {
+                println!(
+                    "No bots found in {}. Run `t0 bot init <name>`.",
+                    dir.display()
+                );
+            } else {
+                for b in bots {
+                    println!(
+                        "{:<18} profile={:<14} enabled={} schedule={}",
+                        b.config.name,
+                        b.config.profile,
+                        b.config.enabled,
+                        b.config.schedule.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+        }
+        BotAction::Init { name, profile } => {
+            let created = init_sample_bot(&dir, &name, &profile)?;
+            println!("Created bot '{}' at {}", name, created.display());
+            println!("Edit SOUL.md, MEMORY.md, and bot.toml inside that folder.");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_panes(config_override: Option<&Path>, json: bool) -> Result<()> {
     let (cfg, _) = T0Config::load_or_discover(config_override)?;
     let backend = detect_backend(&cfg.general.terminal);
     let panes = backend.list_panes()?;
@@ -136,7 +677,7 @@ fn cmd_panes(config_override: Option<&std::path::Path>, json: bool) -> Result<()
     Ok(())
 }
 
-fn cmd_status(config_override: Option<&std::path::Path>, bar: bool) -> Result<()> {
+fn cmd_status(config_override: Option<&Path>, bar: bool) -> Result<()> {
     let (cfg, _) = T0Config::load_or_discover(config_override)?;
     let backend = detect_backend(&cfg.general.terminal);
     let panes = backend.list_panes().unwrap_or_default();
@@ -164,18 +705,25 @@ fn cmd_status(config_override: Option<&std::path::Path>, bar: bool) -> Result<()
     Ok(())
 }
 
-fn cmd_info(config_override: Option<&std::path::Path>) -> Result<()> {
+fn cmd_info(config_override: Option<&Path>) -> Result<()> {
     let (cfg, path) = T0Config::load_or_discover(config_override)?;
     let backend = detect_backend(&cfg.general.terminal);
     let caps = backend.capabilities();
     println!("Terminal Zero (t0) v{}", env!("CARGO_PKG_VERSION"));
     println!("  config   : {} (exists={})", path.display(), path.exists());
+    println!(
+        "  database : {}",
+        expand_tilde(&cfg.general.db_path).display()
+    );
     println!("  adapter  : {}", backend.name());
     println!(
         "  caps     : list={} spawn={} read={} send={} focus={} kill={}",
         caps.can_list, caps.can_spawn, caps.can_read, caps.can_send, caps.can_focus, caps.can_kill
     );
     println!("  profiles : {}", cfg.profiles.len());
-    println!("  tailscale: {}", tailscale_ip().unwrap_or_else(|| "none".into()));
+    println!(
+        "  tailscale: {}",
+        tailscale_ip().unwrap_or_else(|| "none".into())
+    );
     Ok(())
 }

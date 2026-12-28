@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0c0c0e">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>t0 · Terminal Zero</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark">t0</span>
+        <div>
+          <div class="brand-title">Terminal Zero</div>
+          <div class="brand-sub">control plane</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="conn-pill" class="conn-pill">
+          <span class="conn-dot"></span>
+          <span id="conn-label">idle</span>
+        </span>
+        <button id="btn-spawn-open" class="btn btn-primary" type="button">Spawn</button>
+      </div>
+    </header>
+
+    <main class="main">
+      <!-- Agents Tab -->
+      <section id="panel-agents" class="panel active" aria-label="Agents">
+        <div class="section-header">
+          <span class="section-title">Agents</span>
+          <span id="agents-count" class="brand-sub tabular">0 active</span>
+        </div>
+        <div id="agents-list" class="list-stack">
+          <div class="empty-state">Loading active panes...</div>
+        </div>
+      </section>
+
+      <!-- Chat Tab -->
+      <section id="panel-chat" class="panel" aria-label="Chat">
+        <div class="pane-bar">
+          <select id="chat-pane-select" class="select" aria-label="Select pane"></select>
+        </div>
+        <div class="approval-bar">
+          <button id="btn-approve" class="btn btn-approve" type="button">Approve (y)</button>
+          <button id="btn-deny" class="btn btn-deny" type="button">Deny (n)</button>
+        </div>
+        <div id="chat-stream" class="chat-stream">
+          <div class="empty-state">Select a pane to inspect its structured transcript.</div>
+        </div>
+        <div class="reply-bar">
+          <input id="chat-reply-input" class="input" type="text" placeholder="Send reply to active pane..." autocomplete="off">
+          <button id="btn-chat-send" class="btn btn-primary" type="button">Send</button>
+        </div>
+      </section>
+
+      <!-- Term Tab -->
+      <section id="panel-term" class="panel" aria-label="Terminal">
+        <div class="pane-bar">
+          <select id="term-pane-select" class="select" aria-label="Select terminal pane"></select>
+          <button id="btn-term-refresh" class="btn" type="button">Refresh</button>
+        </div>
+        <div id="term-notice" class="term-notice" hidden>
+          <strong>Terminal Bridge Notice</strong>
+          <span id="term-notice-msg">Host terminal lacks get-text/send-text support.</span>
+        </div>
+        <pre id="term-screen" class="term-screen">Select a pane to view output.</pre>
+        <div id="soft-keys" class="soft-keys">
+          <button class="soft-key" type="button" data-key="esc">Esc</button>
+          <button class="soft-key" type="button" data-key="tab">Tab</button>
+          <button class="soft-key" type="button" data-key="ctrlc">^C</button>
+          <button class="soft-key" type="button" data-key="y">y</button>
+          <button class="soft-key" type="button" data-key="n">n</button>
+          <button class="soft-key" type="button" data-key="enter">Enter</button>
+        </div>
+      </section>
+
+      <!-- Usage Tab -->
+      <section id="panel-usage" class="panel" aria-label="Usage">
+        <div class="section-header">
+          <span class="section-title">Profile Quotas</span>
+        </div>
+        <div id="usage-quotas" class="card list-stack">
+          <div class="empty-state">Loading usage data...</div>
+        </div>
+        <div class="section-header">
+          <span class="section-title">Daily Tokens</span>
+        </div>
+        <div class="card card-table">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Profile</th>
+                <th class="num">Input</th>
+                <th class="num">Output</th>
+              </tr>
+            </thead>
+            <tbody id="usage-daily-body">
+              <tr><td colspan="4" class="table-empty">Loading...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Bots Tab -->
+      <section id="panel-bots" class="panel" aria-label="Bots">
+        <div class="section-header">
+          <span class="section-title">Scheduled Bots</span>
+        </div>
+        <div id="bots-list" class="list-stack">
+          <div class="empty-state">Loading bots...</div>
+        </div>
+        <div class="section-header">
+          <span class="section-title">Pending Asks</span>
+        </div>
+        <div id="bots-asks" class="list-stack">
+          <div class="empty-state">No pending bot asks.</div>
+        </div>
+      </section>
+    </main>
+
+    <nav class="tabbar" aria-label="Primary navigation">
+      <button class="tab-btn active" type="button" data-tab="agents">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="6" rx="1.5"></rect>
+          <rect x="3" y="14" width="18" height="6" rx="1.5"></rect>
+        </svg>
+        <span>Agents</span>
+      </button>
+      <button class="tab-btn" type="button" data-tab="chat">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M21 12a8 8 0 0 1-8 8H5l-2 2V12a8 8 0 1 1 18 0Z"></path>
+        </svg>
+        <span>Chat</span>
+      </button>
+      <button class="tab-btn" type="button" data-tab="term">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+          <path d="m7 9 3 3-3 3"></path>
+          <path d="M13 15h4"></path>
+        </svg>
+        <span>Term</span>
+      </button>
+      <button class="tab-btn" type="button" data-tab="usage">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 19h16"></path>
+          <path d="M7 15v-5"></path>
+          <path d="M12 15V7"></path>
+          <path d="M17 15v-8"></path>
+        </svg>
+        <span>Usage</span>
+      </button>
+      <button class="tab-btn" type="button" data-tab="bots">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="4" y="7" width="16" height="12" rx="2"></rect>
+          <path d="M12 3v4"></path>
+          <path d="M9 12h.01"></path>
+          <path d="M15 12h.01"></path>
+        </svg>
+        <span>Bots</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Quick-spawn Modal -->
+  <div id="spawn-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="spawn-title">
+    <form id="spawn-form" class="modal">
+      <div class="modal-header">
+        <span id="spawn-title" class="modal-title">Spawn Agent</span>
+      </div>
+      <div class="field">
+        <label for="spawn-profile">Profile</label>
+        <input id="spawn-profile" class="input mono" type="text" placeholder="claude, codex, agy..." required>
+      </div>
+      <div class="field">
+        <label for="spawn-workdir">Working Directory (optional)</label>
+        <input id="spawn-workdir" class="input mono" type="text" placeholder="~/projects/app">
+      </div>
+      <div class="field">
+        <label for="spawn-prompt">Initial Prompt (optional)</label>
+        <textarea id="spawn-prompt" class="textarea" placeholder="Summarize open PRs..."></textarea>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-spawn-cancel" class="btn btn-ghost" type="button">Cancel</button>
+        <button class="btn btn-primary" type="submit">Spawn</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Pairing Token Modal -->
+  <div id="auth-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <form id="auth-form" class="modal">
+      <div class="modal-header">
+        <span id="auth-title" class="modal-title">Pair with t0</span>
+      </div>
+      <p id="auth-note" class="auth-note">
+        Scan the QR code from <code>t0 pair</code> or paste your bearer token below.
+      </p>
+      <div class="field">
+        <label for="auth-token-input">Bearer Token</label>
+        <input id="auth-token-input" class="input mono" type="password" placeholder="64-character hex token" required>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" type="submit">Connect</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

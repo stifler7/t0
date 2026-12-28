@@ -1,0 +1,15 @@
+[package]
+name = "t0-agents"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Agent hook adapters, incremental JSONL usage scanner, quota probes, and transcript reader for Terminal Zero (t0)"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+t0-core = { path = "../t0-core" }
+t0-store = { path = "../t0-store" }

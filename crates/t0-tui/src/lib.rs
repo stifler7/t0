@@ -12,10 +12,15 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
 };
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use t0_core::{LaunchMode, T0Config, expand_tilde, git_branch, tailscale_ip};
+use t0_store::{
+    DecisionGateRecord, PaneStateRecord, QuotaReading, RunRecord, Store, TaskRecord,
+    UsageDailyRecord,
+};
 use t0_terminal::{
     PaneInfo, PaneKind, TerminalBackend,
     launch::{ForceLayout, launch_in_work_area, work_panes_in_current_tab},
@@ -38,6 +43,19 @@ const RED: Color = Color::Rgb(239, 68, 68);
 enum ActiveTab {
     Launch,
     Panes,
+    Usage,
+    Orch,
+}
+
+impl ActiveTab {
+    fn next(self) -> Self {
+        match self {
+            Self::Launch => Self::Panes,
+            Self::Panes => Self::Usage,
+            Self::Usage => Self::Orch,
+            Self::Orch => Self::Launch,
+        }
+    }
 }
 
 enum InputOverlay {
@@ -48,6 +66,7 @@ enum InputOverlay {
 pub struct App {
     cfg: T0Config,
     backend: Box<dyn TerminalBackend>,
+    store: Option<Store>,
     work_dir: PathBuf,
     work_dir_changed: bool,
     branch: Option<String>,
@@ -55,6 +74,12 @@ pub struct App {
     mode: LaunchMode,
     tab: ActiveTab,
     all_panes: Vec<PaneInfo>,
+    pane_states: HashMap<String, PaneStateRecord>,
+    usage_daily: Vec<UsageDailyRecord>,
+    quotas: Vec<QuotaReading>,
+    runs: Vec<RunRecord>,
+    tasks: Vec<TaskRecord>,
+    gates: Vec<DecisionGateRecord>,
     pane_state: ListState,
     status_msg: String,
     overlay: InputOverlay,
@@ -66,9 +91,16 @@ impl App {
         let mode = cfg.general.default_mode;
         let branch = git_branch(&work_dir);
         let ts_ip = tailscale_ip();
+        let db_path = expand_tilde(&cfg.general.db_path);
+        let store = if db_path.exists() {
+            Store::open(&db_path).ok()
+        } else {
+            None
+        };
         let mut app = Self {
             cfg,
             backend,
+            store,
             work_dir,
             work_dir_changed: false,
             branch,
@@ -76,6 +108,12 @@ impl App {
             mode,
             tab: ActiveTab::Launch,
             all_panes: Vec::new(),
+            pane_states: HashMap::new(),
+            usage_daily: Vec::new(),
+            quotas: Vec::new(),
+            runs: Vec::new(),
+            tasks: Vec::new(),
+            gates: Vec::new(),
             pane_state: ListState::default(),
             status_msg: String::new(),
             overlay: InputOverlay::None,
@@ -86,9 +124,35 @@ impl App {
     }
 
     fn refresh(&mut self, update_env: bool) {
-        if self.backend.capabilities().can_list {
-            if let Ok(panes) = self.backend.list_panes() {
-                self.all_panes = panes;
+        if self.backend.capabilities().can_list
+            && let Ok(panes) = self.backend.list_panes()
+        {
+            self.all_panes = panes;
+        }
+        if let Some(ref store) = self.store {
+            if let Ok(states) = store.list_pane_states() {
+                self.pane_states = states.into_iter().map(|s| (s.pane_id.clone(), s)).collect();
+            }
+            if let Ok(daily) = store.list_usage_daily(7) {
+                self.usage_daily = daily;
+            }
+            if let Ok(q) = store.latest_quotas() {
+                self.quotas = q;
+            }
+            if let Ok(runs) = store.list_runs() {
+                let mut all_tasks = Vec::new();
+                let mut all_gates = Vec::new();
+                for r in &runs {
+                    if let Ok(mut t) = store.list_tasks(&r.id) {
+                        all_tasks.append(&mut t);
+                    }
+                    if let Ok(mut g) = store.list_gates(&r.id) {
+                        all_gates.append(&mut g);
+                    }
+                }
+                self.runs = runs;
+                self.tasks = all_tasks;
+                self.gates = all_gates;
             }
         }
         if update_env {
@@ -173,10 +237,15 @@ impl App {
 
         match code {
             KeyCode::Tab => {
-                self.tab = match self.tab {
-                    ActiveTab::Launch => ActiveTab::Panes,
-                    ActiveTab::Panes => ActiveTab::Launch,
-                };
+                self.tab = self.tab.next();
+                self.refresh(false);
+            }
+            KeyCode::Char('u') | KeyCode::Char('U') => {
+                self.tab = ActiveTab::Usage;
+                self.refresh(false);
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                self.tab = ActiveTab::Orch;
                 self.refresh(false);
             }
             KeyCode::Char('q') | KeyCode::Char('Q') => return true,
@@ -208,7 +277,11 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') if self.tab == ActiveTab::Panes => {
                 let len = self.work_panes().len();
                 if len > 0 {
-                    let next = self.pane_state.selected().map(|i| (i + 1) % len).unwrap_or(0);
+                    let next = self
+                        .pane_state
+                        .selected()
+                        .map(|i| (i + 1) % len)
+                        .unwrap_or(0);
                     self.pane_state.select(Some(next));
                 }
             }
@@ -322,6 +395,8 @@ impl App {
         match self.tab {
             ActiveTab::Launch => self.render_launch(f, chunks[2]),
             ActiveTab::Panes => self.render_panes(f, chunks[2]),
+            ActiveTab::Usage => self.render_usage(f, chunks[2]),
+            ActiveTab::Orch => self.render_orch(f, chunks[2]),
         }
         self.render_footer(f, chunks[3]);
 
@@ -342,7 +417,10 @@ impl App {
 
     fn render_header(&self, f: &mut Frame, area: Rect) {
         let work = self.work_panes();
-        let idle = work.iter().filter(|p| p.kind == PaneKind::IdleShell).count();
+        let idle = work
+            .iter()
+            .filter(|p| p.kind == PaneKind::IdleShell)
+            .count();
         let agents = work
             .iter()
             .filter(|p| matches!(p.kind, PaneKind::Agent(_)))
@@ -415,20 +493,21 @@ impl App {
     }
 
     fn render_tabs(&self, f: &mut Frame, area: Rect) {
-        let l_style = if self.tab == ActiveTab::Launch {
-            Style::default().fg(FG).bg(SEL_BG).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(FG_DIM)
-        };
-        let p_style = if self.tab == ActiveTab::Panes {
-            Style::default().fg(FG).bg(SEL_BG).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(FG_DIM)
+        let style_for = |t: ActiveTab| {
+            if self.tab == t {
+                Style::default()
+                    .fg(FG)
+                    .bg(SEL_BG)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(FG_DIM)
+            }
         };
         let line = Line::from(vec![
-            Span::styled(" Launch ", l_style),
-            Span::raw(" "),
-            Span::styled(" Panes ", p_style),
+            Span::styled(" L ", style_for(ActiveTab::Launch)),
+            Span::styled(" P ", style_for(ActiveTab::Panes)),
+            Span::styled(" U ", style_for(ActiveTab::Usage)),
+            Span::styled(" O ", style_for(ActiveTab::Orch)),
             Span::styled("  [Tab]", Style::default().fg(FG_DIM)),
         ]);
         f.render_widget(Paragraph::new(line), area);
@@ -516,10 +595,7 @@ impl App {
             } else {
                 "Host terminal has no pane list IPC.\nUse Launch tab (1-9, d/e/t) to spawn."
             };
-            f.render_widget(
-                Paragraph::new(msg).style(Style::default().fg(FG_DIM)),
-                area,
-            );
+            f.render_widget(Paragraph::new(msg).style(Style::default().fg(FG_DIM)), area);
             return;
         }
 
@@ -533,16 +609,36 @@ impl App {
                     PaneKind::IdleShell => ("○", FG_DIM),
                     PaneKind::Sidebar => ("▪", FG_DIM),
                 };
+                let badge = self
+                    .pane_states
+                    .get(&p.pane_id)
+                    .map(|st| match st.state.as_str() {
+                        "waiting_approval" => ("APPR ", AMBER),
+                        "waiting_question" => ("ASK ", SKY),
+                        "working" => ("WORK ", GREEN),
+                        "done" => ("DONE ", FG_SEC),
+                        "error" => ("ERR ", RED),
+                        _ => ("", FG_DIM),
+                    });
                 let title = if p.title.is_empty() {
                     "(shell)".to_string()
                 } else {
                     p.title.clone()
                 };
-                ListItem::new(Line::from(vec![
+                let mut spans = vec![
                     Span::styled(format!("{dot} "), Style::default().fg(color)),
                     Span::styled(format!("#{} ", p.pane_id), Style::default().fg(FG_DIM)),
-                    Span::styled(title, Style::default().fg(FG)),
-                ]))
+                ];
+                if let Some((tag, tcolor)) = badge
+                    && !tag.is_empty()
+                {
+                    spans.push(Span::styled(
+                        tag,
+                        Style::default().fg(tcolor).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                spans.push(Span::styled(title, Style::default().fg(FG)));
+                ListItem::new(Line::from(spans))
             })
             .collect();
 
@@ -558,6 +654,139 @@ impl App {
                     .border_style(Style::default().fg(BORDER)),
             );
         f.render_stateful_widget(list, area, &mut self.pane_state);
+    }
+
+    fn render_usage(&self, f: &mut Frame, area: Rect) {
+        let mut lines: Vec<Line> = Vec::new();
+        lines.push(Line::from(Span::styled(
+            "QUOTAS",
+            Style::default().fg(FG_DIM).add_modifier(Modifier::BOLD),
+        )));
+        if self.quotas.is_empty() {
+            lines.push(Line::from(Span::styled(
+                " No quota readings yet.",
+                Style::default().fg(FG_DIM),
+            )));
+            lines.push(Line::from(Span::styled(
+                " Run `t0 usage --quotas`",
+                Style::default().fg(FG_DIM),
+            )));
+        } else {
+            for q in self.quotas.iter().take(10) {
+                let color = if q.used_percent >= 95.0 {
+                    RED
+                } else if q.used_percent >= 80.0 {
+                    AMBER
+                } else {
+                    GREEN
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {:<10} ", q.profile), Style::default().fg(FG)),
+                    Span::styled(
+                        format!("{:>5.1}%", q.used_percent),
+                        Style::default().fg(color),
+                    ),
+                    Span::styled(format!(" {}", q.window_name), Style::default().fg(FG_DIM)),
+                ]));
+            }
+        }
+
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            "RECENT TOKENS",
+            Style::default().fg(FG_DIM).add_modifier(Modifier::BOLD),
+        )));
+        if self.usage_daily.is_empty() {
+            lines.push(Line::from(Span::styled(
+                " Run `t0 usage` to scan",
+                Style::default().fg(FG_DIM),
+            )));
+        } else {
+            for row in self.usage_daily.iter().take(8) {
+                let total_k = (row.input_tokens + row.output_tokens) / 1000;
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(" {} ", row.day.get(5..).unwrap_or(&row.day)),
+                        Style::default().fg(FG_DIM),
+                    ),
+                    Span::styled(format!("{:<10} ", row.profile), Style::default().fg(FG)),
+                    Span::styled(format!("{total_k}k"), Style::default().fg(SKY)),
+                ]));
+            }
+        }
+
+        let block = Paragraph::new(lines).block(
+            Block::default()
+                .title(Span::styled(" Usage ", Style::default().fg(FG_DIM)))
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(BORDER)),
+        );
+        f.render_widget(block, area);
+    }
+
+    fn render_orch(&self, f: &mut Frame, area: Rect) {
+        let mut lines: Vec<Line> = Vec::new();
+        lines.push(Line::from(Span::styled(
+            "RUNS & TASKS",
+            Style::default().fg(FG_DIM).add_modifier(Modifier::BOLD),
+        )));
+        if self.runs.is_empty() {
+            lines.push(Line::from(Span::styled(
+                " No orchestration runs.",
+                Style::default().fg(FG_DIM),
+            )));
+            lines.push(Line::from(Span::styled(
+                " Use `t0 orch run-create`",
+                Style::default().fg(FG_DIM),
+            )));
+        } else {
+            for r in self.runs.iter().take(4) {
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {} ", r.id), Style::default().fg(SKY)),
+                    Span::styled(r.name.clone(), Style::default().fg(FG)),
+                ]));
+                for t in self.tasks.iter().filter(|t| t.run_id == r.id).take(5) {
+                    let color = match t.status.as_str() {
+                        "completed" => GREEN,
+                        "running" | "leased" => AMBER,
+                        "ready" => SKY,
+                        "failed" => RED,
+                        _ => FG_DIM,
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("   [{}] ", t.status), Style::default().fg(color)),
+                        Span::styled(t.name.clone(), Style::default().fg(FG_SEC)),
+                    ]));
+                }
+            }
+        }
+
+        let open_gates: Vec<_> = self
+            .gates
+            .iter()
+            .filter(|g| g.resolution.is_none())
+            .collect();
+        if !open_gates.is_empty() {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(
+                "OPEN GATES",
+                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            )));
+            for g in open_gates.iter().take(4) {
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" ? {} ", g.id), Style::default().fg(AMBER)),
+                    Span::styled(g.question.clone(), Style::default().fg(FG)),
+                ]));
+            }
+        }
+
+        let block = Paragraph::new(lines).block(
+            Block::default()
+                .title(Span::styled(" Orch ", Style::default().fg(FG_DIM)))
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(BORDER)),
+        );
+        f.render_widget(block, area);
     }
 
     fn render_footer(&self, f: &mut Frame, area: Rect) {
@@ -619,12 +848,12 @@ pub fn run_sidebar(
     let res = loop {
         terminal.draw(|f| app.render(f))?;
 
-        if event::poll(tick)? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press && app.handle_key(key.code, key.modifiers) {
-                    break Ok(app.work_dir.clone());
-                }
-            }
+        if event::poll(tick)?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+            && app.handle_key(key.code, key.modifiers)
+        {
+            break Ok(app.work_dir.clone());
         }
         if app.last_refresh.elapsed() >= refresh_every {
             app.refresh(false);

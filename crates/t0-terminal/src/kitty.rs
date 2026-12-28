@@ -1,6 +1,4 @@
-use crate::{
-    Capabilities, PaneInfo, SplitDirection, TerminalBackend, classify_title,
-};
+use crate::{Capabilities, PaneInfo, SplitDirection, TerminalBackend, classify_title};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::io::Write;
@@ -39,6 +37,13 @@ impl Default for KittyBackend {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn validate_kitty_id(pane_id: &str) -> Result<()> {
+    if pane_id.is_empty() || !pane_id.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("invalid kitty window id '{pane_id}': expected numeric id");
+    }
+    Ok(())
 }
 
 impl TerminalBackend for KittyBackend {
@@ -80,21 +85,20 @@ impl TerminalBackend for KittyBackend {
                         .to_string();
                     if let Some(wins) = tab.get("windows").and_then(Value::as_array) {
                         for w in wins {
-                            let pid = w
-                                .get("id")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0)
-                                .to_string();
+                            let pid = w.get("id").and_then(Value::as_u64).unwrap_or(0).to_string();
                             let title = w
                                 .get("title")
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string();
                             let cwd = w.get("cwd").and_then(Value::as_str).map(String::from);
-                            let cols = w.get("columns").and_then(Value::as_u64).unwrap_or(80) as u32;
+                            let cols =
+                                w.get("columns").and_then(Value::as_u64).unwrap_or(80) as u32;
                             let rows = w.get("lines").and_then(Value::as_u64).unwrap_or(24) as u32;
-                            let is_active =
-                                w.get("is_focused").and_then(Value::as_bool).unwrap_or(false);
+                            let is_active = w
+                                .get("is_focused")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
                             let is_self = self.self_pane.as_deref() == Some(pid.as_str());
                             let kind = classify_title(&title, is_self);
                             panes.push(PaneInfo {
@@ -117,6 +121,7 @@ impl TerminalBackend for KittyBackend {
     }
 
     fn get_text(&self, pane_id: &str, _start_line: Option<i32>, escapes: bool) -> Result<String> {
+        validate_kitty_id(pane_id)?;
         let mut args = vec![
             "get-text".into(),
             "--match".into(),
@@ -131,8 +136,15 @@ impl TerminalBackend for KittyBackend {
     }
 
     fn send_text(&self, pane_id: &str, text: &str) -> Result<()> {
+        validate_kitty_id(pane_id)?;
         let mut child = Command::new("kitten")
-            .args(["@", "send-text", "--match", &format!("id:{pane_id}"), "--stdin"])
+            .args([
+                "@",
+                "send-text",
+                "--match",
+                &format!("id:{pane_id}"),
+                "--stdin",
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -157,7 +169,10 @@ impl TerminalBackend for KittyBackend {
             "--type=tab".into(),
             format!("--cwd={}", cwd.to_string_lossy()),
         ];
-        cli.extend(args.iter().cloned());
+        if !args.is_empty() {
+            cli.push("--".into());
+            cli.extend(args.iter().cloned());
+        }
         let out = self.run_kitten(&cli)?;
         let id = out.trim().to_string();
         Ok(if id.is_empty() { None } else { Some(id) })
@@ -181,19 +196,32 @@ impl TerminalBackend for KittyBackend {
             location.into(),
             format!("--cwd={}", cwd.to_string_lossy()),
         ];
-        cli.extend(args.iter().cloned());
+        if !args.is_empty() {
+            cli.push("--".into());
+            cli.extend(args.iter().cloned());
+        }
         let out = self.run_kitten(&cli)?;
         let id = out.trim().to_string();
         Ok(if id.is_empty() { None } else { Some(id) })
     }
 
     fn focus_pane(&self, pane_id: &str) -> Result<()> {
-        self.run_kitten(&["focus-window".into(), "--match".into(), format!("id:{pane_id}")])?;
+        validate_kitty_id(pane_id)?;
+        self.run_kitten(&[
+            "focus-window".into(),
+            "--match".into(),
+            format!("id:{pane_id}"),
+        ])?;
         Ok(())
     }
 
     fn kill_pane(&self, pane_id: &str) -> Result<()> {
-        self.run_kitten(&["close-window".into(), "--match".into(), format!("id:{pane_id}")])?;
+        validate_kitty_id(pane_id)?;
+        self.run_kitten(&[
+            "close-window".into(),
+            "--match".into(),
+            format!("id:{pane_id}"),
+        ])?;
         Ok(())
     }
 }

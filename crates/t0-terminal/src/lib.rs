@@ -106,12 +106,21 @@ pub fn classify_title(title: &str, is_self: bool) -> PaneKind {
         return PaneKind::Sidebar;
     }
     let lower = title.to_ascii_lowercase();
-    for agent in ["codex", "claude", "agy", "antigravity", "gemini", "opencode"] {
+    for agent in [
+        "codex",
+        "claude",
+        "agy",
+        "antigravity",
+        "gemini",
+        "opencode",
+    ] {
         if lower.contains(agent) {
             return PaneKind::Agent(agent.to_string());
         }
     }
-    for tool in ["lazygit", "nvim", "vim", "btop", "htop", "fzf", "python", "node", "cargo"] {
+    for tool in [
+        "lazygit", "nvim", "vim", "btop", "htop", "fzf", "python", "node", "cargo",
+    ] {
         if lower.contains(tool) {
             return PaneKind::Tool(tool.to_string());
         }

@@ -24,6 +24,13 @@ impl Default for WtBackend {
     }
 }
 
+fn validate_wt_arg(value: &str, label: &str) -> Result<()> {
+    if value.contains(';') || value.chars().any(char::is_control) {
+        bail!("wt.exe {label} contains disallowed delimiter or control character");
+    }
+    Ok(())
+}
+
 impl TerminalBackend for WtBackend {
     fn name(&self) -> &'static str {
         "wt"
@@ -49,17 +56,27 @@ impl TerminalBackend for WtBackend {
     }
 
     fn get_text(&self, _pane_id: &str, _start_line: Option<i32>, _escapes: bool) -> Result<String> {
-        bail!("Windows Terminal (wt.exe) does not expose pane get-text IPC; use WezTerm or Kitty for live buffer reads")
+        bail!(
+            "Windows Terminal (wt.exe) does not expose pane get-text IPC; use WezTerm or Kitty for live buffer reads"
+        )
     }
 
     fn send_text(&self, _pane_id: &str, _text: &str) -> Result<()> {
-        bail!("Windows Terminal (wt.exe) does not expose pane send-text IPC; use WezTerm or Kitty for interactive injection")
+        bail!(
+            "Windows Terminal (wt.exe) does not expose pane send-text IPC; use WezTerm or Kitty for interactive injection"
+        )
     }
 
     fn spawn_tab(&self, cwd: &Path, args: &[String]) -> Result<Option<String>> {
+        let cwd_str = cwd.to_string_lossy();
+        validate_wt_arg(&cwd_str, "cwd")?;
+        if cwd_str.starts_with('-') {
+            bail!("wt.exe cwd cannot start with '-'");
+        }
         let mut cmd = Command::new("wt.exe");
-        cmd.args(["-w", "0", "new-tab", "-d", &cwd.to_string_lossy()]);
+        cmd.args(["-w", "0", "new-tab", "-d", &cwd_str]);
         for a in args {
+            validate_wt_arg(a, "arg")?;
             cmd.arg(a);
         }
         cmd.spawn().context("spawning wt.exe new-tab")?;
@@ -74,20 +91,19 @@ impl TerminalBackend for WtBackend {
         cwd: &Path,
         args: &[String],
     ) -> Result<Option<String>> {
+        let cwd_str = cwd.to_string_lossy();
+        validate_wt_arg(&cwd_str, "cwd")?;
+        if cwd_str.starts_with('-') {
+            bail!("wt.exe cwd cannot start with '-'");
+        }
         let split_flag = match dir {
             SplitDirection::Right | SplitDirection::Left => "-V",
             SplitDirection::Bottom | SplitDirection::Top => "-H",
         };
         let mut cmd = Command::new("wt.exe");
-        cmd.args([
-            "-w",
-            "0",
-            "split-pane",
-            split_flag,
-            "-d",
-            &cwd.to_string_lossy(),
-        ]);
+        cmd.args(["-w", "0", "split-pane", split_flag, "-d", &cwd_str]);
         for a in args {
+            validate_wt_arg(a, "arg")?;
             cmd.arg(a);
         }
         cmd.spawn().context("spawning wt.exe split-pane")?;

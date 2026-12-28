@@ -83,7 +83,12 @@ impl TerminalBackend for TmuxBackend {
     }
 
     fn get_text(&self, pane_id: &str, start_line: Option<i32>, escapes: bool) -> Result<String> {
-        let mut args = vec!["capture-pane".into(), "-p".into(), "-t".into(), pane_id.into()];
+        let mut args = vec![
+            "capture-pane".into(),
+            "-p".into(),
+            "-t".into(),
+            pane_id.into(),
+        ];
         if let Some(s) = start_line {
             args.push("-S".into());
             args.push(s.to_string());
@@ -102,10 +107,16 @@ impl TerminalBackend for TmuxBackend {
             "-t".into(),
             pane_id.into(),
             "-l".into(),
+            "--".into(),
             trimmed.into(),
         ])?;
         if send_enter {
-            self.run_tmux(&["send-keys".into(), "-t".into(), pane_id.into(), "Enter".into()])?;
+            self.run_tmux(&[
+                "send-keys".into(),
+                "-t".into(),
+                pane_id.into(),
+                "Enter".into(),
+            ])?;
         }
         Ok(())
     }
@@ -119,7 +130,10 @@ impl TerminalBackend for TmuxBackend {
             "-c".into(),
             cwd.to_string_lossy().into_owned(),
         ];
-        cli.extend(args.iter().cloned());
+        if !args.is_empty() {
+            cli.push("--".into());
+            cli.extend(args.iter().cloned());
+        }
         let id = self.run_tmux(&cli)?.trim().to_string();
         Ok(if id.is_empty() { None } else { Some(id) })
     }
@@ -151,7 +165,10 @@ impl TerminalBackend for TmuxBackend {
             cli.push("-t".into());
             cli.push(pid.into());
         }
-        cli.extend(args.iter().cloned());
+        if !args.is_empty() {
+            cli.push("--".into());
+            cli.extend(args.iter().cloned());
+        }
         let id = self.run_tmux(&cli)?.trim().to_string();
         Ok(if id.is_empty() { None } else { Some(id) })
     }

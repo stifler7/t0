@@ -43,7 +43,11 @@ pub fn find_wezterm_exe() -> Option<PathBuf> {
             .map(|s| s.to_string_lossy().eq_ignore_ascii_case("wezterm-gui"))
             .unwrap_or(false);
         if is_gui {
-            let cli_name = if cfg!(windows) { "wezterm.exe" } else { "wezterm" };
+            let cli_name = if cfg!(windows) {
+                "wezterm.exe"
+            } else {
+                "wezterm"
+            };
             if let Some(dir) = pb.parent() {
                 let sibling = dir.join(cli_name);
                 if sibling.exists() {
@@ -56,14 +60,13 @@ pub fn find_wezterm_exe() -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        if let Ok(out) = Command::new("where.exe").arg("wezterm").output() {
-            if out.status.success() {
-                if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
-                    let pb = PathBuf::from(first.trim());
-                    if pb.exists() {
-                        return Some(pb);
-                    }
-                }
+        if let Ok(out) = Command::new("where.exe").arg("wezterm").output()
+            && out.status.success()
+            && let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next()
+        {
+            let pb = PathBuf::from(first.trim());
+            if pb.exists() {
+                return Some(pb);
             }
         }
         let fallback = PathBuf::from(r"C:\Program Files\WezTerm\wezterm.exe");
@@ -73,14 +76,13 @@ pub fn find_wezterm_exe() -> Option<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        if let Ok(out) = Command::new("which").arg("wezterm").output() {
-            if out.status.success() {
-                if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
-                    let pb = PathBuf::from(first.trim());
-                    if pb.exists() {
-                        return Some(pb);
-                    }
-                }
+        if let Ok(out) = Command::new("which").arg("wezterm").output()
+            && out.status.success()
+            && let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next()
+        {
+            let pb = PathBuf::from(first.trim());
+            if pb.exists() {
+                return Some(pb);
             }
         }
     }
@@ -168,12 +170,11 @@ impl TerminalBackend for WezTermBackend {
             let pid = p.pane_id.to_string();
             let is_self = self.self_pane.as_deref() == Some(pid.as_str());
             let mut kind = classify_title(&p.title, is_self);
-            if kind == PaneKind::BusyShell {
-                if let Ok(txt) = self.get_text(&pid, None, false) {
-                    if text_looks_like_idle_prompt(&txt) {
-                        kind = PaneKind::IdleShell;
-                    }
-                }
+            if kind == PaneKind::BusyShell
+                && let Ok(txt) = self.get_text(&pid, None, false)
+                && text_looks_like_idle_prompt(&txt)
+            {
+                kind = PaneKind::IdleShell;
             }
             panes.push(PaneInfo {
                 pane_id: pid,
@@ -208,6 +209,7 @@ impl TerminalBackend for WezTermBackend {
             "--pane-id".into(),
             pane_id.into(),
             "--no-paste".into(),
+            "--".into(),
             text.into(),
         ];
         self.run_cli(&args)?;
