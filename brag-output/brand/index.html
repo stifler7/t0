@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>t0 — Terminal Zero Brand Identity v0.2.0</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --bg: #0C0C0E;
+    --surface: #141417;
+    --surface-2: #1A1A1E;
+    --hair: rgba(255,255,255,0.08);
+    --hair-strong: rgba(255,255,255,0.14);
+    --ink: #F4F4F5;
+    --ink-2: #A1A1AA;
+    --ink-3: #63636E;
+    --cobalt: #2563EB;
+    --emerald: #10B981;
+    --amber: #EAB308;
+    --sky: #0EA5E9;
+  }
+  body {
+    width: 1440px;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    -webkit-font-smoothing: antialiased;
+    padding: 56px;
+    display: flex;
+    flex-direction: column;
+    gap: 28px;
+  }
+  .mono { font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace; font-variant-numeric: tabular-nums; }
+
+  .sec {
+    background: var(--surface);
+    border: 1px solid var(--hair);
+    border-radius: 18px;
+    padding: 40px 44px;
+    position: relative;
+    overflow: hidden;
+  }
+  .sec-num {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+    margin-bottom: 18px;
+    display: flex;
+    justify-content: space-between;
+  }
+
+  /* 01 Cover */
+  .cover {
+    padding: 52px 52px 48px;
+    background:
+      radial-gradient(ellipse 50% 80% at 88% 18%, rgba(37,99,235,0.22), transparent 65%),
+      radial-gradient(ellipse 40% 70% at 72% 85%, rgba(16,185,129,0.14), transparent 65%),
+      var(--surface);
+  }
+  .cover-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 44px; }
+  .lockup { display: flex; align-items: center; gap: 12px; }
+  .lockup span { font-size: 18px; font-weight: 600; letter-spacing: -0.02em; }
+  .cover-hero { font-size: 128px; font-weight: 700; letter-spacing: -0.055em; line-height: 0.92; margin-bottom: 24px; }
+  .cover-hero span.zero { color: var(--emerald); }
+  .cover-sub { font-size: 24px; font-weight: 400; color: var(--ink-2); max-width: 720px; line-height: 1.38; letter-spacing: -0.02em; }
+  .cover-foot { margin-top: 44px; display: flex; justify-content: space-between; align-items: center; padding-top: 22px; border-top: 1px solid var(--hair); }
+  .chip-row { display: flex; gap: 10px; }
+  .chip { font-size: 12px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--hair-strong); background: rgba(255,255,255,0.03); color: var(--ink-2); }
+
+  /* 02 & 03 Split */
+  .split-2 { display: grid; grid-template-columns: 1.15fr 1fr; gap: 40px; align-items: center; }
+  .h2 { font-size: 32px; font-weight: 600; letter-spacing: -0.03em; line-height: 1.14; margin-bottom: 14px; }
+  .lead { font-size: 15px; color: var(--ink-2); line-height: 1.62; }
+  .mark-stage {
+    height: 280px;
+    border-radius: 14px;
+    background: var(--bg);
+    border: 1px solid var(--hair);
+    display: grid;
+    place-items: center;
+  }
+  .grid-stage {
+    height: 280px;
+    border-radius: 14px;
+    background-color: var(--bg);
+    background-image:
+      linear-gradient(rgba(255,255,255,0.04) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,0.04) 1px, transparent 1px);
+    background-size: 28px 28px;
+    border: 1px solid var(--hair);
+    display: grid;
+    place-items: center;
+    position: relative;
+  }
+  .grid-cap { position: absolute; bottom: 12px; left: 16px; font-size: 11px; color: var(--ink-3); }
+
+  /* 04 Logo Versions */
+  .ver-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .ver-card {
+    height: 164px;
+    border-radius: 12px;
+    border: 1px solid var(--hair);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    position: relative;
+  }
+  .ver-lbl { position: absolute; bottom: 10px; left: 14px; font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; opacity: 0.65; }
+  .v-dark { background: #0C0C0E; color: #F4F4F5; }
+  .v-light { background: #F4F4F5; color: #111113; }
+  .v-cobalt { background: #2563EB; color: #FFFFFF; }
+  .v-emerald { background: #10B981; color: #09090B; }
+
+  /* 05 Color System */
+  .swatch-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 18px; }
+  .sw { border-radius: 12px; border: 1px solid var(--hair); overflow: hidden; background: var(--bg); }
+  .sw-chip { height: 92px; }
+  .sw-meta { padding: 12px 14px; }
+  .sw-name { font-size: 13px; font-weight: 600; color: var(--ink); }
+  .sw-hex { font-size: 11.5px; color: var(--ink-2); margin-top: 3px; }
+  .prop-bar { height: 14px; border-radius: 7px; overflow: hidden; display: flex; gap: 2px; margin-top: 8px; }
+  .prop-leg { display: flex; justify-content: space-between; font-size: 11px; color: var(--ink-3); margin-top: 8px; }
+
+  /* 06 Typography */
+  .type-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; }
+  .type-spec { font-size: 64px; font-weight: 700; letter-spacing: -0.045em; line-height: 1; margin: 12px 0; }
+  .type-row { padding: 14px 0; border-top: 1px solid var(--hair); }
+  .type-row .lbl { font-size: 10.5px; color: var(--ink-3); text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 6px; }
+
+  /* 07 Interface Elements */
+  .ui-grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 24px; align-items: start; }
+  .pill-stack { display: flex; flex-direction: column; gap: 10px; }
+  .ipill {
+    height: 52px; padding: 0 10px 0 18px; border-radius: 999px;
+    border: 1px solid var(--hair-strong); background: var(--bg);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .ipill-l { display: flex; align-items: center; gap: 14px; }
+  .ipill-k { font-size: 10.5px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--ink-3); }
+  .ipill-v { font-size: 14px; color: var(--ink); }
+  .ipill-go { width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--hair-strong); display: grid; place-items: center; color: var(--ink-2); font-size: 14px; }
+  .state-row { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+  .st { font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 6px; }
+  .st-w { background: rgba(16,185,129,0.14); color: #34D399; }
+  .st-a { background: rgba(234,179,8,0.14); color: #FACC15; }
+  .st-q { background: rgba(14,165,233,0.14); color: #38BDF8; }
+  .st-i { background: rgba(255,255,255,0.06); color: #A1A1AA; }
+  .term-mini { background: var(--bg); border: 1px solid var(--hair); border-radius: 10px; padding: 16px 18px; font-size: 12.5px; line-height: 1.75; color: var(--ink-2); }
+
+  /* 08 App Icon Ladder */
+  .icon-row { display: flex; align-items: flex-end; gap: 28px; padding: 16px 0 4px; }
+  .icon-item { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  .icon-box { display: grid; place-items: center; }
+  .icon-cap { font-size: 11px; color: var(--ink-3); }
+
+  /* 09 Social Card Preview */
+  .social-prev {
+    border-radius: 14px;
+    border: 1px solid var(--hair-strong);
+    padding: 40px 44px;
+    background:
+      radial-gradient(ellipse 46% 90% at 88% 50%, rgba(37,99,235,0.28), transparent 65%),
+      radial-gradient(ellipse 35% 70% at 96% 88%, rgba(16,185,129,0.20), transparent 65%),
+      #0C0C0E;
+    display: grid;
+    grid-template-columns: 1.15fr 1fr;
+    gap: 32px;
+    align-items: center;
+  }
+
+  /* 10 Voice */
+  .voice-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 16px; }
+  .v-box { background: var(--bg); border: 1px solid var(--hair); border-radius: 12px; padding: 20px 22px; font-size: 13.5px; line-height: 1.65; color: var(--ink-2); }
+  .v-box h4 { font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase; margin-bottom: 10px; }
+  .v-do h4 { color: var(--emerald); }
+  .v-dont h4 { color: #EF4444; }
+  .foot-line { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--ink-3); padding: 8px 4px 0; }
+</style>
+</head>
+<body>
+
+  <!-- 01 COVER -->
+  <section class="sec cover">
+    <div class="cover-top">
+      <div class="lockup">
+        <img src="../../assets/brand/mark.svg" width="38" height="38" alt="t0">
+        <span>Terminal Zero</span>
+      </div>
+      <span class="mono" style="font-size:12px;color:var(--ink-3);letter-spacing:0.1em">BRAND IDENTITY · V0.2.0</span>
+    </div>
+    <div class="cover-hero">t<span class="zero">0</span></div>
+    <div class="cover-sub">The zero-harness Rust control plane for the terminal you already use.</div>
+    <div class="cover-foot">
+      <div class="chip-row mono">
+        <span class="chip">WezTerm · Kitty · WT · tmux</span>
+        <span class="chip">Zero Electron</span>
+        <span class="chip">Zero Mini-Tmux</span>
+        <span class="chip">Tailscale Direct</span>
+      </div>
+      <div class="mono" style="font-size:13px;color:var(--ink-2);text-align:right">github.com/STiFLeR7/t0 · MIT</div>
+    </div>
+  </section>
+
+  <!-- 02 LOGOMARK -->
+  <section class="sec">
+    <div class="sec-num"><span>02 · Logomark</span><span class="mono">512 × 512</span></div>
+    <div class="split-2">
+      <div>
+        <div class="h2">One stem. One zero.<br>Zero extra layers.</div>
+        <p class="lead">The <strong style="color:var(--ink)">t</strong> crossbar aligns directly to the stadium <strong style="color:var(--ink)">0</strong> cap height and locks to a shared baseline. Inside the zero sits a single emerald dot — representing a live, unmodified agent pane running inside your own terminal emulator.</p>
+      </div>
+      <div class="mark-stage">
+        <img src="../../assets/brand/mark.svg" width="184" height="184" alt="t0 mark">
+      </div>
+    </div>
+  </section>
+
+  <!-- 03 CONSTRUCTION -->
+  <section class="sec">
+    <div class="sec-num"><span>03 · Construction</span><span class="mono">Grid · Stroke · Clear Space</span></div>
+    <div class="split-2">
+      <div class="grid-stage">
+        <svg viewBox="0 0 512 512" width="220" height="220" fill="none">
+          <rect x="20" y="20" width="472" height="472" rx="112" stroke="rgba(255,255,255,0.22)" stroke-dasharray="6 6" stroke-width="2"/>
+          <line x1="74" y1="160" x2="438" y2="160" stroke="#0EA5E9" stroke-opacity="0.55" stroke-dasharray="4 4" stroke-width="1.5"/>
+          <line x1="74" y1="420" x2="438" y2="420" stroke="#0EA5E9" stroke-opacity="0.55" stroke-dasharray="4 4" stroke-width="1.5"/>
+          <rect x="116" y="88" width="56" height="332" rx="28" stroke="#F4F4F5" stroke-width="2"/>
+          <rect x="74" y="160" width="140" height="52" rx="26" stroke="#F4F4F5" stroke-width="2"/>
+          <rect x="276" y="186" width="136" height="208" rx="68" stroke="#3B82F6" stroke-width="52" stroke-opacity="0.35"/>
+          <rect x="276" y="186" width="136" height="208" rx="68" stroke="#3B82F6" stroke-width="2"/>
+          <circle cx="344" cy="290" r="20" stroke="#10B981" stroke-width="2.5"/>
+        </svg>
+        <span class="grid-cap mono">stem = 56u · bar = 52u · clear space ≥ 56u</span>
+      </div>
+      <div>
+        <div class="h2">A 512 grid, one stroke weight.</div>
+        <p class="lead">Optical balance at 16 px favicon scale and crisp presence at 1024 px app icon scale. Never recolor the dot to neon hues, never stretch the stadium ring, and keep at least one stem-width (`56/512`) of clear space around the lockup.</p>
+        <div class="mono" style="margin-top:16px;font-size:12px;color:var(--ink-3);line-height:1.8">
+          tile: 472×472 · rx: 112 · padding: 20<br>
+          min mark: 16 px · min lockup: 84 px wide
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 04 LOGO VERSIONS -->
+  <section class="sec">
+    <div class="sec-num"><span>04 · Logo Versions</span><span class="mono">6 Approved Treatments</span></div>
+    <div class="ver-grid">
+      <div class="ver-card v-dark">
+        <div class="lockup"><img src="../../assets/brand/mark.svg" width="44" height="44"><span style="font-size:20px;font-weight:600;letter-spacing:-0.025em">Terminal Zero</span></div>
+        <span class="ver-lbl mono">Primary · Dark</span>
+      </div>
+      <div class="ver-card v-light">
+        <div class="lockup"><img src="../../assets/brand/mark-mono.svg" width="44" height="44"><span style="font-size:20px;font-weight:600;letter-spacing:-0.025em">Terminal Zero</span></div>
+        <span class="ver-lbl mono">Mono · Light</span>
+      </div>
+      <div class="ver-card v-cobalt">
+        <div class="lockup"><img src="../../assets/brand/mark-white.svg" width="44" height="44"><span style="font-size:20px;font-weight:600;letter-spacing:-0.025em">Terminal Zero</span></div>
+        <span class="ver-lbl mono">White · Cobalt</span>
+      </div>
+      <div class="ver-card v-dark" style="flex-direction:column;gap:8px">
+        <img src="../../assets/brand/mark.svg" width="48" height="48">
+        <span style="font-size:15px;font-weight:600;letter-spacing:-0.02em">Terminal Zero</span>
+        <span class="ver-lbl mono">Stacked</span>
+      </div>
+      <div class="ver-card v-light">
+        <img src="../../assets/brand/mark-mono.svg" width="60" height="60">
+        <span class="ver-lbl mono">Mark Only · Light</span>
+      </div>
+      <div class="ver-card v-emerald">
+        <img src="../../assets/brand/mark-mono.svg" width="60" height="60">
+        <span class="ver-lbl mono">Mark Only · Emerald</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 05 COLOR SYSTEM -->
+  <section class="sec">
+    <div class="sec-num"><span>05 · Colour System</span><span class="mono">Matte Graphite · Signal Accents Only</span></div>
+    <div class="swatch-grid">
+      <div class="sw"><div class="sw-chip" style="background:#0C0C0E;border-bottom:1px solid var(--hair)"></div><div class="sw-meta"><div class="sw-name">Graphite Canvas</div><div class="sw-hex mono">#0C0C0E · 12 12 14</div></div></div>
+      <div class="sw"><div class="sw-chip" style="background:#141417;border-bottom:1px solid var(--hair)"></div><div class="sw-meta"><div class="sw-name">Surface</div><div class="sw-hex mono">#141417 · 20 20 23</div></div></div>
+      <div class="sw"><div class="sw-chip" style="background:#F4F4F5"></div><div class="sw-meta"><div class="sw-name">Paper Ink</div><div class="sw-hex mono">#F4F4F5 · 244 244 245</div></div></div>
+      <div class="sw"><div class="sw-chip" style="background:linear-gradient(135deg,#2563EB,#10B981)"></div><div class="sw-meta"><div class="sw-name">Signal Spectrum</div><div class="sw-hex mono">#2563EB → #10B981</div></div></div>
+    </div>
+    <div class="prop-bar">
+      <div style="width:52%;background:#0C0C0E;border:1px solid var(--hair)"></div>
+      <div style="width:28%;background:#1D1D22"></div>
+      <div style="width:12%;background:#F4F4F5"></div>
+      <div style="width:5%;background:#2563EB"></div>
+      <div style="width:3%;background:#10B981"></div>
+    </div>
+    <div class="prop-leg mono"><span>Canvas 52%</span><span>Surface 28%</span><span>Ink 12%</span><span>Cobalt 5%</span><span>Signals 3%</span></div>
+  </section>
+
+  <!-- 06 TYPOGRAPHY -->
+  <section class="sec">
+    <div class="sec-num"><span>06 · Typography</span><span class="mono">Inter + JetBrains Mono</span></div>
+    <div class="type-grid">
+      <div>
+        <div class="mono" style="font-size:11px;color:var(--ink-3)">DISPLAY &amp; UI · INTER</div>
+        <div class="type-spec">Aa Ee 01</div>
+        <p style="font-size:14px;color:var(--ink-2)">Regular 400 · Medium 500 · Semibold 600 · Bold 700</p>
+        <div class="type-row" style="margin-top:20px">
+          <div class="lbl mono">CODE &amp; TELEMETRY · JETBRAINS MONO</div>
+          <div class="mono" style="font-size:26px;font-weight:500;letter-spacing:-0.02em">t0 orch spawn --worktree</div>
+          <div class="mono" style="font-size:13px;color:var(--ink-3);margin-top:6px">0123456789 · 100.64.0.10:7420 · 71.4% · tabular-nums</div>
+        </div>
+      </div>
+      <div>
+        <div class="type-row" style="border-top:none;padding-top:0">
+          <div class="lbl mono">H1 · 38 PX / -3.5%</div>
+          <div style="font-size:32px;font-weight:600;letter-spacing:-0.035em;line-height:1.1">Keep your terminal.<br>Keep your CLIs.</div>
+        </div>
+        <div class="type-row">
+          <div class="lbl mono">BODY · 15 PX / 1.6</div>
+          <div style="font-size:15px;color:var(--ink-2);line-height:1.6">WezTerm, Kitty, Windows Terminal, and tmux own every PTY natively. t0 adds status, quotas, orchestration, and Tailscale mobile control without wrapping a single agent.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 07 INTERFACE ELEMENTS -->
+  <section class="sec">
+    <div class="sec-num"><span>07 · Interface Elements</span><span class="mono">Hairline Controls &amp; Signals</span></div>
+    <div class="ui-grid">
+      <div class="pill-stack">
+        <div class="ipill"><div class="ipill-l"><span class="ipill-k mono">Init</span><span class="ipill-v mono">t0 init</span></div><span class="ipill-go">↗</span></div>
+        <div class="ipill"><div class="ipill-l"><span class="ipill-k mono">Sidebar</span><span class="ipill-v mono">t0 ui</span></div><span class="ipill-go">↗</span></div>
+        <div class="ipill"><div class="ipill-l"><span class="ipill-k mono">Mobile</span><span class="ipill-v mono">t0 daemon &amp;&amp; t0 pair</span></div><span class="ipill-go">↗</span></div>
+      </div>
+      <div>
+        <div class="state-row mono">
+          <span class="st st-w">WORK</span>
+          <span class="st st-a">APPR</span>
+          <span class="st st-q">ASK</span>
+          <span class="st st-i">IDLE</span>
+          <span class="chip mono" style="padding:3px 10px">v0.2.0</span>
+        </div>
+        <div class="term-mini mono">
+          <div style="color:#63636E"># report-only hook (PreToolUse -> empty stdout)</div>
+          <div><span style="color:#10B981">✓</span> pane #18 codex-plus · <span style="color:#EAB308">WAIT_APPROVAL</span></div>
+          <div><span style="color:#0EA5E9">●</span> pushed directly to Tailscale PWA (100.64.0.10)</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 08 APP ICON & FAVICON -->
+  <section class="sec">
+    <div class="sec-num"><span>08 · App Icon &amp; Favicon</span><span class="mono">1024 → 16 PX Scale Ladder</span></div>
+    <div class="icon-row">
+      <div class="icon-item">
+        <div class="icon-box" style="width:120px;height:120px;border-radius:30px;background:#F4F4F5"><img src="../../assets/brand/mark-mono.svg" width="90" height="90"></div>
+        <span class="icon-cap mono">Light · 1024</span>
+      </div>
+      <div class="icon-item">
+        <div class="icon-box" style="width:120px;height:120px"><img src="../../assets/brand/mark.svg" width="120" height="120"></div>
+        <span class="icon-cap mono">Night · 1024</span>
+      </div>
+      <div class="icon-item">
+        <div class="icon-box" style="width:76px;height:76px"><img src="../../assets/brand/mark.svg" width="76" height="76"></div>
+        <span class="icon-cap mono">76 px</span>
+      </div>
+      <div class="icon-item">
+        <div class="icon-box" style="width:48px;height:48px"><img src="../../assets/brand/mark.svg" width="48" height="48"></div>
+        <span class="icon-cap mono">48 px</span>
+      </div>
+      <div class="icon-item">
+        <div class="icon-box" style="width:32px;height:32px"><img src="../../assets/brand/mark.svg" width="32" height="32"></div>
+        <span class="icon-cap mono">32 px</span>
+      </div>
+      <div class="icon-item">
+        <div class="icon-box" style="width:16px;height:16px"><img src="../../assets/brand/mark.svg" width="16" height="16"></div>
+        <span class="icon-cap mono">16 px</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 09 IN USE · SOCIAL CARD -->
+  <section class="sec">
+    <div class="sec-num"><span>09 · In Use · Social Card</span><span class="mono">1200 × 630 Preview</span></div>
+    <div class="social-prev">
+      <div>
+        <div class="lockup" style="margin-bottom:18px"><img src="../../assets/brand/mark.svg" width="34" height="34"><span>Terminal Zero</span></div>
+        <div style="font-size:38px;font-weight:700;letter-spacing:-0.04em;line-height:1.06;margin-bottom:12px">Your terminal.<br><span style="color:#10B981">Zero harness.</span></div>
+        <div style="font-size:15px;color:var(--ink-2)">Rust control plane for Claude Code, Codex &amp; Agy panes with Tailscale mobile approvals.</div>
+      </div>
+      <div class="term-mini mono" style="font-size:12px;background:rgba(12,12,14,0.88)">
+        <div style="color:#63636E">t0 · WezTerm · 7 profiles</div>
+        <div><span style="color:#10B981">●</span> coord   claude-work  WORK</div>
+        <div><span style="color:#EAB308">◐</span> kc066   codex-plus   APPR</div>
+        <div><span style="color:#0EA5E9">◐</span> kc067   codex-pers   ASK</div>
+        <div style="border-top:1px solid var(--hair);margin-top:8px;padding-top:8px;color:#A1A1AA">100.64.0.10:7420 · WireGuard direct</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 10 VOICE -->
+  <section class="sec">
+    <div class="sec-num"><span>10 · Voice</span><span class="mono">Direct, Calm, Verifiable</span></div>
+    <div class="h2">Claim only what the binary does.</div>
+    <div class="voice-grid">
+      <div class="v-box v-do">
+        <h4>Do</h4>
+        <p>“Your terminal emulator owns every PTY. t0 reads native JSONL logs and receives optional report-only hooks.”</p>
+        <p style="margin-top:10px">“Zero Electron, zero mini-tmux, zero cloud relay.”</p>
+      </div>
+      <div class="v-box v-dont">
+        <h4>Don't</h4>
+        <p>“Supercharge your 10× autonomous AI workforce.”</p>
+        <p style="margin-top:10px">Invented latency benchmarks, fake star counts, neon hype copy, or emojis in UI chrome.</p>
+      </div>
+    </div>
+  </section>
+
+  <div class="foot-line mono">
+    <span>t0 · Terminal Zero · Brand Kit v0.2.0</span>
+    <span>github.com/STiFLeR7/t0 · MIT License</span>
+  </div>
+
+</body>
+</html>
