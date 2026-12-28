@@ -24,26 +24,41 @@ cargo install --path crates/t0-cli
 
 ## Getting started
 
+Open any terminal and run `t0`:
+
 ```sh
-t0 init
-t0 ui
+t0
 ```
 
-`t0 init` discovers local profiles (`~/.codex*`, `~/.claude*`, `~/.gemini/antigravity-cli`), your host terminal, and Tailscale IP, then writes `~/.config/t0/config.toml`. `t0 ui` opens the interactive 5-tab sidebar (`[?]` for the built-in guide, `[c]` to change directory, `[m]` to cycle Access Mode, `[p]` for project switching across panes, `[U]` for usage, `[O]` for orchestration, `[B]` for bots).
+`t0` launches directly into the **full-screen 3-column Main Cockpit** — no prerequisite `t0 init` is required. On first run it auto-discovers local profiles (`~/.codex*`, `~/.claude*`, `~/.gemini/antigravity-cli`), your host terminal, and Tailscale IP, writes `~/.config/t0/config.toml`, and initializes the SQLite WAL database. Minimum Cockpit size is `84x20`: if `width < 84` or `height < 20` (or when you pass `t0 ui --sidebar`), it automatically uses the compact split-pane sidebar layout. (When `config.toml` already exists, run `t0 init --force` to re-run discovery.)
+
+### Cockpit layout & controls
+
+- **Left rail**: `PROJECTS` + `PANES`
+- **Center stage**:
+  - `[P]` **Agents** — `[v]` live Terminal/Chat preview toggle, `[i]` reply, `[y]` approve, `[N]` deny, `[x]` kill
+  - `[O]` **Orch & A2A** — `[F]` fan-out, `[G]` resolve gate, `[i]` reply & wake, `[v]` diff viewer
+  - `[B]` **Bots** — `j`/`k` navigate + `Enter` run
+  - `[U]` **Usage** — `[R]` refresh live quotas
+  - `[C]` **CLI Output**
+- **Right rail**: Quick Launch (`[1]`–`[6]`, `[a]`, shells `[7]` plus Windows-specific `[8]` `git bash` / `[9]` `wsl ubuntu`, `[g]` `lazygit` when installed, layout `[d]`/`[e]`/`[t]`) + live Quotas mini-meter
+- **Global keys**: `[p]` Project Picker, `[c]` add/change project dir (saved to `config.toml`), `[:]` Command Palette (`t0 <subcmd>` or `!<shell>`), `[m]` Access Mode, `[s]` Launch Mode, `[?]` 5-page Guide, `[q]` Quit
 
 See the full walkthrough in [`docs/getting-started.md`](docs/getting-started.md).
 
 ## What's new in v0.3
 
-- **Access Modes (`[m]` / `--access`)**: Launch agents in `read_only`, `supervised`, or `full_access` across `t0 ui`, CLI (`--access`), and the Mobile PWA.
-- **Orchestrator Fan-out & Diff Review**: Run `t0 orch fanout` (batch cap: default 4, max 8), pair builders and reviewers with `t0 orch review-loop`, inspect worktree diffs (`t0 orch diff`), post inline review comments (`t0 orch comment`), and manage worker lifecycles (`verify`, `worktree`, `deny`, `worker-read`, `worker-stop`, `worker-release`, `lease-renew`).
-- **Bots, Telegram & Outbound Webhooks**: View discovered `SOUL.md` / `MEMORY.md` bots and SQLite run history in `t0 ui` (`[B]`), trigger runs via `t0 bot run`, the **Bots** PWA tab, or Telegram allowlist commands, and send outbound `[hooks.notify]` webhook alerts.
+- **Access Modes (`[m]` / `--access`)**: Launch agents in `read_only`, `supervised`, or `full_access` across the Cockpit, CLI (`--access`), and the Mobile PWA.
+- **Orchestrator Fan-out & Diff Review**: Run `t0 orch fanout` (batch cap: default 4, max 8) or `[F]` in `[O]` Orch & A2A, pair builders and reviewers with `t0 orch review-loop`, inspect worktree diffs (`t0 orch diff` / `[v]`), post inline review comments (`t0 orch comment`), and manage worker lifecycles (`verify`, `worktree`, `deny`, `worker-read`, `worker-stop`, `worker-release`, `lease-renew`).
+- **Bots, Telegram & Outbound Webhooks**: View discovered `SOUL.md` / `MEMORY.md` bots and SQLite run history in `[B]` Bots (`j`/`k` + `Enter` to run), trigger runs via `t0 bot run`, the **Bots** PWA tab, or Telegram allowlist commands, and send outbound `[hooks.notify]` webhook alerts.
 - **Local MCP, Host Federation & Browser Inspect**: Expose panes, orchestration, and `t0_bot_run` over `t0 mcp [--access <mode>]`, federate across Tailscale peers via `t0 host` / `--host`, and inspect `http(s)://` pages with `t0 browser inspect <url>`.
 
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
+| `t0` / `t0 ui [--sidebar]` | Open the full-screen 3-column Main Cockpit (`--sidebar`, `width < 84`, or `height < 20` uses the compact split-pane sidebar; minimum Cockpit size `84x20`) |
+| `t0 init [--force]` | Optional explicit profile, terminal, and Tailscale discovery (use `--force` when `config.toml` already exists; auto-created on first `t0` run) |
 | `t0 info` | Show config, detected terminal, and Tailscale address |
 | `t0 panes` | List panes (`--json` for scripts; supports `--host`) |
 | `t0 usage` | Scan session logs and show token totals (`--quotas` for live quotas, `--reset` to rebuild checkpoints and daily totals) |

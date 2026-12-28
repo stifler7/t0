@@ -883,6 +883,7 @@ mod tests {
             },
             telegram: Default::default(),
             hosts: BTreeMap::new(),
+            projects: Vec::new(),
             profiles: vec![
                 ProfileConfig {
                     key: "1".into(),

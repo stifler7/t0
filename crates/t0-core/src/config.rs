@@ -295,6 +295,8 @@ pub struct T0Config {
     pub profiles: Vec<ProfileConfig>,
     #[serde(default)]
     pub shells: Vec<ShellConfig>,
+    #[serde(default)]
+    pub projects: Vec<String>,
 }
 
 impl T0Config {
@@ -330,10 +332,8 @@ impl T0Config {
     pub fn discover() -> Self {
         let home = home_dir();
         let mut profiles = Vec::new();
-        // Single-char keys avoiding TUI navigation/layout keys and shell keys 7/8/9.
-        let key_pool: &[char] = &[
-            '1', '2', '3', '4', '5', '6', 'b', 'f', 'h', 'i', 'm', 'n', 'v', 'w', 'y', 'z',
-        ];
+        // Single-char keys avoiding TUI navigation/layout/action keys and shell keys 7/8/9.
+        let key_pool: &[char] = &['1', '2', '3', '4', '5', '6', 'w', 'z', '0'];
         let mut key_idx: usize = 0;
         let mut next_key = || -> String {
             let k = key_pool.get(key_idx).copied().unwrap_or('z');
@@ -523,6 +523,7 @@ impl T0Config {
             hosts: BTreeMap::new(),
             profiles,
             shells,
+            projects: Vec::new(),
         }
     }
 }
@@ -749,5 +750,41 @@ spawn_args = ["codex"]
         assert!(cfg.hosts.is_empty());
         assert_eq!(cfg.profiles.len(), 1);
         assert_eq!(cfg.profiles[0].access_mode, AccessMode::Supervised);
+    }
+
+    #[test]
+    fn projects_defaults_empty_and_roundtrips() {
+        let legacy_toml = r#"
+[general]
+terminal = "auto"
+"#;
+        let parsed_legacy: T0Config =
+            toml::from_str(legacy_toml).expect("legacy config without projects must parse");
+        assert!(parsed_legacy.projects.is_empty());
+
+        let mut cfg = T0Config::discover();
+        cfg.projects = vec![
+            "D:\\wezterm-plugin".to_string(),
+            "~/code/other-repo".to_string(),
+        ];
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize config with projects");
+        let roundtripped: T0Config =
+            toml::from_str(&serialized).expect("parse config with projects");
+        assert_eq!(roundtripped.projects, cfg.projects);
+    }
+
+    #[test]
+    fn discover_key_pool_avoids_cockpit_action_and_navigation_keys() {
+        let cfg = T0Config::discover();
+        let forbidden = ["b", "f", "h", "i", "m", "n", "v", "y"];
+        for p in &cfg.profiles {
+            let lower = p.key.to_ascii_lowercase();
+            assert!(
+                !forbidden.contains(&lower.as_str()),
+                "profile '{}' key '{}' collides with TUI action/navigation key",
+                p.name,
+                p.key
+            );
+        }
     }
 }

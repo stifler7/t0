@@ -1,17 +1,15 @@
+pub mod actions;
+pub mod projects;
+mod render;
+
 use anyhow::Result;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use ratatui::{
-    Frame, Terminal,
-    backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
-    text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
-};
+use projects::ProjectEntry;
+use ratatui::{Frame, Terminal, backend::CrosstermBackend, style::Color, widgets::ListState};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -47,16 +45,28 @@ enum ActiveTab {
     Usage,
     Orch,
     Bots,
+    Cli,
 }
 
 impl ActiveTab {
-    fn next(self) -> Self {
-        match self {
-            Self::Launch => Self::Panes,
-            Self::Panes => Self::Usage,
-            Self::Usage => Self::Orch,
-            Self::Orch => Self::Bots,
-            Self::Bots => Self::Launch,
+    fn next_for(self, wide: bool) -> Self {
+        if wide {
+            match self {
+                Self::Launch => Self::Panes,
+                Self::Panes => Self::Orch,
+                Self::Orch => Self::Bots,
+                Self::Bots => Self::Usage,
+                Self::Usage => Self::Cli,
+                Self::Cli => Self::Panes,
+            }
+        } else {
+            match self {
+                Self::Launch => Self::Panes,
+                Self::Panes => Self::Usage,
+                Self::Usage => Self::Orch,
+                Self::Orch => Self::Bots,
+                Self::Bots | Self::Cli => Self::Launch,
+            }
         }
     }
 }
@@ -206,8 +216,43 @@ fn discover_bots_lightweight(bots_dir: &Path) -> Vec<DiscoveredBot> {
 
 enum InputOverlay {
     None,
-    ChangeDir { buf: String },
-    Onboarding { page: usize },
+    ChangeDir {
+        buf: String,
+    },
+    Onboarding {
+        page: usize,
+    },
+    ProjectPicker {
+        selected: usize,
+    },
+    SendPrompt {
+        pane_id: Option<String>,
+        run_id: Option<String>,
+        reply_to: Option<i64>,
+        buf: String,
+    },
+    GateConfirm {
+        gate_id: String,
+        run_id: String,
+        question: String,
+        options: Vec<String>,
+        selected: usize,
+    },
+    FanoutConfirm {
+        run_id: String,
+        profile_name: String,
+        repo_root: PathBuf,
+        access_mode: AccessMode,
+        max_workers: usize,
+    },
+    CommandPalette {
+        buf: String,
+    },
+    DiffViewer {
+        title: String,
+        content: String,
+        scroll: u16,
+    },
 }
 
 pub fn onboarded_marker_path() -> PathBuf {
@@ -218,7 +263,7 @@ pub fn should_show_first_run_onboarding() -> bool {
     !onboarded_marker_path().exists()
 }
 
-fn cwd_project_leaf(cwd: Option<&str>) -> String {
+pub(crate) fn cwd_project_leaf(cwd: Option<&str>) -> String {
     let raw = cwd.unwrap_or("").trim();
     if raw.is_empty() || raw == "~" {
         return "~".to_string();
@@ -233,15 +278,41 @@ fn cwd_project_leaf(cwd: Option<&str>) -> String {
     }
 }
 
-fn quota_bar(used_percent: f64) -> String {
+pub(crate) fn quota_bar(used_percent: f64) -> String {
     let clamped = used_percent.clamp(0.0, 100.0);
     let filled = ((clamped / 10.0).round() as usize).min(10);
     let empty = 10usize.saturating_sub(filled);
     format!("{}{}", "█".repeat(filled), "░".repeat(empty))
 }
 
+fn line_ending() -> &'static str {
+    #[cfg(windows)]
+    {
+        "\r"
+    }
+    #[cfg(not(windows))]
+    {
+        "\n"
+    }
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    #[cfg(windows)]
+    {
+        ca.to_string_lossy()
+            .eq_ignore_ascii_case(&cb.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        ca == cb
+    }
+}
+
 pub struct App {
     cfg: T0Config,
+    config_path: Option<PathBuf>,
     backend: Box<dyn TerminalBackend>,
     store: Option<Store>,
     work_dir: PathBuf,
@@ -251,6 +322,9 @@ pub struct App {
     mode: LaunchMode,
     access_mode: AccessMode,
     tab: ActiveTab,
+    force_sidebar: bool,
+    last_wide: bool,
+    projects: Vec<ProjectEntry>,
     all_panes: Vec<PaneInfo>,
     pane_states: HashMap<String, PaneStateRecord>,
     usage_daily: Vec<UsageDailyRecord>,
@@ -265,6 +339,16 @@ pub struct App {
     bot_runs: Vec<BotRunRecord>,
     pane_state: ListState,
     selected_pane_id: Option<String>,
+    selection_cleared: bool,
+    preview_chat: bool,
+    preview_text: String,
+    preview_chat_lines: Vec<String>,
+    cli_last_cmd: String,
+    cli_output: String,
+    cli_ok: Option<bool>,
+    cli_scroll: u16,
+    selected_bot_idx: usize,
+    filter_project_only: bool,
     status_msg: String,
     overlay: InputOverlay,
     onboarded_path: Option<PathBuf>,
@@ -315,6 +399,7 @@ impl App {
         };
         let mut app = Self {
             cfg,
+            config_path: None,
             backend,
             store,
             work_dir,
@@ -324,6 +409,9 @@ impl App {
             mode,
             access_mode,
             tab: ActiveTab::Launch,
+            force_sidebar: false,
+            last_wide: false,
+            projects: Vec::new(),
             all_panes: Vec::new(),
             pane_states: HashMap::new(),
             usage_daily: Vec::new(),
@@ -338,6 +426,16 @@ impl App {
             bot_runs: Vec::new(),
             pane_state: ListState::default(),
             selected_pane_id: None,
+            selection_cleared: false,
+            preview_chat: false,
+            preview_text: String::new(),
+            preview_chat_lines: Vec::new(),
+            cli_last_cmd: String::new(),
+            cli_output: String::new(),
+            cli_ok: None,
+            cli_scroll: 0,
+            selected_bot_idx: 0,
+            filter_project_only: false,
             status_msg: String::new(),
             overlay,
             onboarded_path,
@@ -405,53 +503,81 @@ impl App {
         if !self.bots_dir.as_os_str().is_empty() {
             self.bots = discover_bots_lightweight(&self.bots_dir);
         }
+        if self.bots.is_empty() {
+            self.selected_bot_idx = 0;
+        } else if self.selected_bot_idx >= self.bots.len() {
+            self.selected_bot_idx = self.bots.len() - 1;
+        }
         if update_env {
             self.branch = git_branch(&self.work_dir);
             self.ts_ip = tailscale_ip();
         }
+        let work = self.work_panes();
+        self.projects = projects::build_project_list(&self.cfg, &self.work_dir, &work);
         self.sync_pane_selection();
+        self.refresh_preview();
         self.last_refresh = Instant::now();
     }
 
+    fn refresh_preview(&mut self) {
+        let Some(pane) = self.selected_work_pane() else {
+            self.preview_text.clear();
+            self.preview_chat_lines.clear();
+            return;
+        };
+        if self.preview_chat {
+            self.preview_chat_lines =
+                actions::load_pane_chat(self.store.as_ref(), &self.cfg, &pane.pane_id);
+        } else if self.backend.capabilities().can_read {
+            self.preview_text = self
+                .backend
+                .get_text(&pane.pane_id, Some(-80), false)
+                .unwrap_or_default();
+        } else {
+            self.preview_text.clear();
+        }
+    }
+
     fn sync_pane_selection(&mut self) {
-        let work = self.sorted_work_panes();
+        let work = self.visible_work_panes();
         if work.is_empty() {
             self.pane_state.select(None);
             self.selected_pane_id = None;
             return;
         }
-        if let Some(ref target_id) = self.selected_pane_id
-            && let Some(idx) = work.iter().position(|p| &p.pane_id == target_id)
-        {
-            self.pane_state.select(Some(idx));
+        if let Some(ref target_id) = self.selected_pane_id {
+            if let Some(idx) = work.iter().position(|p| &p.pane_id == target_id) {
+                self.pane_state.select(Some(idx));
+            } else {
+                // Selected pane disappeared — clear selection instead of silently jumping to another pane.
+                self.selected_pane_id = None;
+                self.pane_state.select(None);
+                self.selection_cleared = true;
+            }
             return;
         }
-        let idx = self
-            .pane_state
-            .selected()
-            .map(|i| i.min(work.len() - 1))
-            .unwrap_or(0);
-        self.pane_state.select(Some(idx));
-        self.selected_pane_id = Some(work[idx].pane_id.clone());
+        if self.selection_cleared {
+            return;
+        }
+        self.pane_state.select(Some(0));
+        self.selected_pane_id = Some(work[0].pane_id.clone());
     }
 
     fn selected_work_pane(&self) -> Option<PaneInfo> {
-        let work = self.sorted_work_panes();
-        if let Some(ref target_id) = self.selected_pane_id
-            && let Some(pane) = work.iter().find(|p| &p.pane_id == target_id)
-        {
-            return Some(pane.clone());
+        let work = self.visible_work_panes();
+        if let Some(ref target_id) = self.selected_pane_id {
+            return work.into_iter().find(|p| &p.pane_id == target_id);
         }
         self.pane_state
             .selected()
             .and_then(|i| work.get(i).cloned())
     }
 
-    fn work_panes(&self) -> Vec<PaneInfo> {
+    pub(crate) fn work_panes(&self) -> Vec<PaneInfo> {
         work_panes_in_current_tab(self.backend.as_ref(), &self.all_panes)
     }
 
-    fn sorted_work_panes(&self) -> Vec<PaneInfo> {
+    pub(crate) fn sorted_work_panes(&self) -> Vec<PaneInfo> {
         let mut panes = self.work_panes();
         panes.sort_by(|a, b| {
             let la = cwd_project_leaf(a.cwd.as_deref()).to_ascii_lowercase();
@@ -459,6 +585,24 @@ impl App {
             la.cmp(&lb).then_with(|| a.pane_id.cmp(&b.pane_id))
         });
         panes
+    }
+
+    pub(crate) fn visible_work_panes(&self) -> Vec<PaneInfo> {
+        let panes = self.sorted_work_panes();
+        if !self.filter_project_only {
+            return panes;
+        }
+        panes
+            .into_iter()
+            .filter(|p| {
+                p.cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|raw| paths_match(&expand_tilde(raw), &self.work_dir))
+                    .unwrap_or(false)
+            })
+            .collect()
     }
 
     fn default_shell_spawn(&self) -> Vec<String> {
@@ -475,12 +619,138 @@ impl App {
         }
     }
 
-    fn dir_leaf(&self) -> String {
+    pub(crate) fn dir_leaf(&self) -> String {
         self.work_dir
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.work_dir.to_string_lossy().to_string())
+    }
+
+    fn current_project_index(&self) -> usize {
+        self.projects
+            .iter()
+            .position(|p| paths_match(&p.path, &self.work_dir))
+            .unwrap_or(0)
+    }
+
+    fn active_run_id(&self) -> Option<String> {
+        self.runs
+            .iter()
+            .find(|r| r.status == "active")
+            .or_else(|| self.runs.first())
+            .map(|r| r.id.clone())
+    }
+
+    fn approval_seq(&self, pane: &PaneInfo, allow: bool) -> &'static str {
+        let is_claude = self
+            .pane_states
+            .get(&pane.pane_id)
+            .and_then(|st| st.provider.as_deref())
+            .is_some_and(|p| p.eq_ignore_ascii_case("claude"))
+            || matches!(pane.kind, PaneKind::Agent(ref a) if a.eq_ignore_ascii_case("claude"));
+        if is_claude {
+            return if allow { "1\r" } else { "n\r" };
+        }
+        if cfg!(windows) {
+            if allow { "y\r" } else { "n\r" }
+        } else if allow {
+            "y\n"
+        } else {
+            "n\n"
+        }
+    }
+
+    fn handle_pane_approval(&mut self, allow: bool) {
+        let Some(sel) = self.selected_work_pane() else {
+            self.status_msg = "No pane selected".into();
+            return;
+        };
+        if matches!(sel.kind, PaneKind::IdleShell | PaneKind::Sidebar) {
+            self.status_msg = format!("No pending approval on pane #{}", sel.pane_id);
+            return;
+        }
+        if let Some(st) = self.pane_states.get(&sel.pane_id)
+            && st.state != "waiting_approval"
+        {
+            self.status_msg = format!("No pending approval on pane #{}", sel.pane_id);
+            return;
+        }
+        let seq = self.approval_seq(&sel, allow);
+        match self.backend.send_text(&sel.pane_id, seq) {
+            Ok(()) => {
+                if let Some(ref store) = self.store {
+                    let next_state = if allow { "working" } else { "idle" };
+                    let _ = store.upsert_pane_state(
+                        &sel.pane_id,
+                        None,
+                        None,
+                        None,
+                        next_state,
+                        None,
+                        None,
+                    );
+                }
+                self.status_msg = if allow {
+                    format!("Approved #{}", sel.pane_id)
+                } else {
+                    format!("Denied #{}", sel.pane_id)
+                };
+                self.refresh(false);
+            }
+            Err(e) => {
+                let verb = if allow { "Approve" } else { "Deny" };
+                self.status_msg = format!("{verb} err: {e}");
+            }
+        }
+    }
+
+    fn execute_palette_input(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let result = if let Some(rest) = trimmed.strip_prefix('!') {
+            let shell_cmd = rest.trim();
+            self.cli_last_cmd = format!("!{shell_cmd}");
+            actions::run_shell_command(shell_cmd, &self.work_dir)
+        } else {
+            let stripped = trimmed
+                .strip_prefix("t0 ")
+                .or_else(|| trimmed.strip_prefix("t0\t"))
+                .unwrap_or(trimmed);
+            self.cli_last_cmd = format!("t0 {stripped}");
+            match actions::split_argv(stripped) {
+                Ok(args) => {
+                    actions::run_t0_subcommand(&args, &self.work_dir, self.config_path.as_deref())
+                }
+                Err(e) => Err(e),
+            }
+        };
+
+        self.cli_scroll = 0;
+        self.tab = ActiveTab::Cli;
+        match result {
+            Ok((ok, out)) => {
+                self.cli_ok = Some(ok);
+                self.cli_output = if out.trim().is_empty() {
+                    "(no output)".to_string()
+                } else {
+                    out
+                };
+                self.status_msg = if ok {
+                    format!("OK: {}", self.cli_last_cmd)
+                } else {
+                    format!("ERR: {}", self.cli_last_cmd)
+                };
+                self.refresh(true);
+            }
+            Err(e) => {
+                self.cli_ok = Some(false);
+                self.cli_output = format!("Error: {e}");
+                self.status_msg = format!("Err: {e}");
+            }
+        }
     }
 
     fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
@@ -522,7 +792,24 @@ impl App {
                             self.work_dir = resolved.canonicalize().unwrap_or(resolved);
                             self.work_dir_changed = true;
                             self.branch = git_branch(&self.work_dir);
-                            self.status_msg = format!("Dir: {}", self.dir_leaf());
+                            let mut save_err = None;
+                            if let Some(ref cfg_path) = self.config_path
+                                && let Err(e) = projects::save_project_to_config(
+                                    &mut self.cfg,
+                                    cfg_path,
+                                    &self.work_dir,
+                                )
+                            {
+                                save_err = Some(e);
+                            }
+                            self.refresh(true);
+                            self.status_msg = match save_err {
+                                Some(e) => format!(
+                                    "Err saving project (dir switched to {}): {e}",
+                                    self.dir_leaf()
+                                ),
+                                None => format!("Dir: {}", self.dir_leaf()),
+                            };
                         } else {
                             self.status_msg = "Path not found".into();
                         }
@@ -531,8 +818,267 @@ impl App {
                 KeyCode::Backspace => {
                     buf.pop();
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char(c) if !c.is_control() => {
                     buf.push(c);
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        if let InputOverlay::ProjectPicker { ref mut selected } = self.overlay {
+            let len = self.projects.len();
+            match code {
+                KeyCode::Esc => {
+                    self.overlay = InputOverlay::None;
+                    self.status_msg = "Cancelled".into();
+                }
+                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                    *selected = (*selected + 1) % len;
+                }
+                KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                    *selected = if *selected == 0 {
+                        len - 1
+                    } else {
+                        *selected - 1
+                    };
+                }
+                KeyCode::Enter => {
+                    let chosen = self.projects.get(*selected).cloned();
+                    self.overlay = InputOverlay::None;
+                    if let Some(proj) = chosen {
+                        if proj.path.is_dir() {
+                            self.work_dir = proj.path.canonicalize().unwrap_or(proj.path);
+                            self.work_dir_changed = true;
+                            self.branch = git_branch(&self.work_dir);
+                            self.refresh(true);
+                            self.status_msg = format!("Project: {}", self.dir_leaf());
+                        } else {
+                            self.status_msg = "Project path not found".into();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        if let InputOverlay::SendPrompt {
+            ref pane_id,
+            ref run_id,
+            reply_to,
+            ref mut buf,
+        } = self.overlay
+        {
+            match code {
+                KeyCode::Esc => {
+                    self.overlay = InputOverlay::None;
+                    self.status_msg = "Cancelled".into();
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    buf.push(c);
+                }
+                KeyCode::Enter => {
+                    let pid = pane_id.clone();
+                    let rid = run_id.clone();
+                    let target_ask = reply_to;
+                    let text = buf.trim().to_string();
+                    self.overlay = InputOverlay::None;
+                    if text.is_empty() {
+                        self.status_msg = "Empty message".into();
+                    } else if let Some(pid) = pid {
+                        let payload = format!("{text}{}", line_ending());
+                        match self.backend.send_text(&pid, &payload) {
+                            Ok(()) => {
+                                self.status_msg = format!("Sent to #{pid}");
+                                self.refresh_preview();
+                            }
+                            Err(e) => self.status_msg = format!("Send err: {e}"),
+                        }
+                    } else if let Some(rid) = rid {
+                        if let Some(ref store) = self.store {
+                            let res = match target_ask {
+                                Some(ask_id) => actions::orch_reply_ask_by_id(
+                                    store,
+                                    self.backend.as_ref(),
+                                    &rid,
+                                    ask_id,
+                                    &text,
+                                ),
+                                None => actions::orch_reply_latest_ask(
+                                    store,
+                                    self.backend.as_ref(),
+                                    &rid,
+                                    &text,
+                                ),
+                            };
+                            match res {
+                                Ok(msg) => {
+                                    self.status_msg = msg;
+                                    self.refresh(false);
+                                }
+                                Err(e) => self.status_msg = format!("Reply err: {e}"),
+                            }
+                        } else {
+                            self.status_msg = "Store unavailable".into();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        if let InputOverlay::GateConfirm {
+            ref gate_id,
+            ref options,
+            ref mut selected,
+            ..
+        } = self.overlay
+        {
+            let len = options.len();
+            match code {
+                KeyCode::Esc => {
+                    self.overlay = InputOverlay::None;
+                    self.status_msg = "Cancelled".into();
+                }
+                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                    *selected = (*selected + 1) % len;
+                }
+                KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                    *selected = if *selected == 0 {
+                        len - 1
+                    } else {
+                        *selected - 1
+                    };
+                }
+                KeyCode::Enter => {
+                    let gid = gate_id.clone();
+                    let chosen = options.get(*selected).cloned();
+                    self.overlay = InputOverlay::None;
+                    if let Some(res) = chosen {
+                        if let Some(ref store) = self.store {
+                            match actions::orch_resolve_open_gate(
+                                store,
+                                self.backend.as_ref(),
+                                &gid,
+                                &res,
+                            ) {
+                                Ok(msg) => {
+                                    self.status_msg = msg;
+                                    self.refresh(false);
+                                }
+                                Err(e) => self.status_msg = format!("Gate err: {e}"),
+                            }
+                        } else {
+                            self.status_msg = "Store unavailable".into();
+                        }
+                    } else {
+                        self.status_msg = "Gate has no declared options".into();
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        if let InputOverlay::FanoutConfirm {
+            ref run_id,
+            ref profile_name,
+            ref repo_root,
+            access_mode,
+            max_workers,
+        } = self.overlay
+        {
+            match code {
+                KeyCode::Esc => {
+                    self.overlay = InputOverlay::None;
+                    self.status_msg = "Cancelled".into();
+                }
+                KeyCode::Enter => {
+                    let rid = run_id.clone();
+                    let pname = profile_name.clone();
+                    let root = repo_root.clone();
+                    let am = access_mode;
+                    let workers = max_workers;
+                    self.overlay = InputOverlay::None;
+                    if let Some(ref store) = self.store {
+                        if let Some(prof) = self
+                            .cfg
+                            .profiles
+                            .iter()
+                            .find(|p| p.name == pname)
+                            .or_else(|| self.cfg.profiles.first())
+                            .cloned()
+                        {
+                            match actions::orch_fanout_current(
+                                store,
+                                self.backend.as_ref(),
+                                &rid,
+                                &prof,
+                                &root,
+                                am,
+                                workers,
+                            ) {
+                                Ok(msg) => {
+                                    self.status_msg = msg;
+                                    self.refresh(false);
+                                }
+                                Err(e) => self.status_msg = format!("Fanout err: {e}"),
+                            }
+                        } else {
+                            self.status_msg = "No configured profile".into();
+                        }
+                    } else {
+                        self.status_msg = "Store unavailable".into();
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        if let InputOverlay::CommandPalette { ref mut buf } = self.overlay {
+            match code {
+                KeyCode::Esc => {
+                    self.overlay = InputOverlay::None;
+                    self.status_msg = "Cancelled".into();
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    buf.push(c);
+                }
+                KeyCode::Enter => {
+                    let cmd = std::mem::take(buf);
+                    self.overlay = InputOverlay::None;
+                    self.execute_palette_input(&cmd);
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        if let InputOverlay::DiffViewer { ref mut scroll, .. } = self.overlay {
+            match code {
+                KeyCode::Esc | KeyCode::Char('v') | KeyCode::Char('q') => {
+                    self.overlay = InputOverlay::None;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *scroll = scroll.saturating_add(1);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *scroll = scroll.saturating_sub(1);
+                }
+                KeyCode::PageDown => {
+                    *scroll = scroll.saturating_add(10);
+                }
+                KeyCode::PageUp => {
+                    *scroll = scroll.saturating_sub(10);
                 }
                 _ => {}
             }
@@ -541,8 +1087,11 @@ impl App {
 
         match code {
             KeyCode::Tab => {
-                self.tab = self.tab.next();
+                self.tab = self.tab.next_for(self.last_wide);
                 self.refresh(false);
+            }
+            KeyCode::Char(':') => {
+                self.overlay = InputOverlay::CommandPalette { buf: String::new() };
             }
             KeyCode::Char('L') => {
                 self.tab = ActiveTab::Launch;
@@ -564,6 +1113,10 @@ impl App {
                 self.tab = ActiveTab::Bots;
                 self.refresh(false);
             }
+            KeyCode::Char('C') if self.last_wide => {
+                self.tab = ActiveTab::Cli;
+                self.refresh(false);
+            }
             KeyCode::Char('?') => {
                 self.overlay = InputOverlay::Onboarding { page: 0 };
             }
@@ -575,6 +1128,24 @@ impl App {
             KeyCode::Char('m') | KeyCode::Char('M') => {
                 self.access_mode = self.access_mode.next();
                 self.status_msg = format!("Access: {}", self.access_mode.label());
+            }
+            KeyCode::Char('R') if self.tab == ActiveTab::Usage => {
+                let args = vec!["usage".to_string(), "--quotas".to_string()];
+                match actions::run_t0_subcommand(&args, &self.work_dir, self.config_path.as_deref())
+                {
+                    Ok((ok, out)) => {
+                        self.cli_last_cmd = "t0 usage --quotas".into();
+                        self.cli_ok = Some(ok);
+                        self.cli_output = out;
+                        self.refresh(true);
+                        self.status_msg = if ok {
+                            "Quotas refreshed".into()
+                        } else {
+                            "Quota refresh err".into()
+                        };
+                    }
+                    Err(e) => self.status_msg = format!("Err: {e}"),
+                }
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 self.refresh(true);
@@ -597,28 +1168,36 @@ impl App {
                 let args = self.default_shell_spawn();
                 self.do_launch("Shell (Tab)", "", &args, ForceLayout::Tab);
             }
+            KeyCode::Char('p') if self.last_wide => {
+                let selected = self.current_project_index();
+                self.overlay = InputOverlay::ProjectPicker { selected };
+            }
             KeyCode::Down | KeyCode::Char('j') if self.tab == ActiveTab::Panes => {
-                let panes = self.sorted_work_panes();
+                let panes = self.visible_work_panes();
                 if !panes.is_empty() {
                     let next = self
                         .pane_state
                         .selected()
                         .map(|i| (i + 1) % panes.len())
                         .unwrap_or(0);
+                    self.selection_cleared = false;
                     self.pane_state.select(Some(next));
                     self.selected_pane_id = Some(panes[next].pane_id.clone());
+                    self.refresh_preview();
                 }
             }
             KeyCode::Up | KeyCode::Char('k') if self.tab == ActiveTab::Panes => {
-                let panes = self.sorted_work_panes();
+                let panes = self.visible_work_panes();
                 if !panes.is_empty() {
                     let prev = self
                         .pane_state
                         .selected()
                         .map(|i| if i == 0 { panes.len() - 1 } else { i - 1 })
                         .unwrap_or(0);
+                    self.selection_cleared = false;
                     self.pane_state.select(Some(prev));
                     self.selected_pane_id = Some(panes[prev].pane_id.clone());
+                    self.refresh_preview();
                 }
             }
             KeyCode::Enter if self.tab == ActiveTab::Panes => {
@@ -648,6 +1227,7 @@ impl App {
                             self.work_dir = resolved.canonicalize().unwrap_or(resolved);
                             self.work_dir_changed = true;
                             self.branch = git_branch(&self.work_dir);
+                            self.refresh(true);
                             self.status_msg = format!("Project: {}", self.dir_leaf());
                         } else {
                             self.status_msg = "Pane dir not found".into();
@@ -656,6 +1236,202 @@ impl App {
                         self.status_msg = "Pane has no cwd".into();
                     }
                 }
+            }
+            KeyCode::Char('v') if self.tab == ActiveTab::Panes => {
+                self.preview_chat = !self.preview_chat;
+                self.refresh_preview();
+                self.status_msg = if self.preview_chat {
+                    "Preview: Chat".into()
+                } else {
+                    "Preview: Terminal".into()
+                };
+            }
+            KeyCode::Char('i') if self.tab == ActiveTab::Panes => {
+                if let Some(sel) = self.selected_work_pane() {
+                    self.overlay = InputOverlay::SendPrompt {
+                        pane_id: Some(sel.pane_id),
+                        run_id: None,
+                        reply_to: None,
+                        buf: String::new(),
+                    };
+                } else {
+                    self.status_msg = "No pane selected".into();
+                }
+            }
+            KeyCode::Char('y') if self.tab == ActiveTab::Panes => {
+                self.handle_pane_approval(true);
+            }
+            KeyCode::Char('N') if self.tab == ActiveTab::Panes => {
+                self.handle_pane_approval(false);
+            }
+            KeyCode::Char('F') if self.tab == ActiveTab::Panes => {
+                self.filter_project_only = !self.filter_project_only;
+                self.sync_pane_selection();
+                self.refresh_preview();
+                self.status_msg = if self.filter_project_only {
+                    "Filter: current project".into()
+                } else {
+                    "Filter: all panes".into()
+                };
+            }
+            KeyCode::Char('i') if self.tab == ActiveTab::Orch => {
+                if let Some(rid) = self.active_run_id() {
+                    let target_ask_id = self
+                        .store
+                        .as_ref()
+                        .and_then(|s| s.list_messages(&rid, true).ok())
+                        .and_then(|msgs| msgs.into_iter().rfind(|m| m.kind == "ask").map(|m| m.id))
+                        .or_else(|| {
+                            self.messages
+                                .iter()
+                                .filter(|m| m.run_id == rid && m.kind == "ask" && !m.consumed)
+                                .max_by_key(|m| m.id)
+                                .map(|m| m.id)
+                        });
+                    if let Some(ask_id) = target_ask_id {
+                        self.overlay = InputOverlay::SendPrompt {
+                            pane_id: None,
+                            run_id: Some(rid),
+                            reply_to: Some(ask_id),
+                            buf: String::new(),
+                        };
+                    } else {
+                        self.status_msg = format!("No open ask in run '{rid}'");
+                    }
+                } else {
+                    self.status_msg = "No orchestration run".into();
+                }
+            }
+            KeyCode::Char('v') if self.tab == ActiveTab::Orch => {
+                let target = self
+                    .dispatches
+                    .iter()
+                    .rev()
+                    .find(|d| d.status == "running" && d.worktree_path.is_some())
+                    .or_else(|| {
+                        self.dispatches
+                            .iter()
+                            .rev()
+                            .find(|d| d.worktree_path.is_some())
+                    })
+                    .cloned();
+                if let Some(d) = target {
+                    match actions::load_dispatch_diff(self.store.as_ref(), &d.id) {
+                        Ok(diff) => {
+                            self.overlay = InputOverlay::DiffViewer {
+                                title: format!(
+                                    "Diff {} ({})",
+                                    d.id,
+                                    d.branch.as_deref().unwrap_or("-")
+                                ),
+                                content: diff,
+                                scroll: 0,
+                            };
+                        }
+                        Err(e) => self.status_msg = format!("Diff err: {e}"),
+                    }
+                } else {
+                    self.status_msg = "No dispatch with worktree".into();
+                }
+            }
+            KeyCode::Char('G') if self.tab == ActiveTab::Orch => {
+                let active_rid = self
+                    .runs
+                    .iter()
+                    .find(|r| r.status == "active")
+                    .map(|r| r.id.as_str());
+                let open_gate = active_rid
+                    .and_then(|rid| {
+                        self.gates
+                            .iter()
+                            .find(|g| g.resolution.is_none() && g.run_id == rid)
+                    })
+                    .or_else(|| self.gates.iter().find(|g| g.resolution.is_none()))
+                    .cloned();
+                if let Some(gate) = open_gate {
+                    if gate.options.is_empty() {
+                        self.status_msg = "Gate has no declared options".into();
+                    } else if self.store.is_none() {
+                        self.status_msg = "Store unavailable".into();
+                    } else {
+                        self.overlay = InputOverlay::GateConfirm {
+                            gate_id: gate.id,
+                            run_id: gate.run_id,
+                            question: gate.question,
+                            options: gate.options,
+                            selected: 0,
+                        };
+                    }
+                } else {
+                    self.status_msg = "No open gates".into();
+                }
+            }
+            KeyCode::Char('F') if self.tab == ActiveTab::Orch => {
+                let active_rid = self
+                    .runs
+                    .iter()
+                    .find(|r| r.status == "active")
+                    .map(|r| r.id.clone());
+                if let Some(rid) = active_rid {
+                    if self.store.is_none() {
+                        self.status_msg = "Store unavailable".into();
+                    } else if let Some(prof) = self.cfg.profiles.first() {
+                        self.overlay = InputOverlay::FanoutConfirm {
+                            run_id: rid,
+                            profile_name: prof.name.clone(),
+                            repo_root: self.work_dir.clone(),
+                            access_mode: self.access_mode,
+                            max_workers: 4,
+                        };
+                    } else {
+                        self.status_msg = "No configured profile".into();
+                    }
+                } else {
+                    self.status_msg = "No active orchestration run".into();
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') if self.tab == ActiveTab::Bots => {
+                if !self.bots.is_empty() {
+                    self.selected_bot_idx = (self.selected_bot_idx + 1) % self.bots.len();
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') if self.tab == ActiveTab::Bots => {
+                if !self.bots.is_empty() {
+                    self.selected_bot_idx = if self.selected_bot_idx == 0 {
+                        self.bots.len() - 1
+                    } else {
+                        self.selected_bot_idx - 1
+                    };
+                }
+            }
+            KeyCode::Enter if self.tab == ActiveTab::Bots => {
+                if let Some(bot) = self.bots.get(self.selected_bot_idx).cloned() {
+                    let args = vec!["bot".into(), "run".into(), bot.name.clone()];
+                    self.cli_last_cmd = format!("t0 bot run {}", bot.name);
+                    match actions::run_t0_subcommand(
+                        &args,
+                        &self.work_dir,
+                        self.config_path.as_deref(),
+                    ) {
+                        Ok((ok, out)) => {
+                            self.cli_ok = Some(ok);
+                            self.cli_output = out;
+                            self.status_msg = if ok {
+                                format!("Bot '{}' ran", bot.name)
+                            } else {
+                                format!("Bot '{}' failed", bot.name)
+                            };
+                            self.refresh(false);
+                        }
+                        Err(e) => self.status_msg = format!("Bot err: {e}"),
+                    }
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') if self.tab == ActiveTab::Cli => {
+                self.cli_scroll = self.cli_scroll.saturating_add(1);
+            }
+            KeyCode::Up | KeyCode::Char('k') if self.tab == ActiveTab::Cli => {
+                self.cli_scroll = self.cli_scroll.saturating_sub(1);
             }
             KeyCode::Char(ch) => {
                 let key = ch.to_ascii_lowercase().to_string();
@@ -721,750 +1497,7 @@ impl App {
     }
 
     fn render(&mut self, f: &mut Frame) {
-        let area = f.area();
-        let bg_block = Block::default().style(Style::default().bg(BG));
-        f.render_widget(bg_block, area);
-
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(7), // Header card
-                Constraint::Length(2), // Tab bar
-                Constraint::Min(8),    // Main content
-                Constraint::Length(4), // Footer keybinds / status
-            ])
-            .margin(1)
-            .split(area);
-
-        self.render_header(f, chunks[0]);
-        self.render_tabs(f, chunks[1]);
-        match self.tab {
-            ActiveTab::Launch => self.render_launch(f, chunks[2]),
-            ActiveTab::Panes => self.render_panes(f, chunks[2]),
-            ActiveTab::Usage => self.render_usage(f, chunks[2]),
-            ActiveTab::Orch => self.render_orch(f, chunks[2]),
-            ActiveTab::Bots => self.render_bots(f, chunks[2]),
-        }
-        self.render_footer(f, chunks[3]);
-
-        match self.overlay {
-            InputOverlay::None => {}
-            InputOverlay::ChangeDir { ref buf } => {
-                let popup = centered_rect(area, area.width.saturating_sub(2).max(16), 3);
-                f.render_widget(Clear, popup);
-                let input = Paragraph::new(buf.as_str())
-                    .style(Style::default().fg(FG).bg(SURFACE))
-                    .block(
-                        Block::default()
-                            .title(" WorkDir (Enter / Esc) ")
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(MINT))
-                            .style(Style::default().bg(SURFACE)),
-                    );
-                f.render_widget(input, popup);
-            }
-            InputOverlay::Onboarding { page } => {
-                self.render_onboarding(f, area, page);
-            }
-        }
-    }
-
-    fn render_onboarding(&self, f: &mut Frame, area: Rect, page: usize) {
-        let popup = centered_rect(
-            area,
-            area.width.saturating_sub(2).max(24),
-            area.height.saturating_sub(4).clamp(11, 18),
-        );
-        f.render_widget(Clear, popup);
-
-        let (heading, body_lines): (&str, Vec<&str>) = match page {
-            0 => (
-                "What is t0",
-                vec![
-                    "Terminal Zero. Harness Zero. Electron Zero.",
-                    "",
-                    "t0 launches unmodified AI CLIs in real",
-                    "terminal panes with SQLite WAL state,",
-                    "report-only hooks, and local MCP.",
-                ],
-            ),
-            1 => (
-                "Projects, Agents & Access",
-                vec![
-                    "[L] Launch profiles (1-9) & shells",
-                    "[c] Change dir   [s] Work/Split/Tab",
-                    "[m] Access Mode: Read-Only / Supervised",
-                    "    / Full Access (bypasses prompts)",
-                    "[P] Panes by project  [p] Adopt dir",
-                ],
-            ),
-            2 => (
-                "Usage, Bots & MCP",
-                vec![
-                    "[U] 14-day tokens & quotas (80%/95%)",
-                    "[B] Bots (~/.t0/bots) & recent runs",
-                    "`t0 bot run` / Telegram & webhooks",
-                    "",
-                    "`t0 mcp` exposes panes, orch & bots.",
-                ],
-            ),
-            3 => (
-                "Orch, Fan-out & Review",
-                vec![
-                    "[O] 1 orchestrator + parallel workers",
-                    "`t0 orch fanout` spawns ready tasks;",
-                    "`t0 orch review-loop` pairs builders",
-                    "with reviewers (`diff` & `comment`).",
-                    "Includes live A2A comms & gates.",
-                ],
-            ),
-            _ => (
-                "Mobile & Host Federation",
-                vec![
-                    "`t0 daemon --qr` starts the 6-tab PWA",
-                    "over Tailscale (Agents/Chat/Orch/",
-                    "Bots/Term/Usage) with Diff review.",
-                    "",
-                    "Use `--host <name>` across machines.",
-                ],
-            ),
-        };
-
-        let mut lines = vec![
-            Line::from(Span::styled(
-                heading,
-                Style::default().fg(MINT).add_modifier(Modifier::BOLD),
-            )),
-            Line::raw(""),
-        ];
-        for l in body_lines {
-            lines.push(Line::from(Span::styled(l, Style::default().fg(FG))));
-        }
-        lines.push(Line::raw(""));
-        lines.push(Line::from(vec![
-            Span::styled("<-/-> ", Style::default().fg(FG_SEC)),
-            Span::styled("page  ", Style::default().fg(FG_DIM)),
-            Span::styled("1-5 ", Style::default().fg(FG_SEC)),
-            Span::styled("jump  ", Style::default().fg(FG_DIM)),
-            Span::styled("Esc/? ", Style::default().fg(FG_SEC)),
-            Span::styled("close", Style::default().fg(FG_DIM)),
-        ]));
-
-        let card = Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .style(Style::default().fg(FG).bg(SURFACE))
-            .block(
-                Block::default()
-                    .title(Span::styled(
-                        format!(" t0 Guide ({}/5) ", page.min(4) + 1),
-                        Style::default().fg(MINT).add_modifier(Modifier::BOLD),
-                    ))
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(MINT))
-                    .style(Style::default().bg(SURFACE)),
-            );
-        f.render_widget(card, popup);
-    }
-
-    fn render_header(&self, f: &mut Frame, area: Rect) {
-        let work = self.work_panes();
-        let idle = work
-            .iter()
-            .filter(|p| p.kind == PaneKind::IdleShell)
-            .count();
-        let agents = work
-            .iter()
-            .filter(|p| matches!(p.kind, PaneKind::Agent(_)))
-            .count();
-
-        let mode_color = match self.mode {
-            LaunchMode::Work => MINT,
-            LaunchMode::Split | LaunchMode::Tab => FG,
-        };
-        let access_color = match self.access_mode {
-            AccessMode::FullAccess => CORAL,
-            AccessMode::Supervised => MINT,
-            AccessMode::ReadOnly => FG_SEC,
-        };
-
-        let mut dir_spans = vec![Span::styled(
-            self.dir_leaf(),
-            Style::default().fg(FG).add_modifier(Modifier::BOLD),
-        )];
-        if let Some(ref b) = self.branch {
-            dir_spans.push(Span::styled(format!(" [{b}]"), Style::default().fg(FG_SEC)));
-        }
-
-        let ts_line = match &self.ts_ip {
-            Some(ip) => Line::from(vec![
-                Span::styled(
-                    format!("{ip}:{}", self.cfg.server.port),
-                    Style::default().fg(FG_SEC),
-                ),
-                Span::styled(
-                    format!("  {}", self.backend.name()),
-                    Style::default().fg(FG_DIM),
-                ),
-            ]),
-            None => Line::from(Span::styled(
-                format!("local  {}", self.backend.name()),
-                Style::default().fg(FG_DIM),
-            )),
-        };
-
-        let lines = vec![
-            Line::from(dir_spans),
-            Line::from(vec![
-                Span::styled(format!("panes:{}", work.len()), Style::default().fg(FG_SEC)),
-                Span::styled(format!(" agents:{agents}"), Style::default().fg(FG)),
-                Span::styled(format!(" idle:{idle}"), Style::default().fg(FG_DIM)),
-            ]),
-            Line::from(vec![
-                Span::styled("mode:", Style::default().fg(FG_DIM)),
-                Span::styled(
-                    self.mode.label(),
-                    Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" [s]", Style::default().fg(FG_DIM)),
-            ]),
-            Line::from(vec![
-                Span::styled("access:", Style::default().fg(FG_DIM)),
-                Span::styled(
-                    self.access_mode.label(),
-                    Style::default()
-                        .fg(access_color)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" [m]", Style::default().fg(FG_DIM)),
-            ]),
-            ts_line,
-        ];
-
-        let card = Paragraph::new(lines).block(
-            Block::default()
-                .title(Span::styled(
-                    " t0 ",
-                    Style::default().fg(FG).add_modifier(Modifier::BOLD),
-                ))
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(BORDER))
-                .style(Style::default().bg(SURFACE)),
-        );
-        f.render_widget(card, area);
-    }
-
-    fn render_tabs(&self, f: &mut Frame, area: Rect) {
-        let style_for = |t: ActiveTab| {
-            if self.tab == t {
-                Style::default()
-                    .fg(FG)
-                    .bg(SEL_BG)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(FG_DIM)
-            }
-        };
-        let line = Line::from(vec![
-            Span::styled(" L ", style_for(ActiveTab::Launch)),
-            Span::styled(" P ", style_for(ActiveTab::Panes)),
-            Span::styled(" U ", style_for(ActiveTab::Usage)),
-            Span::styled(" O ", style_for(ActiveTab::Orch)),
-            Span::styled(" B ", style_for(ActiveTab::Bots)),
-            Span::styled("  [Tab]", Style::default().fg(FG_DIM)),
-        ]);
-        f.render_widget(Paragraph::new(line), area);
-    }
-
-    fn render_launch(&self, f: &mut Frame, area: Rect) {
-        let mut lines: Vec<Line> = Vec::new();
-        let mut last_group = String::new();
-
-        for p in &self.cfg.profiles {
-            if p.group != last_group {
-                if !lines.is_empty() {
-                    lines.push(Line::raw(""));
-                }
-                lines.push(Line::from(Span::styled(
-                    p.group.clone(),
-                    Style::default().fg(FG_DIM).add_modifier(Modifier::BOLD),
-                )));
-                last_group = p.group.clone();
-            }
-            lines.push(Line::from(vec![
-                Span::styled(format!(" [{}] ", p.key), Style::default().fg(FG_SEC)),
-                Span::styled(p.name.clone(), Style::default().fg(FG)),
-            ]));
-        }
-
-        if !self.cfg.shells.is_empty() {
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(
-                "SHELLS",
-                Style::default().fg(FG_DIM).add_modifier(Modifier::BOLD),
-            )));
-            for s in &self.cfg.shells {
-                lines.push(Line::from(vec![
-                    Span::styled(format!(" [{}] ", s.key), Style::default().fg(FG_SEC)),
-                    Span::styled(s.name.clone(), Style::default().fg(FG)),
-                ]));
-            }
-        }
-
-        lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(
-            "LAYOUT",
-            Style::default().fg(FG_DIM).add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(vec![
-            Span::styled(" [d] ", Style::default().fg(FG_SEC)),
-            Span::styled("split right", Style::default().fg(FG)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(" [e] ", Style::default().fg(FG_SEC)),
-            Span::styled("split down", Style::default().fg(FG)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(" [t] ", Style::default().fg(FG_SEC)),
-            Span::styled("new tab", Style::default().fg(FG)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(" [c] ", Style::default().fg(FG_SEC)),
-            Span::styled("cd dir", Style::default().fg(FG)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(" [r] ", Style::default().fg(FG_SEC)),
-            Span::styled("refresh", Style::default().fg(FG)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(" [q] ", Style::default().fg(FG_SEC)),
-            Span::styled("quit", Style::default().fg(FG)),
-        ]));
-
-        f.render_widget(Paragraph::new(lines), area);
-    }
-
-    fn render_panes(&mut self, f: &mut Frame, area: Rect) {
-        let work = self.sorted_work_panes();
-        if work.is_empty() {
-            let msg = if self.backend.capabilities().can_list {
-                "No work panes in this tab.\nPress 1-9 or d/e to open one."
-            } else {
-                "Host terminal has no pane list IPC.\nUse Launch tab (1-9, d/e/t) to spawn."
-            };
-            f.render_widget(Paragraph::new(msg).style(Style::default().fg(FG_DIM)), area);
-            return;
-        }
-
-        let items: Vec<ListItem> = work
-            .iter()
-            .map(|p| {
-                let project = cwd_project_leaf(p.cwd.as_deref());
-                let badge = self
-                    .pane_states
-                    .get(&p.pane_id)
-                    .map(|st| match st.state.as_str() {
-                        "waiting_approval" => ("APPR ", MINT),
-                        "waiting_question" => ("ASK ", FG),
-                        "working" => ("WORK ", MINT),
-                        "done" => ("DONE ", FG_SEC),
-                        "error" => ("ERR ", CORAL),
-                        _ => ("", FG_DIM),
-                    });
-                let title = if p.title.is_empty() {
-                    "(shell)".to_string()
-                } else {
-                    p.title.clone()
-                };
-                let mut spans = vec![
-                    Span::styled(format!("#{} ", p.pane_id), Style::default().fg(FG_DIM)),
-                    Span::styled(format!("[{project}] "), Style::default().fg(FG_SEC)),
-                ];
-                if let Some((tag, tcolor)) = badge
-                    && !tag.is_empty()
-                {
-                    spans.push(Span::styled(
-                        tag,
-                        Style::default().fg(tcolor).add_modifier(Modifier::BOLD),
-                    ));
-                }
-                spans.push(Span::styled(title, Style::default().fg(FG)));
-                ListItem::new(Line::from(spans))
-            })
-            .collect();
-
-        let list = List::new(items)
-            .highlight_style(Style::default().bg(SEL_BG).add_modifier(Modifier::BOLD))
-            .block(
-                Block::default()
-                    .title(Span::styled(
-                        " Enter:focus  p:project  x:kill ",
-                        Style::default().fg(FG_DIM),
-                    ))
-                    .borders(Borders::TOP)
-                    .border_style(Style::default().fg(BORDER)),
-            );
-        f.render_stateful_widget(list, area, &mut self.pane_state);
-    }
-
-    fn render_usage(&self, f: &mut Frame, area: Rect) {
-        let mut lines: Vec<Line> = Vec::new();
-        lines.push(Line::from(Span::styled(
-            "QUOTAS",
-            Style::default().fg(FG_DIM).add_modifier(Modifier::BOLD),
-        )));
-        if self.quotas.is_empty() {
-            lines.push(Line::from(Span::styled(
-                " No quota readings yet.",
-                Style::default().fg(FG_DIM),
-            )));
-            lines.push(Line::from(Span::styled(
-                " Run `t0 usage --quotas`",
-                Style::default().fg(FG_DIM),
-            )));
-        } else {
-            for q in self.quotas.iter().take(10) {
-                let (color, tag) = if q.used_percent >= 95.0 {
-                    (CORAL, " PAUSE")
-                } else if q.used_percent >= 80.0 {
-                    (FG, " WARN")
-                } else {
-                    (MINT, "")
-                };
-                let bar = quota_bar(q.used_percent);
-                lines.push(Line::from(vec![
-                    Span::styled(format!(" {:<10} ", q.profile), Style::default().fg(FG)),
-                    Span::styled(format!("{bar} "), Style::default().fg(color)),
-                    Span::styled(
-                        format!("{:>5.1}%", q.used_percent),
-                        Style::default()
-                            .fg(color)
-                            .add_modifier(if q.used_percent >= 80.0 {
-                                Modifier::BOLD
-                            } else {
-                                Modifier::empty()
-                            }),
-                    ),
-                    Span::styled(
-                        format!(" {}{tag}", q.window_name),
-                        Style::default().fg(if q.used_percent >= 95.0 {
-                            CORAL
-                        } else {
-                            FG_DIM
-                        }),
-                    ),
-                ]));
-            }
-        }
-
-        lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(
-            "RECENT TOKENS (14d)",
-            Style::default().fg(FG_DIM).add_modifier(Modifier::BOLD),
-        )));
-        if self.usage_daily.is_empty() {
-            lines.push(Line::from(Span::styled(
-                " Run `t0 usage` to scan",
-                Style::default().fg(FG_DIM),
-            )));
-        } else {
-            for row in self.usage_daily.iter().take(8) {
-                let total_k = (row.input_tokens + row.output_tokens) / 1000;
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!(" {} ", row.day.get(5..).unwrap_or(&row.day)),
-                        Style::default().fg(FG_DIM),
-                    ),
-                    Span::styled(format!("{:<10} ", row.profile), Style::default().fg(FG)),
-                    Span::styled(format!("{total_k}k"), Style::default().fg(FG)),
-                ]));
-            }
-        }
-
-        let block = Paragraph::new(lines).block(
-            Block::default()
-                .title(Span::styled(" Usage ", Style::default().fg(FG_DIM)))
-                .borders(Borders::TOP)
-                .border_style(Style::default().fg(BORDER)),
-        );
-        f.render_widget(block, area);
-    }
-
-    fn render_orch(&self, f: &mut Frame, area: Rect) {
-        let mut lines: Vec<Line> = Vec::new();
-        lines.push(Line::from(Span::styled(
-            "RUNS & TASKS",
-            Style::default().fg(FG_DIM).add_modifier(Modifier::BOLD),
-        )));
-        if self.runs.is_empty() {
-            lines.push(Line::from(Span::styled(
-                " No orchestration runs.",
-                Style::default().fg(FG_DIM),
-            )));
-            lines.push(Line::from(Span::styled(
-                " Run `t0 orch run-create --help`",
-                Style::default().fg(FG_DIM),
-            )));
-        } else {
-            for r in self.runs.iter().take(4) {
-                lines.push(Line::from(vec![
-                    Span::styled(format!(" {} ", r.id), Style::default().fg(FG_SEC)),
-                    Span::styled(r.name.clone(), Style::default().fg(FG)),
-                ]));
-                for t in self.tasks.iter().filter(|t| t.run_id == r.id).take(5) {
-                    let color = match t.status.as_str() {
-                        "completed" => FG_SEC,
-                        "running" | "leased" => MINT,
-                        "ready" => FG,
-                        "failed" => CORAL,
-                        _ => FG_DIM,
-                    };
-                    let dispatch = t
-                        .owner_dispatch_id
-                        .as_deref()
-                        .and_then(|did| self.dispatches.iter().find(|d| d.id == did))
-                        .or_else(|| self.dispatches.iter().rfind(|d| d.task_id == t.id));
-                    let prefix = if t.parent_task_id.is_some() {
-                        format!("     ↳ [{}] ", t.status)
-                    } else {
-                        format!("   [{}] ", t.status)
-                    };
-                    let mut spans = vec![Span::styled(prefix, Style::default().fg(color))];
-                    if let Some(ref role) = t.role
-                        && !role.trim().is_empty()
-                    {
-                        spans.push(Span::styled(
-                            format!("[{role}] "),
-                            Style::default().fg(FG_SEC),
-                        ));
-                    }
-                    spans.push(Span::styled(t.name.clone(), Style::default().fg(FG_SEC)));
-                    if let Some(d) = dispatch {
-                        let mut meta = vec![d.profile.clone()];
-                        if let Some(ref pid) = d.pane_id {
-                            meta.push(format!("#{pid}"));
-                        }
-                        if let Some(ref br) = d.branch {
-                            meta.push(br.clone());
-                        }
-                        spans.push(Span::styled(
-                            format!(" ({})", meta.join(" ")),
-                            Style::default().fg(FG_DIM),
-                        ));
-                        if let Some(ref am) = d.access_mode
-                            && !am.trim().is_empty()
-                        {
-                            let (short, am_color) = match am.as_str() {
-                                "read_only" => ("ro", FG_SEC),
-                                "supervised" => ("sup", MINT),
-                                "full_access" => ("full", CORAL),
-                                other => (other, FG_DIM),
-                            };
-                            spans.push(Span::styled(
-                                format!(" [{short}]"),
-                                Style::default().fg(am_color),
-                            ));
-                        }
-                    }
-                    lines.push(Line::from(spans));
-                }
-            }
-        }
-
-        if !self.messages.is_empty() {
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(
-                "A2A COMMS",
-                Style::default().fg(FG).add_modifier(Modifier::BOLD),
-            )));
-            let mut sorted_msgs: Vec<&MessageRecord> = self.messages.iter().collect();
-            sorted_msgs.sort_by_key(|m| m.id);
-            let start = sorted_msgs.len().saturating_sub(6);
-            for m in &sorted_msgs[start..] {
-                let (tag, tcolor) = match m.kind.as_str() {
-                    "ask" => (
-                        format!("[ask #{}]", m.id),
-                        if m.consumed { FG_DIM } else { MINT },
-                    ),
-                    "reply" => (
-                        match m.reply_to {
-                            Some(id) => format!("[reply ->#{id}]"),
-                            None => "[reply]".to_string(),
-                        },
-                        FG_SEC,
-                    ),
-                    "done" => ("[done]".to_string(), MINT),
-                    "failed" => ("[failed]".to_string(), CORAL),
-                    other => (format!("[{other}]"), FG_DIM),
-                };
-                let mut spans = vec![Span::styled(
-                    format!(" {tag} "),
-                    Style::default().fg(tcolor).add_modifier(Modifier::BOLD),
-                )];
-                if let Some(ref tid) = m.task_id {
-                    spans.push(Span::styled(
-                        format!("{tid}: "),
-                        Style::default().fg(FG_DIM),
-                    ));
-                }
-                spans.push(Span::styled(m.body.clone(), Style::default().fg(FG)));
-                lines.push(Line::from(spans));
-            }
-        }
-
-        let open_gates: Vec<_> = self
-            .gates
-            .iter()
-            .filter(|g| g.resolution.is_none())
-            .collect();
-        if !open_gates.is_empty() {
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(
-                "APPROVALS",
-                Style::default().fg(FG).add_modifier(Modifier::BOLD),
-            )));
-            for g in open_gates.iter().take(4) {
-                lines.push(Line::from(vec![
-                    Span::styled(format!(" ? {} ", g.id), Style::default().fg(MINT)),
-                    Span::styled(g.question.clone(), Style::default().fg(FG)),
-                ]));
-            }
-        }
-
-        let block = Paragraph::new(lines).block(
-            Block::default()
-                .title(Span::styled(" Orch & A2A ", Style::default().fg(FG_DIM)))
-                .borders(Borders::TOP)
-                .border_style(Style::default().fg(BORDER)),
-        );
-        f.render_widget(block, area);
-    }
-
-    fn render_bots(&self, f: &mut Frame, area: Rect) {
-        let mut lines: Vec<Line> = Vec::new();
-        lines.push(Line::from(Span::styled(
-            "BOTS",
-            Style::default().fg(FG_DIM).add_modifier(Modifier::BOLD),
-        )));
-        if self.bots.is_empty() {
-            lines.push(Line::from(Span::styled(
-                " No bots under ~/.t0/bots/",
-                Style::default().fg(FG_DIM),
-            )));
-            lines.push(Line::from(Span::styled(
-                " Run `t0 bot init <name>`",
-                Style::default().fg(FG_DIM),
-            )));
-        } else {
-            for b in self.bots.iter().take(8) {
-                let (state_lbl, state_color) = if b.enabled {
-                    ("on", MINT)
-                } else {
-                    ("off", FG_DIM)
-                };
-                let sched = b.schedule.as_deref().unwrap_or("manual");
-                lines.push(Line::from(vec![
-                    Span::styled(format!(" {} ", b.name), Style::default().fg(FG)),
-                    Span::styled(format!("[{}] ", b.profile), Style::default().fg(FG_SEC)),
-                    Span::styled(format!("{sched} "), Style::default().fg(FG_DIM)),
-                    Span::styled(state_lbl, Style::default().fg(state_color)),
-                ]));
-            }
-        }
-
-        lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(
-            "RECENT RUNS",
-            Style::default().fg(FG_DIM).add_modifier(Modifier::BOLD),
-        )));
-        if self.bot_runs.is_empty() {
-            lines.push(Line::from(Span::styled(
-                " No bot runs recorded.",
-                Style::default().fg(FG_DIM),
-            )));
-        } else {
-            for r in self.bot_runs.iter().take(10) {
-                let scolor = match r.status.as_str() {
-                    "ok" | "done" | "completed" => MINT,
-                    "failed" | "error" => CORAL,
-                    "running" => FG,
-                    _ => FG_DIM,
-                };
-                let mut spans = vec![
-                    Span::styled(
-                        format!(" [{}] ", r.status),
-                        Style::default().fg(scolor).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!("{} ", r.bot_name), Style::default().fg(FG)),
-                    Span::styled(format!("({})", r.trigger), Style::default().fg(FG_DIM)),
-                ];
-                if let Some(ref pid) = r.pane_id {
-                    spans.push(Span::styled(
-                        format!(" #{pid}"),
-                        Style::default().fg(FG_SEC),
-                    ));
-                }
-                if let Some(ref summary) = r.summary
-                    && !summary.trim().is_empty()
-                {
-                    let trimmed: String = summary.trim().chars().take(28).collect();
-                    spans.push(Span::styled(
-                        format!(" {trimmed}"),
-                        Style::default().fg(FG_DIM),
-                    ));
-                }
-                lines.push(Line::from(spans));
-            }
-        }
-
-        let block = Paragraph::new(lines).block(
-            Block::default()
-                .title(Span::styled(" Bots ", Style::default().fg(FG_DIM)))
-                .borders(Borders::TOP)
-                .border_style(Style::default().fg(BORDER)),
-        );
-        f.render_widget(block, area);
-    }
-
-    fn render_footer(&self, f: &mut Frame, area: Rect) {
-        let mut lines = vec![
-            Line::from(vec![
-                Span::styled("^Sp+hjkl ", Style::default().fg(FG_SEC)),
-                Span::styled("move  ", Style::default().fg(FG_DIM)),
-                Span::styled("^Sp+z ", Style::default().fg(FG_SEC)),
-                Span::styled("zoom  ", Style::default().fg(FG_DIM)),
-                Span::styled("[?] ", Style::default().fg(FG_SEC)),
-                Span::styled("guide", Style::default().fg(FG_DIM)),
-            ]),
-            Line::from(vec![
-                Span::styled("^Sp+x ", Style::default().fg(FG_SEC)),
-                Span::styled("close  ", Style::default().fg(FG_DIM)),
-                Span::styled("^Sp+m ", Style::default().fg(FG_SEC)),
-                Span::styled("menu", Style::default().fg(FG_DIM)),
-            ]),
-        ];
-        if !self.status_msg.is_empty() {
-            lines.push(Line::from(Span::styled(
-                self.status_msg.clone(),
-                Style::default().fg(MINT),
-            )));
-        }
-        let foot = Paragraph::new(lines).block(
-            Block::default()
-                .borders(Borders::TOP)
-                .border_style(Style::default().fg(BORDER)),
-        );
-        f.render_widget(foot, area);
-    }
-}
-
-fn centered_rect(r: Rect, width: u16, height: u16) -> Rect {
-    let w = width.min(r.width);
-    let h = height.min(r.height);
-    Rect {
-        x: r.x + r.width.saturating_sub(w) / 2,
-        y: r.y + r.height.saturating_sub(h) / 2,
-        width: w,
-        height: h,
+        render::render_app(self, f);
     }
 }
 
@@ -1478,10 +1511,12 @@ impl Drop for TerminalGuard {
     }
 }
 
-pub fn run_sidebar(
+pub fn run_cockpit(
     cfg: T0Config,
+    config_path: Option<&Path>,
     backend: Box<dyn TerminalBackend>,
     work_dir: &Path,
+    force_sidebar: bool,
 ) -> Result<PathBuf> {
     enable_raw_mode()?;
     let _guard = TerminalGuard;
@@ -1490,7 +1525,20 @@ pub fn run_sidebar(
     let term_backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(term_backend)?;
 
+    let size = terminal.size()?;
+    let wide = !force_sidebar && size.width >= 84 && size.height >= 20;
+
     let mut app = App::new(cfg, backend, work_dir.to_path_buf());
+    app.config_path = config_path.map(PathBuf::from);
+    app.force_sidebar = force_sidebar;
+    app.last_wide = wide;
+    app.tab = if wide {
+        ActiveTab::Panes
+    } else {
+        ActiveTab::Launch
+    };
+    app.refresh(true);
+
     let tick = Duration::from_millis(250);
     let refresh_every = Duration::from_millis(1500);
 
@@ -1510,10 +1558,19 @@ pub fn run_sidebar(
     }
 }
 
+pub fn run_sidebar(
+    cfg: T0Config,
+    backend: Box<dyn TerminalBackend>,
+    work_dir: &Path,
+) -> Result<PathBuf> {
+    run_cockpit(cfg, None, backend, work_dir, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::process::Command;
     use std::sync::{Arc, Mutex};
     use t0_core::{GeneralConfig, HooksConfig, ProfileConfig, ServerConfig};
     use t0_terminal::{Capabilities, SplitDirection};
@@ -1523,6 +1580,7 @@ mod tests {
         sent: Mutex<Vec<String>>,
         splits: Mutex<Vec<Vec<String>>>,
         panes: Mutex<Vec<PaneInfo>>,
+        pane_text: Mutex<String>,
     }
 
     struct SharedMock(Arc<RecordingBackend>);
@@ -1557,7 +1615,7 @@ mod tests {
             _start_line: Option<i32>,
             _escapes: bool,
         ) -> Result<String> {
-            Ok(String::new())
+            Ok(self.0.pane_text.lock().unwrap().clone())
         }
 
         fn send_text(&self, _pane_id: &str, text: &str) -> Result<()> {
@@ -1589,6 +1647,21 @@ mod tests {
         fn kill_pane(&self, _pane_id: &str) -> Result<()> {
             Ok(())
         }
+    }
+
+    fn render_to_string(app: &mut App, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
     }
 
     #[test]
@@ -1631,6 +1704,7 @@ mod tests {
                 access_mode: AccessMode::Supervised,
             }],
             shells: Vec::new(),
+            projects: Vec::new(),
         };
 
         let mut app = App::new(cfg, Box::new(SharedMock(rec.clone())), PathBuf::from("."));
@@ -1726,6 +1800,7 @@ mod tests {
             hosts: BTreeMap::new(),
             profiles: Vec::new(),
             shells: Vec::new(),
+            projects: Vec::new(),
         }
     }
 
@@ -1909,18 +1984,7 @@ mod tests {
             created_at: 4,
         });
 
-        let backend = ratatui::backend::TestBackend::new(76, 28);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| app.render(f)).unwrap();
-
-        let buf = terminal.backend().buffer();
-        let mut rendered = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                rendered.push_str(buf[(x, y)].symbol());
-            }
-            rendered.push('\n');
-        }
+        let rendered = render_to_string(&mut app, 76, 28);
 
         assert!(
             rendered.contains("[builder] Implement API"),
@@ -2029,32 +2093,13 @@ mod tests {
             });
         }
 
-        let backend = ratatui::backend::TestBackend::new(60, 30);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| app.render(f)).unwrap();
-
-        let buf = terminal.backend().buffer();
-        let mut rendered = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                rendered.push_str(buf[(x, y)].symbol());
-            }
-            rendered.push('\n');
-        }
+        let rendered = render_to_string(&mut app, 60, 30);
         assert!(!rendered.contains("msg-02-old"), "rendered:\n{rendered}");
         assert!(rendered.contains("msg-10"), "rendered:\n{rendered}");
         assert!(rendered.contains("msg-15"), "rendered:\n{rendered}");
 
         app.tab = ActiveTab::Usage;
-        terminal.draw(|f| app.render(f)).unwrap();
-        let buf2 = terminal.backend().buffer();
-        let mut rendered_usage = String::new();
-        for y in 0..buf2.area.height {
-            for x in 0..buf2.area.width {
-                rendered_usage.push_str(buf2[(x, y)].symbol());
-            }
-            rendered_usage.push('\n');
-        }
+        let rendered_usage = render_to_string(&mut app, 60, 30);
         assert!(
             rendered_usage.contains("RECENT TOKENS (14d)"),
             "rendered_usage:\n{rendered_usage}"
@@ -2099,6 +2144,7 @@ mod tests {
                 access_mode: AccessMode::Supervised,
             }],
             shells: Vec::new(),
+            projects: Vec::new(),
         };
 
         let mut app = App::new(cfg, Box::new(SharedMock(rec.clone())), PathBuf::from("."));
@@ -2196,18 +2242,7 @@ enabled = true
         app.handle_key(KeyCode::Char('b'), KeyModifiers::NONE);
         assert_eq!(app.tab, ActiveTab::Bots);
 
-        let backend = ratatui::backend::TestBackend::new(64, 24);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| app.render(f)).unwrap();
-
-        let buf = terminal.backend().buffer();
-        let mut rendered = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                rendered.push_str(buf[(x, y)].symbol());
-            }
-            rendered.push('\n');
-        }
+        let rendered = render_to_string(&mut app, 64, 24);
 
         assert!(rendered.contains("L  P  U  O  B"), "rendered:\n{rendered}");
         assert!(
@@ -2223,6 +2258,607 @@ enabled = true
             rendered.contains("[ok] triage (manual) #17 Checked 3 PRs"),
             "rendered:\n{rendered}"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cockpit_renders_three_column_layout_at_140x40_and_sidebar_at_32x30() {
+        let rec = Arc::new(RecordingBackend::default());
+        let mut app = App::new(test_config(), Box::new(SharedMock(rec)), PathBuf::from("."));
+        app.tab = ActiveTab::Panes;
+        app.status_msg = "Status line visible".into();
+
+        // Wide Cockpit layout (140x40)
+        let wide = render_to_string(&mut app, 140, 40);
+        assert!(app.last_wide);
+        assert!(wide.contains("PROJECTS [p]"), "wide:\n{wide}");
+        assert!(wide.contains("PANES"), "wide:\n{wide}");
+        assert!(wide.contains("QUICK LAUNCH"), "wide:\n{wide}");
+        assert!(wide.contains("QUOTAS"), "wide:\n{wide}");
+        assert!(wide.contains("[P] Agents"), "wide:\n{wide}");
+        assert!(wide.contains("[O] Orch & A2A"), "wide:\n{wide}");
+        assert!(wide.contains("[C] CLI"), "wide:\n{wide}");
+        assert!(wide.contains("Status line visible"), "wide:\n{wide}");
+
+        // Sidebar fallback (32x30)
+        let narrow = render_to_string(&mut app, 32, 30);
+        assert!(!app.last_wide);
+        assert!(narrow.contains("L  P  U  O  B"), "narrow:\n{narrow}");
+        assert!(!narrow.contains("QUICK LAUNCH"), "narrow:\n{narrow}");
+
+        // Stress-test viewports without panics (tiny 24x12, 120x35, 200x50)
+        let _ = render_to_string(&mut app, 24, 12);
+        let _ = render_to_string(&mut app, 120, 35);
+        let _ = render_to_string(&mut app, 200, 50);
+
+        // Forced sidebar stays narrow even at 140x40.
+        app.force_sidebar = true;
+        let forced = render_to_string(&mut app, 140, 40);
+        assert!(!app.last_wide);
+        assert!(forced.contains("L  P  U  O  B"), "forced:\n{forced}");
+    }
+
+    #[test]
+    fn project_picker_switches_active_project_and_updates_workdir() {
+        let base = std::env::temp_dir().join(format!("t0-tui-picker-{}", std::process::id()));
+        let proj_a = base.join("alpha-proj");
+        let proj_b = base.join("beta-proj");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let mut cfg = test_config();
+        cfg.projects = vec![
+            proj_a.to_string_lossy().to_string(),
+            proj_b.to_string_lossy().to_string(),
+        ];
+
+        let rec = Arc::new(RecordingBackend::default());
+        let mut app = App::new(cfg, Box::new(SharedMock(rec)), proj_a.clone());
+        app.tab = ActiveTab::Panes;
+        let _ = render_to_string(&mut app, 140, 40);
+        assert!(app.last_wide);
+
+        // Press 'p' in wide Cockpit mode to open ProjectPicker.
+        app.handle_key(KeyCode::Char('p'), KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::ProjectPicker { .. }));
+        let overlay_render = render_to_string(&mut app, 140, 40);
+        assert!(
+            overlay_render.contains("Switch Project"),
+            "overlay:\n{overlay_render}"
+        );
+
+        // Move down to beta-proj and press Enter.
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::None));
+        assert_eq!(app.dir_leaf(), "beta-proj");
+        assert!(app.work_dir_changed);
+        assert_eq!(app.status_msg, "Project: beta-proj");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn command_palette_executes_command_and_refuses_nested_ui() {
+        let rec = Arc::new(RecordingBackend::default());
+        let mut app = App::new(test_config(), Box::new(SharedMock(rec)), PathBuf::from("."));
+        let _ = render_to_string(&mut app, 140, 40);
+
+        // 1. Refuse nested `ui` command cleanly.
+        app.handle_key(KeyCode::Char(':'), KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::CommandPalette { .. }));
+        for c in "ui".chars() {
+            app.handle_key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.tab, ActiveTab::Cli);
+        assert_eq!(app.cli_ok, Some(false));
+        assert!(
+            app.cli_output.contains("refusing to run"),
+            "cli_output={}",
+            app.cli_output
+        );
+
+        // 2. Execute shell command via `!` prefix.
+        app.handle_key(KeyCode::Char(':'), KeyModifiers::NONE);
+        for c in "!echo cockpit-ok".chars() {
+            app.handle_key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.tab, ActiveTab::Cli);
+        assert_eq!(app.cli_ok, Some(true));
+        assert!(
+            app.cli_output.contains("cockpit-ok"),
+            "cli_output={}",
+            app.cli_output
+        );
+        let rendered = render_to_string(&mut app, 140, 40);
+        assert!(rendered.contains("cockpit-ok"), "rendered:\n{rendered}");
+    }
+
+    #[test]
+    fn agents_view_toggles_terminal_and_chat_preview_and_sends_reply_and_approval() {
+        let base = std::env::temp_dir().join(format!("t0-tui-agents-{}", std::process::id()));
+        let claude_home = base.join("claude-home");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&claude_home).unwrap();
+        let session_file = claude_home.join("session.jsonl");
+        std::fs::write(
+            &session_file,
+            r#"{"type":"user","message":{"content":"Check tests"}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"All 42 tests pass"}]}}
+"#,
+        )
+        .unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_pane_state(
+                "5",
+                Some("claude-work"),
+                Some("claude"),
+                None,
+                "waiting_approval",
+                Some("Run cargo test"),
+                Some(&session_file.to_string_lossy()),
+            )
+            .unwrap();
+
+        let rec = Arc::new(RecordingBackend::default());
+        *rec.pane_text.lock().unwrap() = "live terminal line 1\nlive terminal line 2".into();
+        rec.panes.lock().unwrap().push(PaneInfo {
+            pane_id: "5".into(),
+            tab_id: "0".into(),
+            window_id: "0".into(),
+            title: "claude".into(),
+            cwd: None,
+            cols: 120,
+            rows: 40,
+            is_active: true,
+            kind: PaneKind::Agent("claude".into()),
+        });
+
+        let mut cfg = test_config();
+        cfg.profiles.push(ProfileConfig {
+            key: "1".into(),
+            group: "CLAUDE".into(),
+            name: "claude-work".into(),
+            provider: "claude".into(),
+            shell_command: "claude".into(),
+            spawn_args: vec!["claude".into()],
+            home: Some(claude_home.to_string_lossy().to_string()),
+            env: BTreeMap::new(),
+            access_mode: AccessMode::Supervised,
+        });
+
+        let mut app = App::new(cfg, Box::new(SharedMock(rec.clone())), PathBuf::from("."));
+        app.store = Some(store);
+        app.tab = ActiveTab::Panes;
+        app.refresh(false);
+
+        let term_render = render_to_string(&mut app, 140, 40);
+        assert!(
+            term_render.contains("live terminal line 2"),
+            "term_render:\n{term_render}"
+        );
+
+        // Toggle to confined Chat Transcript preview (`v`).
+        app.handle_key(KeyCode::Char('v'), KeyModifiers::NONE);
+        assert!(app.preview_chat);
+        let chat_render = render_to_string(&mut app, 140, 40);
+        assert!(
+            chat_render.contains("you > Check tests"),
+            "chat_render:\n{chat_render}"
+        );
+        assert!(
+            chat_render.contains("ai  > All 42 tests pass"),
+            "chat_render:\n{chat_render}"
+        );
+
+        // Send prompt (`i`), approve (`y`), verify `N` is blocked once `working`, then deny (`N`) when `waiting_approval`.
+        app.handle_key(KeyCode::Char('i'), KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::SendPrompt { .. }));
+        for c in "ship it".chars() {
+            app.handle_key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('y'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('N'), KeyModifiers::NONE);
+        assert_eq!(app.status_msg, "No pending approval on pane #5");
+
+        app.store
+            .as_ref()
+            .unwrap()
+            .upsert_pane_state(
+                "5",
+                Some("claude-work"),
+                Some("claude"),
+                None,
+                "waiting_approval",
+                Some("Allow edit?"),
+                Some(&session_file.to_string_lossy()),
+            )
+            .unwrap();
+        app.refresh(false);
+        app.handle_key(KeyCode::Char('N'), KeyModifiers::NONE);
+
+        let sent = rec.sent.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert!(sent[0].starts_with("ship it"));
+        assert_eq!(sent[1], "1\r");
+        assert_eq!(sent[2], "n\r");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn orch_view_diff_and_bots_view_selection_render_cleanly() {
+        let base = std::env::temp_dir().join(format!("t0-tui-orchdiff-{}", std::process::id()));
+        let repo = base.join("repo");
+        let bots_dir = base.join("bots");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(bots_dir.join("alpha-bot")).unwrap();
+        std::fs::create_dir_all(bots_dir.join("beta-bot")).unwrap();
+        std::fs::write(
+            bots_dir.join("alpha-bot").join("bot.toml"),
+            "name = \"alpha-bot\"\nprofile = \"codex\"\nenabled = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bots_dir.join("beta-bot").join("bot.toml"),
+            "name = \"beta-bot\"\nprofile = \"claude\"\nenabled = false\n",
+        )
+        .unwrap();
+
+        // Initialize a real git repo with a modified tracked file so diff_worktree succeeds.
+        for args in [
+            vec!["init"],
+            vec!["config", "user.email", "t0@example.com"],
+            vec!["config", "user.name", "t0"],
+        ] {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-m", "init"]] {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        std::fs::write(repo.join("README.md"), "hello\nworld\n").unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        store.create_run("r1", "Run 1", "Obj").unwrap();
+        store
+            .create_task("t1", "r1", "Task 1", "Spec", &[])
+            .unwrap();
+        store.claim_task_lease("t1", "d1", 600).unwrap();
+        store
+            .record_dispatch(&DispatchRecord {
+                id: "d1".into(),
+                task_id: "t1".into(),
+                pane_id: Some("9".into()),
+                profile: "codex".into(),
+                worktree_path: Some(repo.to_string_lossy().to_string()),
+                branch: Some("t0/d1".into()),
+                status: "running".into(),
+                started_at: 1,
+                finished_at: None,
+                parent_dispatch_id: None,
+                access_mode: Some("supervised".into()),
+            })
+            .unwrap();
+        store
+            .create_gate(
+                "g1",
+                "r1",
+                Some("t1"),
+                "Deploy?",
+                &["ship".into(), "hold".into()],
+            )
+            .unwrap();
+
+        let rec = Arc::new(RecordingBackend::default());
+        let mut app = App::new(test_config(), Box::new(SharedMock(rec)), repo.clone());
+        app.store = Some(store);
+        app.bots_dir = bots_dir;
+        app.tab = ActiveTab::Orch;
+        app.refresh(false);
+
+        let _ = render_to_string(&mut app, 120, 35);
+
+        // Open DiffViewer (`v`), scroll, render, close (`Esc`).
+        app.handle_key(KeyCode::Char('v'), KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::DiffViewer { .. }));
+        app.handle_key(KeyCode::Char('j'), KeyModifiers::NONE);
+        let diff_render = render_to_string(&mut app, 120, 35);
+        assert!(
+            diff_render.contains("+world"),
+            "diff_render:\n{diff_render}"
+        );
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::None));
+
+        // Resolve gate (`G`) via explicit GateConfirm overlay: Esc cancels, j+Enter picks "hold".
+        app.handle_key(KeyCode::Char('G'), KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::GateConfirm { .. }));
+        let gate_render = render_to_string(&mut app, 120, 35);
+        assert!(gate_render.contains("Deploy?"), "gate:\n{gate_render}");
+        assert!(gate_render.contains("hold"), "gate:\n{gate_render}");
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::None));
+        assert!(app.gates.iter().all(|g| g.resolution.is_none()));
+
+        app.handle_key(KeyCode::Char('G'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('j'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::None));
+        assert_eq!(app.gates[0].resolution.as_deref(), Some("hold"));
+
+        // Switch to Bots view and test selection.
+        app.handle_key(KeyCode::Char('B'), KeyModifiers::NONE);
+        assert_eq!(app.tab, ActiveTab::Bots);
+        assert_eq!(app.selected_bot_idx, 0);
+        app.handle_key(KeyCode::Char('j'), KeyModifiers::NONE);
+        assert_eq!(app.selected_bot_idx, 1);
+        let bots_render = render_to_string(&mut app, 120, 35);
+        assert!(
+            bots_render.contains("> beta-bot"),
+            "bots_render:\n{bots_render}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gate_empty_options_refuses_and_fanout_requires_active_run_and_confirm() {
+        let store = Store::open_in_memory().unwrap();
+        store.create_run("r_done", "Done Run", "Obj").unwrap();
+        store
+            .create_gate("g_empty", "r_done", None, "Empty?", &[])
+            .unwrap();
+
+        let mut cfg = test_config();
+        cfg.profiles.push(ProfileConfig {
+            key: "1".into(),
+            group: "CODEX".into(),
+            name: "codex-plus".into(),
+            provider: "codex".into(),
+            shell_command: "codex".into(),
+            spawn_args: vec!["codex".into()],
+            home: None,
+            env: BTreeMap::new(),
+            access_mode: AccessMode::Supervised,
+        });
+
+        let rec = Arc::new(RecordingBackend::default());
+        let mut app = App::new(cfg, Box::new(SharedMock(rec)), PathBuf::from("."));
+        app.store = Some(store);
+        app.tab = ActiveTab::Orch;
+        app.refresh(false);
+        app.runs[0].status = "completed".into();
+
+        // H2: empty options never invents "approve".
+        app.handle_key(KeyCode::Char('G'), KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::None));
+        assert_eq!(app.status_msg, "Gate has no declared options");
+        assert!(app.gates[0].resolution.is_none());
+
+        // H4: F requires status == "active".
+        app.handle_key(KeyCode::Char('F'), KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::None));
+        assert_eq!(app.status_msg, "No active orchestration run");
+
+        // Create an active run with its own open gate and verify G prefers the active run's gate.
+        {
+            let s = app.store.as_ref().unwrap();
+            s.create_run("r_active", "Active Run", "Obj").unwrap();
+            s.create_gate(
+                "g_active",
+                "r_active",
+                None,
+                "Active gate?",
+                &["yes".into()],
+            )
+            .unwrap();
+        }
+        app.refresh(false);
+        if let Some(done_run) = app.runs.iter_mut().find(|r| r.id == "r_done") {
+            done_run.status = "completed".into();
+        }
+        app.handle_key(KeyCode::Char('G'), KeyModifiers::NONE);
+        assert!(matches!(
+            app.overlay,
+            InputOverlay::GateConfirm { ref gate_id, ref run_id, .. }
+                if gate_id == "g_active" && run_id == "r_active"
+        ));
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        // Verify F opens FanoutConfirm, Esc cancels, Enter runs fanout.
+        app.handle_key(KeyCode::Char('F'), KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::FanoutConfirm { .. }));
+        let fan_render = render_to_string(&mut app, 120, 35);
+        assert!(fan_render.contains("r_active"), "fan:\n{fan_render}");
+        assert!(fan_render.contains("codex-plus"), "fan:\n{fan_render}");
+        assert!(fan_render.contains("max 4"), "fan:\n{fan_render}");
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::None));
+        assert_eq!(app.status_msg, "Cancelled");
+
+        app.handle_key(KeyCode::Char('F'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::None));
+        assert!(
+            app.status_msg.contains("Fanout spawned 0 worker"),
+            "status={}",
+            app.status_msg
+        );
+    }
+
+    #[test]
+    fn orch_reply_captures_exact_ask_id_without_drifting_to_newer_ask() {
+        let store = Store::open_in_memory().unwrap();
+        store.create_run("r1", "Run 1", "Obj").unwrap();
+        store
+            .create_task("t1", "r1", "Task 1", "Spec", &[])
+            .unwrap();
+        let ask1 = store
+            .post_message("r1", Some("t1"), "ask", "First question?", None, None)
+            .unwrap();
+
+        let rec = Arc::new(RecordingBackend::default());
+        let mut app = App::new(test_config(), Box::new(SharedMock(rec)), PathBuf::from("."));
+        app.store = Some(store);
+        app.tab = ActiveTab::Orch;
+        app.refresh(false);
+
+        app.handle_key(KeyCode::Char('i'), KeyModifiers::NONE);
+        assert!(matches!(
+            app.overlay,
+            InputOverlay::SendPrompt {
+                reply_to: Some(id),
+                ..
+            } if id == ask1
+        ));
+
+        // A second ask arrives before user submits their reply.
+        let ask2 = app
+            .store
+            .as_ref()
+            .unwrap()
+            .post_message("r1", Some("t1"), "ask", "Second question?", None, None)
+            .unwrap();
+        assert_ne!(ask1, ask2);
+
+        for c in "answer one".chars() {
+            app.handle_key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+
+        let msgs = app
+            .store
+            .as_ref()
+            .unwrap()
+            .list_messages("r1", false)
+            .unwrap();
+        let reply = msgs.iter().find(|m| m.kind == "reply").unwrap();
+        assert_eq!(reply.reply_to, Some(ask1));
+        assert!(msgs.iter().find(|m| m.id == ask1).unwrap().consumed);
+        assert!(!msgs.iter().find(|m| m.id == ask2).unwrap().consumed);
+    }
+
+    #[test]
+    fn approval_rejects_idle_shell_and_disappeared_pane_clears_selection() {
+        let rec = Arc::new(RecordingBackend::default());
+        {
+            let mut panes = rec.panes.lock().unwrap();
+            panes.push(PaneInfo {
+                pane_id: "1".into(),
+                tab_id: "0".into(),
+                window_id: "0".into(),
+                title: "pwsh".into(),
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                is_active: true,
+                kind: PaneKind::IdleShell,
+            });
+            panes.push(PaneInfo {
+                pane_id: "2".into(),
+                tab_id: "0".into(),
+                window_id: "0".into(),
+                title: "codex".into(),
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                is_active: false,
+                kind: PaneKind::Agent("codex".into()),
+            });
+        }
+
+        let mut app = App::new(
+            test_config(),
+            Box::new(SharedMock(rec.clone())),
+            PathBuf::from("."),
+        );
+        app.tab = ActiveTab::Panes;
+
+        // Index 0 is IdleShell ("1"): pressing 'y' or 'N' must be refused.
+        assert_eq!(app.selected_pane_id.as_deref(), Some("1"));
+        app.handle_key(KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(app.status_msg, "No pending approval on pane #1");
+        app.handle_key(KeyCode::Char('N'), KeyModifiers::NONE);
+        assert_eq!(app.status_msg, "No pending approval on pane #1");
+        assert!(rec.sent.lock().unwrap().is_empty());
+
+        // Remove selected pane "1" while "2" remains: selection must clear, NOT jump to "2".
+        rec.panes.lock().unwrap().retain(|p| p.pane_id != "1");
+        app.refresh(false);
+        assert_eq!(app.selected_pane_id, None);
+        assert_eq!(app.pane_state.selected(), None);
+        // Subsequent refresh keeps selection cleared until user picks a pane.
+        app.refresh(false);
+        assert_eq!(app.selected_pane_id, None);
+        assert_eq!(app.pane_state.selected(), None);
+    }
+
+    #[test]
+    fn change_dir_surfaces_save_error_and_bots_view_scrolls_past_eight_in_sidebar() {
+        let base = std::env::temp_dir().join(format!("t0-tui-m5m7-{}", std::process::id()));
+        let target_dir = base.join("proj-ok");
+        let cfg_is_dir = base.join("not-a-file-config");
+        let bots_dir = base.join("bots");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&cfg_is_dir).unwrap();
+        for idx in 0..11 {
+            let name = format!("bot-{idx:02}");
+            std::fs::create_dir_all(bots_dir.join(&name)).unwrap();
+            std::fs::write(
+                bots_dir.join(&name).join("bot.toml"),
+                format!("name = \"{name}\"\nprofile = \"codex\"\nenabled = true\n"),
+            )
+            .unwrap();
+        }
+
+        let rec = Arc::new(RecordingBackend::default());
+        let mut app = App::new(test_config(), Box::new(SharedMock(rec)), base.clone());
+        app.config_path = Some(cfg_is_dir);
+        app.bots_dir = bots_dir;
+        app.refresh(false);
+
+        // M5: ChangeDir must report save error instead of claiming clean success.
+        app.overlay = InputOverlay::ChangeDir {
+            buf: target_dir.to_string_lossy().to_string(),
+        };
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            app.status_msg.starts_with("Err saving project"),
+            "status_msg={}",
+            app.status_msg
+        );
+
+        // M7: Bots view scrolls past index 8 and highlights selection in Sidebar mode too.
+        app.tab = ActiveTab::Bots;
+        for _ in 0..10 {
+            app.handle_key(KeyCode::Char('j'), KeyModifiers::NONE);
+        }
+        assert_eq!(app.selected_bot_idx, 10);
+        let sidebar = render_to_string(&mut app, 44, 24);
+        assert!(!app.last_wide);
+        assert!(sidebar.contains("> bot-10"), "sidebar:\n{sidebar}");
 
         let _ = std::fs::remove_dir_all(&base);
     }

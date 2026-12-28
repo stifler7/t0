@@ -278,6 +278,12 @@
       gap: 20px;
       align-items: start;
     }
+    .ui-cockpit {
+      display: grid;
+      grid-template-columns: 240px 1fr 250px;
+      gap: 18px;
+      align-items: start;
+    }
     .ui-card {
       background: var(--surface);
       border: 1px solid var(--hair);
@@ -718,7 +724,7 @@
 
     @media (max-width: 1040px) {
       .steps-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .ui-split, .usage-grid, .orch-grid { grid-template-columns: 1fr; }
+      .ui-split, .ui-cockpit, .usage-grid, .orch-grid { grid-template-columns: 1fr; }
     }
 
     @media (max-width: 820px) {
@@ -771,21 +777,20 @@
 
     <section class="sec" id="install">
       <div class="wrap">
-        <h2>Up in <span>three commands.</span></h2>
-        <p class="sec-lead">Build from source with Rust 1.85+ (2024 edition), or download a prebuilt binary from GitHub Releases.</p>
+        <h2>Up in <span>two commands.</span></h2>
+        <p class="sec-lead">Build from source with Rust 1.85+ (2024 edition), or download a prebuilt binary from GitHub Releases. Open any terminal and type <code>t0</code> to enter the full-screen 3-column Main Cockpit immediately—zero prerequisite <code>t0 init</code> required (auto-creates <code>config.toml</code> &amp; SQLite DB on first run; automatically falls back to the compact sidebar at <code>width &lt; 84</code> or <code>height &lt; 20</code> — minimum Cockpit size <code>84x20</code> — or with <code>t0 ui --sidebar</code>).</p>
         <div class="cmd-stack">
           <div class="cmd-row">
             <code id="cmd-1">cargo install --git https://github.com/STiFLeR7/t0 t0-cli</code>
             <button class="copy-btn" type="button" data-copy="cmd-1">Copy</button>
           </div>
           <div class="cmd-row">
-            <code id="cmd-2">t0 init</code>
+            <code id="cmd-2">t0</code>
             <button class="copy-btn" type="button" data-copy="cmd-2">Copy</button>
           </div>
-          <div class="cmd-row">
-            <code id="cmd-3">t0 ui</code>
-            <button class="copy-btn" type="button" data-copy="cmd-3">Copy</button>
-          </div>
+        </div>
+        <div class="ui-note" style="max-width:680px;margin-top:16px;">
+          Need the compact split-pane sidebar on wide screens? Run <code>t0 ui --sidebar</code>. When <code>config.toml</code> already exists, run <code>t0 init --force</code> to re-run explicit discovery.
         </div>
       </div>
     </section>
@@ -793,72 +798,56 @@
     <section class="sec" id="ui">
       <div class="wrap">
         <h2>Inside <span>the control plane.</span></h2>
-        <p class="sec-lead">Inspect the live views shared across the 5-tab terminal sidebar and 6-tab Mobile PWA.</p>
+        <p class="sec-lead">Full-screen 3-column Main Cockpit (left rail: PROJECTS + PANES, center stage, right rail: Quick Launch + Quotas) and 6-tab Mobile PWA.</p>
 
         <div class="ui-tabs" role="tablist" aria-label="t0 interface showcase">
           <button class="ui-tab" type="button" role="tab" id="tab-agents" aria-selected="true" aria-controls="panel-ui-agents" tabindex="0">
-            <span class="ui-tab-num">01</span> Working Agents &amp; Projects
+            <span class="ui-tab-num">01</span> 3-Column Cockpit
           </button>
           <button class="ui-tab" type="button" role="tab" id="tab-chat" aria-selected="false" aria-controls="panel-ui-chat" tabindex="-1">
-            <span class="ui-tab-num">02</span> Project Chat
+            <span class="ui-tab-num">02</span> [P] Agents &amp; Preview
           </button>
           <button class="ui-tab" type="button" role="tab" id="tab-usage" aria-selected="false" aria-controls="panel-ui-usage" tabindex="-1">
-            <span class="ui-tab-num">03</span> Usage &amp; Quotas
+            <span class="ui-tab-num">03</span> [U] Usage &amp; Quotas
           </button>
           <button class="ui-tab" type="button" role="tab" id="tab-orch" aria-selected="false" aria-controls="panel-ui-orch" tabindex="-1">
-            <span class="ui-tab-num">04</span> Fan-out, Review &amp; A2A
+            <span class="ui-tab-num">04</span> [O] Orch &amp; A2A
           </button>
           <button class="ui-tab" type="button" role="tab" id="tab-bots" aria-selected="false" aria-controls="panel-ui-bots" tabindex="-1">
-            <span class="ui-tab-num">05</span> Bots, Access &amp; MCP
+            <span class="ui-tab-num">05</span> [B] Bots, [C] CLI &amp; MCP
           </button>
         </div>
 
         <div class="ui-stage">
-          <!-- Tab 1: Working Agents & Projects -->
+          <!-- Tab 1: 3-Column Main Cockpit -->
           <div class="ui-panel" role="tabpanel" id="panel-ui-agents" aria-labelledby="tab-agents">
-            <div class="ui-split">
+            <div class="ui-cockpit">
+              <!-- Left rail -->
               <div class="ui-card">
                 <div class="ui-card-head">
-                  <strong>t0 ui sidebar</strong>
-                  <span class="mono">[L] Launch</span>
-                </div>
-                <div class="ui-list">
-                  <div class="ui-row selected">
-                    <span><span class="ui-key">c</span>payments-api</span>
-                    <span class="mono" style="color:var(--ink-2);">main</span>
-                  </div>
-                  <div class="ui-row">
-                    <span><span class="ui-key">m</span>access</span>
-                    <span class="ui-badge mint">Supervised</span>
-                  </div>
-                  <div class="ui-row">
-                    <span><span class="ui-key">1</span>codex</span>
-                    <span class="ui-badge">codex</span>
-                  </div>
-                  <div class="ui-row">
-                    <span><span class="ui-key">2</span>codex-plus</span>
-                    <span class="ui-badge mint">7%</span>
-                  </div>
-                  <div class="ui-row">
-                    <span><span class="ui-key">3</span>claude-work</span>
-                    <span class="ui-badge">82%</span>
-                  </div>
-                  <div class="ui-row">
-                    <span><span class="ui-key">4</span>agy</span>
-                    <span class="ui-badge">ready</span>
-                  </div>
-                </div>
-              </div>
-
-              <div class="ui-card">
-                <div class="ui-card-head">
-                  <strong>Working Panes by Project</strong>
-                  <span class="mono">[P] Panes · [p] Adopt dir</span>
+                  <strong>PROJECTS + PANES</strong>
+                  <span class="mono">Left rail</span>
                 </div>
                 <div class="proj-group">
                   <div class="proj-title">
-                    <strong>payments-api</strong>
-                    <span>2 panes</span>
+                    <strong>PROJECTS</strong>
+                    <span>[p] / [c]</span>
+                  </div>
+                  <div class="ui-list">
+                    <div class="ui-row selected">
+                      <span><span class="ui-key">p</span>payments-api</span>
+                      <span class="mono" style="color:var(--mint);">active</span>
+                    </div>
+                    <div class="ui-row">
+                      <span><span class="ui-key">c</span>add/change dir</span>
+                      <span class="mono" style="color:var(--ink-2);">toml</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="proj-group">
+                  <div class="proj-title">
+                    <strong>PANES</strong>
+                    <span>3 live</span>
                   </div>
                   <div class="ui-list">
                     <div class="ui-row">
@@ -869,33 +858,78 @@
                       <span><span class="mono">#18</span> · codex-plus</span>
                       <span class="ui-badge mint">APPR</span>
                     </div>
-                  </div>
-                </div>
-                <div class="proj-group">
-                  <div class="proj-title">
-                    <strong>t0</strong>
-                    <span>1 pane</span>
-                  </div>
-                  <div class="ui-list">
                     <div class="ui-row">
                       <span><span class="mono">#21</span> · agy</span>
                       <span class="ui-badge">IDLE</span>
                     </div>
                   </div>
                 </div>
+              </div>
+
+              <!-- Center stage -->
+              <div class="ui-card">
+                <div class="ui-card-head">
+                  <strong>Center Stage · [P] Agents</strong>
+                  <span class="mono">[P] [O] [B] [U] [C]</span>
+                </div>
+                <div class="ui-list">
+                  <div class="ui-row selected">
+                    <span><span class="ui-key">v</span>Terminal / Chat preview toggle</span>
+                    <span class="ui-badge mint">live</span>
+                  </div>
+                  <div class="ui-row">
+                    <span><span class="ui-key">i</span>Reply · <span class="ui-key">y</span>Approve · <span class="ui-key">N</span>Deny · <span class="ui-key">x</span>Kill</span>
+                    <span class="ui-badge">actions</span>
+                  </div>
+                  <div class="ui-row">
+                    <span><span class="ui-key">O</span>Orch &amp; A2A · [F] fan-out · [G] gate · [v] diff</span>
+                    <span class="ui-badge">A2A</span>
+                  </div>
+                  <div class="ui-row">
+                    <span><span class="ui-key">B</span>Bots (j/k + Enter run) · <span class="ui-key">U</span>Usage ([R]) · <span class="ui-key">C</span>CLI Output</span>
+                    <span class="ui-badge">views</span>
+                  </div>
+                </div>
                 <div class="ui-note">
-                  Zero-wrapper spawn: <code>t0</code> sets <code>T0_PROFILE</code>, <code>T0_ACCESS_MODE</code>, and <code>CODEX_HOME</code> / <code>CLAUDE_CONFIG_DIR</code> directly on the child process. Cycle <code>[m]</code> Access Mode or target remote peers with <code>--host</code>.
+                  Global keys: <code>[p]</code> Project Picker · <code>[c]</code> add/change dir (saved to <code>config.toml</code>) · <code>[:]</code> Command Palette (<code>t0 &lt;subcmd&gt;</code> or <code>!&lt;shell&gt;</code>) · <code>[m]</code> Access Mode · <code>[s]</code> Launch Mode · <code>[?]</code> 5-page Guide · <code>[q]</code> Quit.
+                </div>
+              </div>
+
+              <!-- Right rail -->
+              <div class="ui-card">
+                <div class="ui-card-head">
+                  <strong>Quick Launch</strong>
+                  <span class="mono">Right rail</span>
+                </div>
+                <div class="ui-list">
+                  <div class="ui-row">
+                    <span><span class="ui-key">1–6</span>profiles · <span class="ui-key">a</span>agent</span>
+                    <span class="ui-badge mint">run</span>
+                  </div>
+                  <div class="ui-row">
+                    <span><span class="ui-key">7–9</span>shells (8/9 Win) · <span class="ui-key">g</span>lazygit*</span>
+                    <span class="ui-badge">shell</span>
+                  </div>
+                  <div class="ui-row">
+                    <span><span class="ui-key">d</span><span class="ui-key">e</span><span class="ui-key">t</span>layout</span>
+                    <span class="ui-badge">pane</span>
+                  </div>
+                </div>
+                <div class="ui-note" style="margin-top:12px;">
+                  <strong>Quotas mini-meter</strong><br>
+                  <code>codex-plus</code> 7% · <code>claude-work</code> 82% · <code>codex</code> 96%<br>
+                  <span style="color:var(--ink-2);">*<code>[8]</code> <code>git bash</code> / <code>[9]</code> <code>wsl ubuntu</code> on Windows; <code>[g]</code> when <code>lazygit</code> is installed.</span>
                 </div>
               </div>
             </div>
           </div>
 
-          <!-- Tab 2: Project Chat -->
+          <!-- Tab 2: [P] Agents & Live Preview -->
           <div class="ui-panel" role="tabpanel" id="panel-ui-chat" aria-labelledby="tab-chat" hidden>
             <div class="ui-card">
               <div class="ui-card-head">
-                <strong>payments-api / #18 · codex-plus</strong>
-                <span class="ui-badge mint">APPR</span>
+                <strong>[P] Agents · payments-api / #18 · codex-plus</strong>
+                <span class="ui-badge mint">[v] Chat / Terminal</span>
               </div>
               <div class="chat-box">
                 <div class="chat-entry">
@@ -913,21 +947,22 @@
                   </div>
                 </div>
                 <div class="chat-actions">
-                  <span class="mock-btn approve">Approve</span>
-                  <span class="mock-btn deny">Deny</span>
-                  <span class="mock-input">Send reply to pane #18…</span>
+                  <span class="mock-btn approve">[y] Approve</span>
+                  <span class="mock-btn deny">[N] Deny</span>
+                  <span class="mock-btn">[x] Kill</span>
+                  <span class="mock-input">[i] Send reply to pane #18…</span>
                 </div>
               </div>
             </div>
           </div>
 
-          <!-- Tab 3: Usage & Quotas -->
+          <!-- Tab 3: [U] Usage & Quotas -->
           <div class="ui-panel" role="tabpanel" id="panel-ui-usage" aria-labelledby="tab-usage" hidden>
             <div class="usage-grid">
               <div class="ui-card">
                 <div class="ui-card-head">
-                  <strong>Live Quotas</strong>
-                  <span class="mono">80% warn · 95% pause</span>
+                  <strong>[U] Usage · Live Quotas</strong>
+                  <span class="mono">[R] refresh · 80% warn · 95% pause</span>
                 </div>
                 <div class="quota-meter">
                   <div class="quota-top">
@@ -951,7 +986,7 @@
                   <div class="bar-track"><div class="bar-fill pause w-96"></div></div>
                 </div>
                 <div class="ui-note">
-                  Recommended next codex profile: <code>codex-plus</code>
+                  Press <code>[R]</code> in <code>[U]</code> Usage to refresh live quotas, or watch the Right rail live Quotas mini-meter.
                 </div>
               </div>
 
@@ -994,13 +1029,13 @@
             </div>
           </div>
 
-          <!-- Tab 4: Orchestrator + Fan-out + Review Loop (A2A) -->
+          <!-- Tab 4: [O] Orch & A2A -->
           <div class="ui-panel" role="tabpanel" id="panel-ui-orch" aria-labelledby="tab-orch" hidden>
             <div class="orch-grid">
               <div class="ui-card">
                 <div class="ui-card-head">
-                  <strong>Fan-out &amp; Review Loop</strong>
-                  <span class="mono">run: auth-refactor</span>
+                  <strong>[O] Orch &amp; A2A · Fan-out &amp; Diff</strong>
+                  <span class="mono">[F] fan-out · [v] diff</span>
                 </div>
                 <div class="orch-node">
                   <div class="orch-node-head">
@@ -1014,17 +1049,17 @@
                     <strong>↳ reviewer · jwt-review</strong>
                     <span class="ui-badge">ready</span>
                   </div>
-                  <div class="orch-node-meta">t0 orch review-loop · diff &amp; comment</div>
+                  <div class="orch-node-meta">t0 orch review-loop · [v] diff viewer &amp; comment</div>
                 </div>
                 <div class="ui-note">
-                  <code>t0 orch fanout</code> dispatches ready tasks in a batch (default 4, max 8) in parallel git worktrees. Inspect worktree diffs with <code>diff</code> and send inline review comments directly to worker panes.
+                  In <code>[O]</code> Orch &amp; A2A: press <code>[F]</code> for fan-out (spawns up to <code>4</code> ready tasks in parallel worktrees; <code>t0 orch fanout --max-workers</code> supports up to <code>8</code> on CLI/API), <code>[G]</code> to resolve a gate, <code>[i]</code> to reply &amp; wake, and <code>[v]</code> to open the diff viewer.
                 </div>
               </div>
 
               <div class="ui-card">
                 <div class="ui-card-head">
                   <strong>A2A Communication Log</strong>
-                  <span class="mono">SQLite WAL</span>
+                  <span class="mono">[i] reply &amp; wake · [G] gate</span>
                 </div>
                 <div class="a2a-item">
                   <div class="a2a-top">
@@ -1058,13 +1093,13 @@
             </div>
           </div>
 
-          <!-- Tab 5: Bots, Access & MCP -->
+          <!-- Tab 5: [B] Bots, [C] CLI Output & MCP -->
           <div class="ui-panel" role="tabpanel" id="panel-ui-bots" aria-labelledby="tab-bots" hidden>
             <div class="orch-grid">
               <div class="ui-card">
                 <div class="ui-card-head">
-                  <strong>Bots &amp; Alerts</strong>
-                  <span class="mono">[B] Bots · Telegram · Webhooks</span>
+                  <strong>[B] Bots &amp; [C] CLI Output</strong>
+                  <span class="mono">j/k + Enter run</span>
                 </div>
                 <div class="orch-node">
                   <div class="orch-node-head">
@@ -1081,7 +1116,7 @@
                   <div class="orch-node-meta">pane #17 · Checked open PRs; 1 needs review</div>
                 </div>
                 <div class="ui-note">
-                  TUI <code>[B]</code> displays discovered bots and SQLite run history; trigger bots via <code>t0 bot run</code>, the 6-tab PWA, or Telegram allowlist commands, with outbound <code>[hooks.notify]</code> webhook alerts.
+                  In <code>[B]</code> Bots, press <code>j</code>/<code>k</code> + <code>Enter</code> to run a bot directly, or trigger via <code>t0 bot run</code>, the 6-tab PWA, or Telegram allowlist commands. Run <code>t0 &lt;subcmd&gt;</code> or <code>!&lt;shell&gt;</code> from the <code>[:]</code> Command Palette and inspect results in <code>[C]</code> CLI Output.
                 </div>
               </div>
 
@@ -1121,32 +1156,32 @@
     <section class="sec" id="onboarding">
       <div class="wrap">
         <h2>How to use <span>t0 in 5 steps.</span></h2>
-        <p class="sec-lead">From discovery to parallel git worktrees, diff review, bots, and phone pairing. See <a class="link-plain" href="https://github.com/STiFLeR7/t0/blob/master/docs/getting-started.md">docs/getting-started.md</a> for full examples.</p>
+        <p class="sec-lead">From zero-setup Cockpit launch to parallel git worktrees, diff review, bots, and phone pairing. See <a class="link-plain" href="https://github.com/STiFLeR7/t0/blob/master/docs/getting-started.md">docs/getting-started.md</a> for full examples.</p>
         <div class="steps-grid">
           <div class="step-card">
             <span class="step-num">01</span>
-            <h3>Discover profiles &amp; init</h3>
-            <p>Auto-detect Claude, Codex, and Antigravity home folders, terminal adapter, and Tailscale IP.</p>
-            <pre class="step-cmd">t0 init</pre>
+            <h3>Type t0 immediately</h3>
+            <p>Enters the full-screen 3-column Main Cockpit right away—auto-creates <code>config.toml</code> &amp; SQLite DB on first run (falls back to compact sidebar at <code>width &lt; 84</code> or <code>height &lt; 20</code> — minimum <code>84x20</code> — or with <code>t0 ui --sidebar</code>).</p>
+            <pre class="step-cmd">t0</pre>
           </div>
           <div class="step-card">
             <span class="step-num">02</span>
-            <h3>Launch &amp; set Access Mode</h3>
-            <p>Pick a dir with <code>[c]</code>, cycle <code>[m]</code> Access Mode (<code>Read-Only</code> / <code>Supervised</code> / <code>Full</code>), launch <code>1-6</code>, switch tabs <code>[L]</code>/<code>[P]</code>/<code>[U]</code>/<code>[O]</code>/<code>[B]</code>, or open <code>[?]</code>.</p>
-            <pre class="step-cmd">t0 ui</pre>
+            <h3>Cockpit &amp; Quick Launch</h3>
+            <p>Use Left rail <code>PROJECTS + PANES</code> (<code>[p]</code>/<code>[c]</code>), Right rail Quick Launch (<code>[1]</code>–<code>[6]</code>, <code>[a]</code>, shells <code>[7]</code> plus Windows-specific <code>[8]</code> <code>git bash</code> / <code>[9]</code> <code>wsl ubuntu</code>, <code>[g]</code> <code>lazygit</code> when installed, layout <code>[d]</code>/<code>[e]</code>/<code>[t]</code>), <code>[:]</code> Palette, <code>[m]</code>/<code>[s]</code>, or <code>[?]</code> Guide.</p>
+            <pre class="step-cmd">t0 ui --sidebar</pre>
           </div>
           <div class="step-card">
             <span class="step-num">03</span>
-            <h3>Usage, Bots &amp; MCP</h3>
-            <p>Watch <code>80% warn / 95% pause</code> quotas, trigger scheduled bots with outbound <code>[hooks.notify]</code> alerts, and expose tools over local <code>t0 mcp</code>.</p>
+            <h3>Agents, Usage &amp; Bots</h3>
+            <p>In <code>[P]</code> Agents toggle <code>[v]</code> preview or <code>[i]</code>/<code>[y]</code>/<code>[N]</code>/<code>[x]</code>. Refresh <code>[U]</code> Usage with <code>[R]</code>, run <code>[B]</code> Bots with <code>j</code>/<code>k</code> + <code>Enter</code>, or view <code>[C]</code> CLI Output.</p>
             <pre class="step-cmd">t0 usage --quotas
 t0 bot run triage
 t0 mcp</pre>
           </div>
           <div class="step-card">
             <span class="step-num">04</span>
-            <h3>Fan-out &amp; Review Loop</h3>
-            <p>Spawn ready tasks in a batch (default 4, max 8) with <code>fanout</code>, pair builders and reviewers via <code>review-loop</code>, and post <code>diff</code> / <code>comment</code> reviews.</p>
+            <h3>[O] Orch &amp; A2A</h3>
+            <p>Press <code>[F]</code> for fan-out (spawns up to <code>4</code> ready tasks; <code>t0 orch fanout --max-workers</code> supports up to <code>8</code> on CLI/API), <code>[G]</code> to resolve gates, <code>[i]</code> to reply &amp; wake, and <code>[v]</code> for the diff viewer.</p>
             <pre class="step-cmd">t0 orch fanout ...
 t0 orch review-loop ...
 t0 orch diff ...</pre>
@@ -1154,7 +1189,7 @@ t0 orch diff ...</pre>
           <div class="step-card">
             <span class="step-num">05</span>
             <h3>6-Tab PWA &amp; Federation</h3>
-            <p>Start the daemon QR for the 6-tab PWA (<code>Agents/Chat/Orch/Bots/Term/Usage</code>), federate via <code>--host</code>, or run <code>t0 browser inspect &lt;url&gt;</code>.</p>
+            <p>Start daemon QR for the 6-tab PWA (<code>Agents/Chat/Orch/Bots/Term/Usage</code>), federate via <code>--host</code>, or run <code>t0 browser inspect &lt;url&gt;</code>.</p>
             <pre class="step-cmd">t0 daemon --qr
 t0 host list</pre>
           </div>

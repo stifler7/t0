@@ -904,6 +904,7 @@ mod tests {
             hooks: HooksConfig::default(),
             telegram: Default::default(),
             hosts: BTreeMap::new(),
+            projects: Vec::new(),
             profiles: vec![ProfileConfig {
                 key: "1".into(),
                 group: "CLAUDE".into(),
@@ -1087,6 +1088,7 @@ mod tests {
             hooks: HooksConfig::default(),
             telegram: Default::default(),
             hosts: BTreeMap::new(),
+            projects: Vec::new(),
             profiles: vec![
                 ProfileConfig {
                     key: "1".into(),
@@ -1170,6 +1172,7 @@ mod tests {
             hooks: HooksConfig::default(),
             telegram: Default::default(),
             hosts: BTreeMap::new(),
+            projects: Vec::new(),
             profiles: vec![ProfileConfig {
                 key: "1".into(),
                 group: "CODEX".into(),
@@ -1245,6 +1248,7 @@ mod tests {
             hooks: HooksConfig::default(),
             telegram: Default::default(),
             hosts: BTreeMap::new(),
+            projects: Vec::new(),
             profiles: vec![ProfileConfig {
                 key: "1".into(),
                 group: "CODEX".into(),

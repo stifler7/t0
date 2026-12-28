@@ -2048,7 +2048,9 @@ dependencies = [
  "anyhow",
  "crossterm",
  "ratatui",
+ "t0-agents",
  "t0-core",
+ "t0-orch",
  "t0-store",
  "t0-terminal",
 ]

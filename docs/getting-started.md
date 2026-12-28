@@ -4,43 +4,51 @@ Terminal Zero (`t0`) is a native Rust control plane for running unmodified **Cla
 
 ---
 
-## 1. Init & Profiles
+## 1. Zero-Setup Entry (`t0`) & Profiles
 
-Run `t0 init` once to auto-discover local agent profiles (`~/.codex*`, `~/.claude*`, `~/.gemini/antigravity-cli`), your host terminal adapter, and your Tailscale address:
+Open any terminal and type `t0`:
 
 ```sh
-t0 init
-t0 info
+t0
 ```
 
-This writes `~/.config/t0/config.toml` and initializes the SQLite WAL database (`~/.local/share/t0/t0.db` or platform equivalent).
+You enter the **full-screen 3-column Main Cockpit** immediately — zero prerequisite `t0 init` required. On first run, `t0` auto-discovers local agent profiles (`~/.codex*`, `~/.claude*`, `~/.gemini/antigravity-cli`), your host terminal adapter, and your Tailscale address, writes `~/.config/t0/config.toml`, and initializes the SQLite WAL database (`~/.local/share/t0/t0.db` or platform equivalent).
 
+- **Automatic compact fallback:** Minimum Cockpit size is `84x20`; when `width < 84` or `height < 20`, `t0` automatically switches to the compact split-pane sidebar layout. Run `t0 ui --sidebar` at any size to force the compact sidebar.
+- **Optional explicit setup:** When `config.toml` already exists, run `t0 init --force` to re-run discovery, or `t0 info` to inspect detected profiles, terminal, and Tailscale address.
 - **Zero wrapper:** `t0` launches your native CLIs directly and sets profile environment variables (such as `T0_PROFILE`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`) without intercepting flags, prompts, or stdio.
 - **Optional hooks:** Run `t0 hooks install` to install report-only hooks (existing files are backed up to `.t0.bak`, and `PreToolUse` emits zero stdout).
 
 ---
 
-## 2. Project-Wise Launch, Panes & Chat
+## 2. Main Cockpit Layout & Controls
 
-Open the interactive terminal sidebar in your current project directory:
+Run `t0` (or `t0 ui`) to open the 3-column Main Cockpit, or `t0 ui --sidebar` to force the compact split-pane sidebar layout:
 
-```sh
-t0 ui
-```
+- **Left rail (`PROJECTS` + `PANES`)**: Browse registered projects and active terminal panes grouped by project.
+- **Center stage**: Switch between 5 views:
+  - `[P]` **Agents** — `[v]` live Terminal/Chat preview toggle, `[i]` reply, `[y]` approve, `[N]` deny, `[x]` kill
+  - `[O]` **Orch & A2A** — `[F]` fan-out, `[G]` resolve gate, `[i]` reply & wake, `[v]` diff viewer
+  - `[B]` **Bots** — `j`/`k` navigate + `Enter` run
+  - `[U]` **Usage** — 14-day SQLite history & quotas (`[R]` refresh live quotas)
+  - `[C]` **CLI Output** — output from `:` Command Palette runs, displayed when the command completes (bounded timeout)
+- **Right rail**: Quick Launch (`[1]`–`[6]`, `[a]`, shells `[7]` plus Windows-specific `[8]` `git bash` / `[9]` `wsl ubuntu`, `[g]` `lazygit` when installed, layout `[d]`/`[e]`/`[t]`) + live Quotas mini-meter.
 
-Keybindings inside `t0 ui`:
+Global keybindings in the Cockpit:
 
 | Key | Action |
 | --- | --- |
-| `1`–`6` | Launch the mapped agent profile in the active project directory |
-| `c` | Change project working directory (`WorkDir`) |
-| `s` | Cycle launch mode (`Work`, `Split`, `Tab`) |
-| `m` | Cycle access mode (`Read-Only`, `Supervised`, `Full Access`) |
-| `L` / `P` / `U` / `O` / `B` | Switch tabs: **Launch**, **Panes**, **Usage** (14-day SQLite history & quotas), **Orch** (A2A), **Bots** (read-only view of discovered bots & SQLite run history) |
-| `Tab` | Cycle tabs (`Launch` -> `Panes` -> `Usage` -> `Orch` -> `Bots`) |
-| `p` | Adopt selected pane's directory (on **Panes** tab) |
-| `?` | Open the built-in 5-page interactive guide overlay |
-| `j` / `k`, `Enter`, `x` | Navigate panes, focus selected pane, or close pane |
+| `P` / `O` / `B` / `U` / `C` | Switch Center stage view (`Agents`, `Orch & A2A`, `Bots`, `Usage`, `CLI Output`) |
+| `1`–`6`, `a` | Quick Launch mapped agent profiles in the active project directory |
+| `7`–`9`, `g` | Quick Launch shells (`7`, plus Windows-specific `8` `git bash` / `9` `wsl ubuntu`) and `[g]` (`lazygit`, shown when installed) in the Right rail |
+| `d` / `e` / `t` | Right rail layout actions |
+| `p` | Open Project Picker |
+| `c` | Add/change project directory (saved to `config.toml`) |
+| `:` | Open Command Palette (`t0 <subcmd>` or `!<shell>`) |
+| `m` | Cycle Access Mode (`Read-Only`, `Supervised`, `Full Access`) |
+| `s` | Cycle Launch Mode (`Work`, `Split`, `Tab`) |
+| `?` | Open the built-in 5-page Guide |
+| `q` | Quit |
 
 ### Access Modes (`[m]`)
 
@@ -68,7 +76,7 @@ t0 usage --quotas
 ```
 
 - Quota guardrails mark profiles at **`80%` warn** and **`95%` pause**, and recommend the next available profile per provider.
-- Open the `[U]` tab in `t0 ui` or the **Usage** tab in the Mobile PWA to view live quota meters and 14-day daily totals.
+- Open the `[U]` **Usage** view in `t0` (`[R]` to refresh live quotas), check the Right rail live Quotas mini-meter, or open the **Usage** tab in the Mobile PWA to view 14-day daily totals.
 - Run `t0 usage --reset` if you ever need to rebuild checkpoints and daily totals from scratch.
 
 ---
@@ -168,7 +176,7 @@ t0 orch gate-resolve --id gate-1 --resolution merge-main
 t0 orch done --task auth-tests --dispatch <dispatch-id> --ok true --summary "14 tests pass"
 ```
 
-Watch the entire run, dispatches, and gates live in `t0 ui` (`[O]`) or the **Orch** tab in the Mobile PWA.
+Watch the entire run, dispatches, and gates live in `t0` under `[O]` **Orch & A2A** (`[F]` fan-out, `[G]` resolve gate, `[i]` reply & wake, `[v]` diff viewer) or in the **Orch** tab in the Mobile PWA.
 
 ---
 
@@ -208,7 +216,7 @@ t0 bot run triage
 t0 bot runs
 ```
 
-In `t0 ui`, the `[B]` **Bots** tab is a read-only view of discovered bots and SQLite run history; trigger runs via `t0 bot run`, the **Bots** tab in the Mobile PWA, or Telegram.
+In `t0`, open `[B]` **Bots** in the Center stage and use `j`/`k` + `Enter` to run a bot directly, or trigger runs via `t0 bot run`, the **Bots** tab in the Mobile PWA, or Telegram.
 
 ### Local MCP Server (`t0 mcp`)
 

@@ -1625,6 +1625,7 @@ mod tests {
             hooks: HooksConfig::default(),
             telegram: TelegramSection::default(),
             hosts: BTreeMap::new(),
+            projects: Vec::new(),
             profiles: vec![ProfileConfig {
                 key: "1".into(),
                 group: "CLAUDE".into(),

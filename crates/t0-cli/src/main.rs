@@ -46,10 +46,12 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
-    /// Launch the Ratatui sidebar inside your terminal
+    /// Launch the Ratatui cockpit (or compact sidebar) inside your terminal
     Ui {
         #[arg(long, short = 'd')]
         workdir: Option<PathBuf>,
+        #[arg(long)]
+        sidebar: bool,
     },
     /// Run the local + Tailscale HTTP/WebSocket daemon & embedded Mobile PWA
     Daemon {
@@ -445,9 +447,12 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg_override = cli.config.as_deref();
     let host_name = cli.host.as_deref();
-    match cli.command.unwrap_or(Commands::Ui { workdir: None }) {
+    match cli.command.unwrap_or(Commands::Ui {
+        workdir: None,
+        sidebar: false,
+    }) {
         Commands::Init { force } => cmd_init(cfg_override, force),
-        Commands::Ui { workdir } => cmd_ui(cfg_override, workdir),
+        Commands::Ui { workdir, sidebar } => cmd_ui(cfg_override, workdir, sidebar),
         Commands::Daemon { bind, port, qr } => cmd_daemon(cfg_override, bind, port, qr),
         Commands::Pair { port } => cmd_pair(cfg_override, port),
         Commands::Hook { provider } => cmd_hook(cfg_override, &provider),
@@ -519,13 +524,30 @@ fn cmd_init(config_override: Option<&Path>, force: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_ui(config_override: Option<&Path>, workdir: Option<PathBuf>) -> Result<()> {
-    let (cfg, _) = T0Config::load_or_discover(config_override)?;
+fn cmd_ui(config_override: Option<&Path>, workdir: Option<PathBuf>, sidebar: bool) -> Result<()> {
+    let raw_config_path = config_override
+        .map(PathBuf::from)
+        .unwrap_or_else(T0Config::default_path);
+    let config_path = std::path::absolute(&raw_config_path).unwrap_or(raw_config_path);
+    let (mut cfg, loaded_path) = T0Config::load_or_discover(Some(&config_path))?;
+    let path = std::path::absolute(&loaded_path).unwrap_or(loaded_path);
+    if !path.exists() {
+        if tailscale_ip().is_none() {
+            cfg.server.bind = "127.0.0.1".to_string();
+        }
+        if let Err(err) = cfg.save(&path) {
+            eprintln!("t0 ui: failed to save config {}: {err:#}", path.display());
+            return Err(err);
+        }
+    }
+    if let Err(err) = open_store(&cfg) {
+        eprintln!("t0 ui: warning: failed to open store: {err:#}");
+    }
     let backend = detect_backend(&cfg.general.terminal);
     let dir = workdir
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| expand_tilde("~"));
-    let _final_dir = t0_tui::run_sidebar(cfg, backend, &dir)?;
+    let _final_dir = t0_tui::run_cockpit(cfg, Some(&path), backend, &dir, sidebar)?;
     Ok(())
 }
 
