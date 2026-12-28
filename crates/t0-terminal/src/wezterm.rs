@@ -1,6 +1,6 @@
 use crate::{
-    Capabilities, PaneInfo, PaneKind, SplitDirection, TerminalBackend, classify_title,
-    text_looks_like_idle_prompt,
+    Capabilities, PaneInfo, PaneKind, SplitDirection, TerminalBackend, classify_screen_text,
+    classify_title,
 };
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -171,10 +171,10 @@ impl TerminalBackend for WezTermBackend {
             let is_self = self.self_pane.as_deref() == Some(pid.as_str());
             let mut kind = classify_title(&p.title, is_self);
             if kind == PaneKind::BusyShell
-                && let Ok(txt) = self.get_text(&pid, None, false)
-                && text_looks_like_idle_prompt(&txt)
+                && let Ok(tail) = self.get_text(&pid, Some(-25), false)
+                && let Some(refined) = classify_screen_text(&tail)
             {
-                kind = PaneKind::IdleShell;
+                kind = refined;
             }
             panes.push(PaneInfo {
                 pane_id: pid,

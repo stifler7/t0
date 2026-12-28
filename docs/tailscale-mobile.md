@@ -6,15 +6,12 @@ Install Tailscale on your computer and phone and connect both devices to the sam
    ```sh
    t0 info
    ```
-2. Start the daemon and leave it running in its own terminal:
+2. Start the daemon with a pairing QR code in one command:
    ```sh
-   t0 daemon
+   t0 daemon --qr
    ```
-3. In a **second terminal**, print a pairing QR code:
-   ```sh
-   t0 pair
-   ```
-4. Scan the QR code on your phone. The PWA loads directly over `http://<tailscale-ip>:7420/`, stores the bearer token in `localStorage`, and immediately strips `?token=` from the URL bar.
+   (Or run `t0 daemon` in one terminal and `t0 pair` in a second terminal.)
+3. Scan the QR code on your phone. The PWA loads directly over `http://<tailscale-ip>:7420/`, stores the bearer token in `localStorage`, and immediately strips `?token=` from the URL bar.
 
 Keep the pairing URL and QR code private; they contain your bearer token.
 
@@ -27,6 +24,8 @@ tailscale serve --bg https / http://127.0.0.1:7420
 ```
 
 ## Capabilities
+
+The Mobile PWA exposes four tabs (**Agents**, **Chat**, **Terminal**, **Usage**; there is no Bots tab in the PWA):
 
 - View panes and hook states (`Working`, `Waiting for approval`, `Needs input`, `Done`, `Error`, `Idle`).
 - Read structured JSONL transcripts (`Chat`) and send replies.

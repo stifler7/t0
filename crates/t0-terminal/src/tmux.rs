@@ -1,4 +1,7 @@
-use crate::{Capabilities, PaneInfo, SplitDirection, TerminalBackend, classify_title};
+use crate::{
+    Capabilities, PaneInfo, PaneKind, SplitDirection, TerminalBackend, classify_screen_text,
+    classify_title,
+};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::process::Command;
@@ -67,8 +70,15 @@ impl TerminalBackend for TmuxBackend {
             let pid = parts[0].to_string();
             let is_self = self.self_pane.as_deref() == Some(pid.as_str());
             let title = parts[3].to_string();
+            let mut kind = classify_title(&title, is_self);
+            if kind == PaneKind::BusyShell
+                && let Ok(tail) = self.get_text(&pid, Some(-25), false)
+                && let Some(refined) = classify_screen_text(&tail)
+            {
+                kind = refined;
+            }
             panes.push(PaneInfo {
-                kind: classify_title(&title, is_self),
+                kind,
                 pane_id: pid,
                 tab_id: parts[1].to_string(),
                 window_id: parts[2].to_string(),

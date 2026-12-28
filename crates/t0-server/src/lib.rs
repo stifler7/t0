@@ -19,7 +19,7 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
 pub use assets::{WebAssets, sanitize_asset_path, serve_embedded_asset};
-pub use bridge::{DaemonBridge, TerminalDaemonBridge};
+pub use bridge::{DaemonBridge, TerminalDaemonBridge, cwd_project_leaf, profiles_to_json};
 pub use qr::{pairing_url, render_pairing_qr};
 pub use security::{
     constant_time_token_eq, extract_bearer_token, load_or_create_token, resolve_bind_addr,
@@ -62,10 +62,23 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         )
         .route("/panes/{id}/approve", post(api_approve_pane))
         .route("/panes/{id}/deny", post(api_deny_pane))
+        .route("/profiles", get(api_list_profiles))
         .route("/spawn", post(api_spawn_profile))
         .route("/chat/{pane_id}", get(api_get_chat))
         .route("/usage", get(api_get_usage))
         .route("/orch", get(api_get_orch))
+        .route(
+            "/orch/reply",
+            post(api_orch_reply).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/orch/gates/{id}/resolve",
+            post(api_resolve_gate).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/orch/spawn",
+            post(api_orch_spawn).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/bots", get(api_get_bots))
         .route("/bots/{name}/run", post(api_trigger_bot))
         .route_layer(middleware::from_fn_with_state(
@@ -155,8 +168,16 @@ fn map_bridge_error(err: anyhow::Error) -> Response {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("unsupported") || lower.contains("not supported") {
         json_error(StatusCode::NOT_IMPLEMENTED, msg)
-    } else if lower.contains("invalid ") {
+    } else if lower.contains("invalid ")
+        || lower.contains("must not be empty")
+        || lower.contains("not one of the declared options")
+    {
         json_error(StatusCode::BAD_REQUEST, msg)
+    } else if lower.contains("already resolved")
+        || lower.contains("conflicting")
+        || lower.contains("could not be leased")
+    {
+        json_error(StatusCode::CONFLICT, msg)
     } else if lower.contains("unknown") || lower.contains("not found") {
         json_error(StatusCode::NOT_FOUND, msg)
     } else {
@@ -382,6 +403,133 @@ async fn api_get_orch(State(state): State<Arc<ServerState>>) -> Response {
     }
 }
 
+async fn api_list_profiles(State(state): State<Arc<ServerState>>) -> Response {
+    let bridge = state.bridge.clone();
+    match tokio::task::spawn_blocking(move || bridge.list_profiles()).await {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct OrchReplyBody {
+    run_id: String,
+    #[serde(default)]
+    task_id: Option<String>,
+    reply_to: i64,
+    body: String,
+}
+
+async fn api_orch_reply(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<OrchReplyBody>,
+) -> Response {
+    if let Err(err) = validate_safe_id(&body.run_id) {
+        return json_error(StatusCode::BAD_REQUEST, format!("invalid run_id: {err}"));
+    }
+    if let Some(ref tid) = body.task_id
+        && let Err(err) = validate_safe_id(tid)
+    {
+        return json_error(StatusCode::BAD_REQUEST, format!("invalid task_id: {err}"));
+    }
+    if body.reply_to <= 0 {
+        return json_error(StatusCode::BAD_REQUEST, "reply_to must be positive");
+    }
+    let trimmed = body.body.trim().to_string();
+    if trimmed.is_empty() || trimmed.len() > 8192 {
+        return json_error(StatusCode::BAD_REQUEST, "reply body must be 1..=8192 bytes");
+    }
+    let bridge = state.bridge.clone();
+    let run_id = body.run_id;
+    let task_id = body.task_id;
+    let reply_to = body.reply_to;
+    match tokio::task::spawn_blocking(move || {
+        bridge.reply_orch(&run_id, task_id.as_deref(), reply_to, &trimmed)
+    })
+    .await
+    {
+        Ok(Ok(val)) => {
+            let _ = state.events_tx.send(json!({ "type": "orch" }));
+            Json(val).into_response()
+        }
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveGateBody {
+    resolution: String,
+}
+
+async fn api_resolve_gate(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    Json(body): Json<ResolveGateBody>,
+) -> Response {
+    if let Err(err) = validate_safe_id(&id) {
+        return json_error(StatusCode::BAD_REQUEST, format!("invalid gate id: {err}"));
+    }
+    let resolution = body.resolution.trim().to_string();
+    if resolution.is_empty() || resolution.len() > 256 {
+        return json_error(StatusCode::BAD_REQUEST, "resolution must be 1..=256 bytes");
+    }
+    let bridge = state.bridge.clone();
+    match tokio::task::spawn_blocking(move || bridge.resolve_gate(&id, &resolution)).await {
+        Ok(Ok(val)) => {
+            let _ = state.events_tx.send(json!({ "type": "orch" }));
+            Json(val).into_response()
+        }
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct OrchSpawnBody {
+    task_id: String,
+    profile: String,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    worktree: bool,
+}
+
+async fn api_orch_spawn(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<OrchSpawnBody>,
+) -> Response {
+    if let Err(err) = validate_safe_id(&body.task_id) {
+        return json_error(StatusCode::BAD_REQUEST, format!("invalid task_id: {err}"));
+    }
+    if let Err(err) = validate_safe_id(&body.profile) {
+        return json_error(StatusCode::BAD_REQUEST, format!("invalid profile: {err}"));
+    }
+    let bridge = state.bridge.clone();
+    let events_tx = state.events_tx.clone();
+    let repo = body.repo.filter(|s| !s.trim().is_empty());
+    let result = tokio::task::spawn_blocking(move || {
+        let res = bridge.spawn_orch_worker(
+            &body.task_id,
+            &body.profile,
+            repo.as_deref(),
+            body.worktree,
+        )?;
+        let _ = events_tx.send(json!({ "type": "orch" }));
+        if let Ok(panes) = bridge.list_panes() {
+            let _ = events_tx.send(json!({ "type": "panes", "panes": panes }));
+        }
+        Ok::<_, anyhow::Error>(res)
+    })
+    .await;
+    match result {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
+    }
+}
+
 async fn api_get_bots(State(state): State<Arc<ServerState>>) -> Response {
     let bridge = state.bridge.clone();
     match tokio::task::spawn_blocking(move || bridge.get_bots()).await {
@@ -565,8 +713,19 @@ mod tests {
                 "pane_id": "1",
                 "title": "claude",
                 "status": "WORK",
-                "cwd": "/repo"
+                "cwd": "/repo",
+                "project": "repo"
             })])
+        }
+
+        fn list_profiles(&self) -> Result<Value> {
+            Ok(json!({
+                "profiles": [
+                    { "key": "1", "group": "CLAUDE", "name": "claude-work", "provider": "claude" },
+                    { "key": "2", "group": "CODEX", "name": "codex-plus", "provider": "codex" }
+                ],
+                "default_workdir": "/repo"
+            }))
         }
 
         fn get_pane_text(
@@ -599,7 +758,59 @@ mod tests {
         }
 
         fn get_orch(&self) -> Result<Value> {
-            Ok(json!({ "workflows": [], "tasks": [] }))
+            Ok(json!({
+                "runs": [],
+                "tasks": [],
+                "dispatches": [],
+                "messages": [],
+                "gates": []
+            }))
+        }
+
+        fn reply_orch(
+            &self,
+            run_id: &str,
+            task_id: Option<&str>,
+            reply_to: i64,
+            body: &str,
+        ) -> Result<Value> {
+            Ok(json!({
+                "ok": true,
+                "message_id": 99,
+                "run_id": run_id,
+                "task_id": task_id,
+                "reply_to": reply_to,
+                "body": body,
+            }))
+        }
+
+        fn resolve_gate(&self, gate_id: &str, resolution: &str) -> Result<Value> {
+            if resolution == "conflict" {
+                anyhow::bail!(
+                    "decision gate '{gate_id}' already resolved with 'approve', conflicting resolution 'conflict' rejected"
+                );
+            }
+            Ok(json!({
+                "ok": true,
+                "gate": { "id": gate_id, "resolution": resolution }
+            }))
+        }
+
+        fn spawn_orch_worker(
+            &self,
+            task_id: &str,
+            profile: &str,
+            repo: Option<&str>,
+            worktree: bool,
+        ) -> Result<Value> {
+            Ok(json!({
+                "dispatch_id": format!("d-{task_id}"),
+                "task_id": task_id,
+                "profile": profile,
+                "repo": repo,
+                "worktree": worktree,
+                "pane_id": "3"
+            }))
         }
 
         fn get_bots(&self) -> Result<Value> {
@@ -810,5 +1021,111 @@ mod tests {
                 "expected 404 for traversal URI {bad_uri}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_api_profiles_and_orch_mutations_validate_and_broadcast() {
+        let (state, _) = test_state();
+        let mut rx = state.events_tx.subscribe();
+        let app = build_router(state.clone());
+        let auth = format!("Bearer {}", state.auth_token);
+
+        // 1. GET /api/profiles
+        let req_profiles = Request::builder()
+            .method(Method::GET)
+            .uri("/api/profiles")
+            .header(header::AUTHORIZATION, &auth)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req_profiles).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["profiles"][0]["name"], "claude-work");
+        assert_eq!(body["default_workdir"], "/repo");
+
+        // 2. POST /api/orch/reply (invalid run_id rejected with 400)
+        let req_bad_reply = Request::builder()
+            .method(Method::POST)
+            .uri("/api/orch/reply")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"run_id":"../bad","reply_to":1,"body":"use sqlite"}"#,
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(req_bad_reply).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // 3. POST /api/orch/reply (valid request succeeds and broadcasts orch event)
+        let req_good_reply = Request::builder()
+            .method(Method::POST)
+            .uri("/api/orch/reply")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"run_id":"run-a2a","task_id":"t-impl","reply_to":7,"body":"proceed"}"#,
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(req_good_reply).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let reply_json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply_json["ok"], true);
+        assert_eq!(reply_json["message_id"], 99);
+        assert_eq!(rx.try_recv().unwrap()["type"], "orch");
+
+        // 4. POST /api/orch/gates/{id}/resolve (empty resolution rejected with 400)
+        let req_empty_gate = Request::builder()
+            .method(Method::POST)
+            .uri("/api/orch/gates/g-1/resolve")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"resolution":"   "}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req_empty_gate).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // 5. POST /api/orch/gates/{id}/resolve (conflicting resolution returns 409)
+        let req_conflict_gate = Request::builder()
+            .method(Method::POST)
+            .uri("/api/orch/gates/g-1/resolve")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"resolution":"conflict"}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req_conflict_gate).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+
+        // 6. POST /api/orch/gates/{id}/resolve (valid resolution succeeds and broadcasts)
+        let req_good_gate = Request::builder()
+            .method(Method::POST)
+            .uri("/api/orch/gates/g-1/resolve")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"resolution":"approve"}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req_good_gate).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let gate_json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(gate_json["ok"], true);
+        assert_eq!(gate_json["gate"]["resolution"], "approve");
+        assert_eq!(rx.try_recv().unwrap()["type"], "orch");
+
+        // 7. POST /api/orch/spawn (broadcasts orch + panes)
+        let req_spawn = Request::builder()
+            .method(Method::POST)
+            .uri("/api/orch/spawn")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"task_id":"t-impl","profile":"claude-work","worktree":false}"#,
+            ))
+            .unwrap();
+        let res = app.oneshot(req_spawn).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(rx.try_recv().unwrap()["type"], "orch");
+        assert_eq!(rx.try_recv().unwrap()["type"], "panes");
     }
 }

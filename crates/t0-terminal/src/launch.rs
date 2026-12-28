@@ -1,7 +1,7 @@
 use crate::{PaneInfo, PaneKind, SplitDirection, TerminalBackend};
 use anyhow::Result;
 use std::path::Path;
-use t0_core::LaunchMode;
+use t0_core::{LaunchMode, ProfileConfig};
 
 #[derive(Debug, Clone, Copy)]
 pub enum ForceLayout {
@@ -120,6 +120,224 @@ fn escape_ps_single_quoted(input: &str) -> String {
     out
 }
 
+#[cfg(any(not(windows), test))]
+fn escape_posix_single_quoted(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+#[cfg(any(windows, test))]
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        match chunk.len() {
+            1 => {
+                out.push(TABLE[((b0 & 0x03) << 4) as usize] as char);
+                out.push('=');
+                out.push('=');
+            }
+            2 => {
+                let b1 = chunk[1];
+                out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+                out.push(TABLE[((b1 & 0x0f) << 2) as usize] as char);
+                out.push('=');
+            }
+            _ => {
+                let b1 = chunk[1];
+                let b2 = chunk[2];
+                out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(windows, test))]
+pub fn build_ps_encoded_command(script: &str) -> String {
+    let mut utf16_le = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16_le.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64_encode(&utf16_le)
+}
+
+fn is_ps_exe(arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    lower.contains("pwsh") || lower.contains("powershell")
+}
+
+fn is_posix_shell_exe(arg: &str) -> bool {
+    let leaf = arg.rsplit(['/', '\\']).next().unwrap_or(arg);
+    matches!(
+        leaf.to_ascii_lowercase().as_str(),
+        "sh" | "bash" | "zsh" | "dash"
+    )
+}
+
+enum SpawnInvocation<'a> {
+    Args(&'a [String]),
+    ShellCommand(&'a str),
+}
+
+fn resolve_spawn_invocation(profile: &ProfileConfig) -> SpawnInvocation<'_> {
+    let args = &profile.spawn_args;
+    if args.is_empty() {
+        return SpawnInvocation::ShellCommand(&profile.shell_command);
+    }
+
+    if is_ps_exe(&args[0]) {
+        if let Some(cmd_idx) = args
+            .iter()
+            .position(|a| a.eq_ignore_ascii_case("-Command") || a.eq_ignore_ascii_case("-c"))
+        {
+            let rest = &args[cmd_idx + 1..];
+            if rest.len() == 1 {
+                return SpawnInvocation::ShellCommand(rest[0].as_str());
+            }
+            if !rest.is_empty() {
+                return SpawnInvocation::Args(rest);
+            }
+        }
+        return SpawnInvocation::ShellCommand(&profile.shell_command);
+    }
+
+    if is_posix_shell_exe(&args[0]) && args.len() == 3 && (args[1] == "-lc" || args[1] == "-c") {
+        return SpawnInvocation::ShellCommand(args[2].as_str());
+    }
+
+    SpawnInvocation::Args(args)
+}
+
+#[cfg(any(windows, test))]
+fn build_ps_profile_shell_command(profile: &ProfileConfig) -> String {
+    let mut out = format!(
+        "$env:T0_PROFILE='{}'; ",
+        escape_ps_single_quoted(&profile.name)
+    );
+    for (k, v) in &profile.env {
+        if k == "T0_PROFILE" || !is_valid_env_key(k) {
+            continue;
+        }
+        out.push_str(&format!("$env:{k}='{}'; ", escape_ps_single_quoted(v)));
+    }
+    match resolve_spawn_invocation(profile) {
+        SpawnInvocation::Args(args) => {
+            out.push('&');
+            for a in args {
+                out.push(' ');
+                out.push('\'');
+                out.push_str(&escape_ps_single_quoted(a));
+                out.push('\'');
+            }
+        }
+        SpawnInvocation::ShellCommand(cmd) => {
+            out.push_str(cmd);
+        }
+    }
+    out
+}
+
+#[cfg(any(not(windows), test))]
+fn build_posix_profile_shell_command(profile: &ProfileConfig) -> String {
+    let mut parts = Vec::with_capacity(1 + profile.env.len());
+    parts.push(format!(
+        "T0_PROFILE='{}'",
+        escape_posix_single_quoted(&profile.name)
+    ));
+    for (k, v) in &profile.env {
+        if k == "T0_PROFILE" || !is_valid_env_key(k) {
+            continue;
+        }
+        parts.push(format!("{k}='{}'", escape_posix_single_quoted(v)));
+    }
+    let cmd_str = match resolve_spawn_invocation(profile) {
+        SpawnInvocation::Args(args) => args
+            .iter()
+            .map(|a| format!("'{}'", escape_posix_single_quoted(a)))
+            .collect::<Vec<_>>()
+            .join(" "),
+        SpawnInvocation::ShellCommand(cmd) => cmd.to_string(),
+    };
+    format!("{} {}", parts.join(" "), cmd_str)
+}
+
+pub fn build_profile_shell_command(profile: &ProfileConfig) -> String {
+    #[cfg(windows)]
+    {
+        build_ps_profile_shell_command(profile)
+    }
+    #[cfg(not(windows))]
+    {
+        build_posix_profile_shell_command(profile)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn resolve_ps_exe(spawn_args: &[String]) -> String {
+    if let Some(first) = spawn_args.first()
+        && is_ps_exe(first)
+    {
+        return first.clone();
+    }
+    "pwsh.exe".to_string()
+}
+
+#[cfg(any(windows, test))]
+fn build_ps_profile_spawn_args(profile: &ProfileConfig) -> Vec<String> {
+    let script = build_ps_profile_shell_command(profile);
+    vec![
+        resolve_ps_exe(&profile.spawn_args),
+        "-NoLogo".into(),
+        "-NoExit".into(),
+        "-EncodedCommand".into(),
+        build_ps_encoded_command(&script),
+    ]
+}
+
+#[cfg(any(not(windows), test))]
+fn build_posix_profile_spawn_args(profile: &ProfileConfig) -> Vec<String> {
+    vec![
+        "sh".into(),
+        "-lc".into(),
+        build_posix_profile_shell_command(profile),
+    ]
+}
+
+pub fn build_profile_spawn_args(profile: &ProfileConfig) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        build_ps_profile_spawn_args(profile)
+    }
+    #[cfg(not(windows))]
+    {
+        build_posix_profile_spawn_args(profile)
+    }
+}
+
 fn format_shell_command(
     label: &str,
     shell_command: &str,
@@ -157,7 +375,26 @@ fn format_shell_command(
 
 #[cfg(test)]
 mod tests {
-    use super::escape_ps_single_quoted;
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn sample_profile() -> ProfileConfig {
+        let mut env = BTreeMap::new();
+        env.insert("CODEX_HOME".into(), "C:\\Users\\o'connor\\.codex_p".into());
+        env.insert("BAD-KEY".into(), "ignored".into());
+        env.insert("1BAD".into(), "ignored".into());
+        env.insert("EMPTY_VAL_OK".into(), "line1\n\r\0\u{2018}q\u{2019}".into());
+        ProfileConfig {
+            key: "2".into(),
+            group: "CODEX".into(),
+            name: "codex-p'1".into(),
+            provider: "codex".into(),
+            shell_command: "codex".into(),
+            spawn_args: vec!["powershell.exe".into(), "-NoLogo".into()],
+            home: Some("~/.codex_p".into()),
+            env,
+        }
+    }
 
     #[test]
     fn test_escape_ps_single_quoted_neutralizes_quotes_and_control_chars() {
@@ -167,5 +404,130 @@ mod tests {
             "a\u{2018}\u{2018}b\u{2019}\u{2019}c\u{201A}\u{201A}d\u{201B}\u{201B}e"
         );
         assert_eq!(escape_ps_single_quoted("hi\r\n\0there"), "hithere");
+    }
+
+    fn decode_ps_encoded_command(encoded: &str) -> String {
+        fn val(b: u8) -> Option<u8> {
+            match b {
+                b'A'..=b'Z' => Some(b - b'A'),
+                b'a'..=b'z' => Some(b - b'a' + 26),
+                b'0'..=b'9' => Some(b - b'0' + 52),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
+            }
+        }
+        let mut bytes = Vec::new();
+        for chunk in encoded.as_bytes().chunks(4) {
+            assert_eq!(chunk.len(), 4);
+            let a = val(chunk[0]).unwrap();
+            let b = val(chunk[1]).unwrap();
+            bytes.push((a << 2) | (b >> 4));
+            if chunk[2] != b'=' {
+                let c = val(chunk[2]).unwrap();
+                bytes.push((b << 4) | (c >> 2));
+                if chunk[3] != b'=' {
+                    let d = val(chunk[3]).unwrap();
+                    bytes.push((c << 6) | d);
+                }
+            }
+        }
+        let (chunks, rem) = bytes.as_chunks::<2>();
+        assert!(rem.is_empty());
+        let units: Vec<u16> = chunks
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16(&units).unwrap()
+    }
+
+    #[test]
+    fn test_ps_profile_env_injection_and_spawn_args() {
+        let profile = sample_profile();
+        let cmd = build_ps_profile_shell_command(&profile);
+        assert!(cmd.starts_with("$env:T0_PROFILE='codex-p''1'; "));
+        assert!(cmd.contains("$env:CODEX_HOME='C:\\Users\\o''connor\\.codex_p'; "));
+        assert!(cmd.contains("$env:EMPTY_VAL_OK='line1\u{2018}\u{2018}q\u{2019}\u{2019}'; "));
+        assert!(!cmd.contains("BAD-KEY"));
+        assert!(!cmd.contains("1BAD"));
+        assert!(cmd.ends_with("; codex"));
+
+        let args = build_ps_profile_spawn_args(&profile);
+        assert_eq!(args[0], "powershell.exe");
+        assert_eq!(args[1], "-NoLogo");
+        assert_eq!(args[2], "-NoExit");
+        assert_eq!(args[3], "-EncodedCommand");
+        for a in &args {
+            crate::wt::validate_wt_arg(a, "arg").expect("wt arg must not contain ; or control");
+        }
+        assert_eq!(decode_ps_encoded_command(&args[4]), cmd);
+
+        let mut fallback_profile = profile;
+        fallback_profile.spawn_args = vec!["sh".into(), "-lc".into(), "codex".into()];
+        let fallback_args = build_ps_profile_spawn_args(&fallback_profile);
+        assert_eq!(fallback_args[0], "pwsh.exe");
+        assert_eq!(decode_ps_encoded_command(&fallback_args[4]), cmd);
+    }
+
+    #[test]
+    fn test_ps_and_posix_preserve_custom_spawn_args_and_pass_wt_validation() {
+        let mut profile = sample_profile();
+        profile.spawn_args = vec![
+            "codex".into(),
+            "--model".into(),
+            "o3".into(),
+            "--note".into(),
+            "it's fast".into(),
+        ];
+        profile.shell_command = "fallback-codex".into();
+
+        let ps_args = build_ps_profile_spawn_args(&profile);
+        assert_eq!(ps_args[0], "pwsh.exe");
+        assert_eq!(ps_args[1], "-NoLogo");
+        assert_eq!(ps_args[2], "-NoExit");
+        assert_eq!(ps_args[3], "-EncodedCommand");
+        for a in &ps_args {
+            crate::wt::validate_wt_arg(a, "arg").expect("wt delimiter validation");
+        }
+        let decoded = decode_ps_encoded_command(&ps_args[4]);
+        assert!(decoded.starts_with("$env:T0_PROFILE='codex-p''1'; "));
+        assert!(
+            decoded.ends_with("; & 'codex' '--model' 'o3' '--note' 'it''s fast'"),
+            "unexpected decoded script: {decoded}"
+        );
+
+        let posix_args = build_posix_profile_spawn_args(&profile);
+        assert_eq!(posix_args[0], "sh");
+        assert_eq!(posix_args[1], "-lc");
+        assert!(
+            posix_args[2].ends_with(" 'codex' '--model' 'o3' '--note' 'it'\\''s fast'"),
+            "unexpected posix script: {}",
+            posix_args[2]
+        );
+
+        // Empty spawn_args falls back to shell_command.
+        profile.spawn_args.clear();
+        let ps_empty = build_ps_profile_spawn_args(&profile);
+        assert!(decode_ps_encoded_command(&ps_empty[4]).ends_with("; fallback-codex"));
+        let posix_empty = build_posix_profile_spawn_args(&profile);
+        assert!(posix_empty[2].ends_with(" fallback-codex"));
+    }
+
+    #[test]
+    fn test_posix_profile_env_injection_and_spawn_args() {
+        let profile = sample_profile();
+        let cmd = build_posix_profile_shell_command(&profile);
+        assert!(cmd.starts_with("T0_PROFILE='codex-p'\\''1' "));
+        assert!(cmd.contains("CODEX_HOME='C:\\Users\\o'\\''connor\\.codex_p' "));
+        assert!(cmd.contains("EMPTY_VAL_OK='line1\u{2018}q\u{2019}' "));
+        assert!(!cmd.contains("BAD-KEY"));
+        assert!(!cmd.contains("1BAD"));
+        assert!(!cmd.contains('\n'));
+        assert!(!cmd.contains('\r'));
+        assert!(!cmd.contains('\0'));
+        assert!(cmd.ends_with(" codex"));
+
+        let args = build_posix_profile_spawn_args(&profile);
+        assert_eq!(args, vec!["sh", "-lc", &cmd]);
     }
 }

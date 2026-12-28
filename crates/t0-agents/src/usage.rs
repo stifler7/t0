@@ -2,17 +2,18 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use t0_core::{ProfileConfig, T0Config, expand_tilde};
 use t0_store::Store;
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
 const STALE_QUOTA_SECS: i64 = 15 * 60;
+const CODEX_QUOTA_TAIL_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProfileUsageTotals {
@@ -432,17 +433,69 @@ fn date_from_epoch_secs(secs: i64) -> String {
 // Live quota probes & profile recommendation
 // -------------------------------------------------------------------------
 
-/// Safe, bounded-timeout (3s) provider quota probes with cached SQLite fallback.
+/// Safe, bounded-timeout (1200ms) provider quota probes + instant Codex JSONL reader with cached SQLite fallback.
 pub fn fetch_live_quotas(cfg: &T0Config, store: &Store) -> Vec<QuotaStatus> {
     let mut results = Vec::new();
     let mut probed_keys = HashSet::new();
+    let mut codex_cache: HashMap<PathBuf, Option<CodexQuotaSnapshot>> = HashMap::new();
+    let mut agy_available: Option<bool> = None;
 
     for profile in &cfg.profiles {
         let provider = profile.provider.to_ascii_lowercase();
         if provider == "agy" || provider == "antigravity" {
+            let has_agy =
+                *agy_available.get_or_insert_with(|| t0_core::detect::command_exists("agy"));
+            if !has_agy {
+                continue;
+            }
             for q in probe_agy_quota(&profile.name, &provider, store) {
                 probed_keys.insert((q.profile.clone(), q.provider.clone(), q.window_name.clone()));
                 results.push(q);
+            }
+        } else if provider == "codex" {
+            let Some(ref raw_home) = profile.home else {
+                continue;
+            };
+            let sessions_dir = expand_tilde(raw_home).join("sessions");
+            if !sessions_dir.exists() {
+                continue;
+            }
+            let Some(newest) = find_newest_codex_jsonl(&sessions_dir) else {
+                continue;
+            };
+            let canonical = fs::canonicalize(&newest).unwrap_or(newest);
+            let snapshot = codex_cache
+                .entry(canonical.clone())
+                .or_insert_with(|| read_codex_quota_snapshot(&canonical));
+
+            if let Some(snap) = snapshot {
+                for w in &snap.windows {
+                    if !snap.stale {
+                        let _ = store.record_quota(
+                            &profile.name,
+                            "codex",
+                            &w.window_name,
+                            w.used_percent,
+                            w.reset_at.as_deref(),
+                            "codex_jsonl",
+                        );
+                    }
+                    probed_keys.insert((
+                        profile.name.clone(),
+                        "codex".to_string(),
+                        w.window_name.clone(),
+                    ));
+                    results.push(QuotaStatus {
+                        profile: profile.name.clone(),
+                        provider: "codex".to_string(),
+                        window_name: w.window_name.clone(),
+                        used_percent: w.used_percent,
+                        reset_at: w.reset_at.clone(),
+                        source: "codex_jsonl".to_string(),
+                        guardrail: evaluate_quota_guardrail(w.used_percent),
+                        stale: snap.stale,
+                    });
+                }
             }
         }
     }
@@ -648,6 +701,168 @@ pub fn recommend_next_profile<'a>(
     }
 
     best_measured.map(|(p, _)| p).or(first_unmeasured)
+}
+
+#[derive(Debug, Clone)]
+struct CodexQuotaWindow {
+    window_name: String,
+    used_percent: f64,
+    reset_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CodexQuotaSnapshot {
+    windows: Vec<CodexQuotaWindow>,
+    stale: bool,
+}
+
+fn find_newest_codex_jsonl(sessions_dir: &Path) -> Option<PathBuf> {
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    walk_newest_jsonl(sessions_dir, &mut best);
+    best.map(|(_, path)| path)
+}
+
+fn walk_newest_jsonl(dir: &Path, best: &mut Option<(SystemTime, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            walk_newest_jsonl(&path, best);
+        } else if ft.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("jsonl"))
+                .unwrap_or(false)
+            && let Ok(meta) = entry.metadata()
+            && let Ok(mtime) = meta.modified()
+        {
+            match best {
+                Some((best_t, best_p))
+                    if mtime < *best_t || (mtime == *best_t && path <= *best_p) => {}
+                _ => *best = Some((mtime, path)),
+            }
+        }
+    }
+}
+
+fn read_codex_quota_snapshot(path: &Path) -> Option<CodexQuotaSnapshot> {
+    let mut file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let file_len = meta.len();
+    let skip = file_len.saturating_sub(CODEX_QUOTA_TAIL_BYTES);
+    if skip > 0 {
+        file.seek(SeekFrom::Start(skip)).ok()?;
+    }
+
+    let mut buf = Vec::new();
+    file.take(CODEX_QUOTA_TAIL_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let slice = if skip > 0 {
+        text.find('\n').map(|pos| &text[pos + 1..]).unwrap_or("")
+    } else {
+        text.as_ref()
+    };
+
+    let file_mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    for line in slice.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(payload) = val.get("payload").and_then(Value::as_object) else {
+            continue;
+        };
+        if payload.get("type").and_then(Value::as_str) != Some("token_count") {
+            continue;
+        }
+        let Some(rate_limits) = payload.get("rate_limits").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(primary_obj) = rate_limits.get("primary").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(primary) = parse_codex_rate_limit_window(primary_obj) else {
+            continue;
+        };
+
+        let mut windows = vec![primary];
+        if let Some(secondary_obj) = rate_limits.get("secondary").and_then(Value::as_object)
+            && let Some(secondary) = parse_codex_rate_limit_window(secondary_obj)
+        {
+            windows.push(secondary);
+        }
+
+        let event_ts = parse_event_timestamp_secs(&val).unwrap_or(file_mtime_secs);
+        let stale = Utc::now().timestamp().saturating_sub(event_ts) > STALE_QUOTA_SECS;
+
+        return Some(CodexQuotaSnapshot { windows, stale });
+    }
+
+    None
+}
+
+fn parse_codex_rate_limit_window(obj: &serde_json::Map<String, Value>) -> Option<CodexQuotaWindow> {
+    let raw_used = obj.get("used_percent").and_then(Value::as_f64)?;
+    if !raw_used.is_finite() {
+        return None;
+    }
+    let used_percent = raw_used.clamp(0.0, 100.0);
+    let window_minutes = obj.get("window_minutes").and_then(Value::as_u64)?;
+    let window_name = format_codex_window_name(window_minutes);
+    let reset_at = obj
+        .get("resets_at")
+        .and_then(Value::as_i64)
+        .and_then(|secs| DateTime::from_timestamp(secs, 0))
+        .map(|dt| dt.to_rfc3339());
+    Some(CodexQuotaWindow {
+        window_name,
+        used_percent,
+        reset_at,
+    })
+}
+
+fn format_codex_window_name(window_minutes: u64) -> String {
+    match window_minutes {
+        300 => "5h".to_string(),
+        10080 => "7d".to_string(),
+        m if m > 0 && m % 1440 == 0 => format!("{}d", m / 1440),
+        m if m > 0 && m % 60 == 0 => format!("{}h", m / 60),
+        m => format!("{m}m"),
+    }
+}
+
+fn parse_event_timestamp_secs(val: &Value) -> Option<i64> {
+    let ts = val
+        .get("timestamp")
+        .or_else(|| val.get("created_at"))
+        .or_else(|| val.get("time"))?;
+    if let Some(s) = ts.as_str() {
+        return DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.timestamp());
+    }
+    ts.as_i64()
+        .map(|n| if n > 10_000_000_000 { n / 1000 } else { n })
 }
 
 #[cfg(test)]
@@ -914,5 +1129,129 @@ mod tests {
             extract_day(&valid, Path::new("session.jsonl")).as_deref(),
             Some("2026-12-28")
         );
+    }
+
+    #[test]
+    fn test_codex_jsonl_rate_limits_extracted_accurately() {
+        let root = make_temp_dir("codex-quota");
+        let codex_home = root.join(".codex");
+        let sessions_dir = codex_home
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("28");
+        fs::create_dir_all(&sessions_dir).unwrap();
+
+        let now_rfc = Utc::now().to_rfc3339();
+        let expected_reset = DateTime::from_timestamp(1_799_028_003, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        // Case 1: primary only (secondary: null)
+        let session_file = sessions_dir.join("rollout-001.jsonl");
+        let primary_only = format!(
+            r#"{{"timestamp":"{now_rfc}","type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"limit_id":"codex","primary":{{"used_percent":7.0,"window_minutes":10080,"resets_at":1799028003}},"secondary":null}}}}}}"#
+        );
+        fs::write(&session_file, format!("{primary_only}\n")).unwrap();
+
+        let cfg = T0Config {
+            general: GeneralConfig::default(),
+            server: ServerConfig::default(),
+            hooks: HooksConfig::default(),
+            profiles: vec![ProfileConfig {
+                key: "1".into(),
+                group: "CODEX".into(),
+                name: "codex-work".into(),
+                provider: "codex".into(),
+                shell_command: "codex".into(),
+                spawn_args: vec!["codex".into()],
+                home: Some(codex_home.to_string_lossy().to_string()),
+                env: BTreeMap::new(),
+            }],
+            shells: Vec::new(),
+        };
+
+        let store = Store::open_in_memory().expect("open store");
+        let quotas = fetch_live_quotas(&cfg, &store);
+        assert_eq!(quotas.len(), 1);
+        assert_eq!(quotas[0].profile, "codex-work");
+        assert_eq!(quotas[0].provider, "codex");
+        assert_eq!(quotas[0].window_name, "7d");
+        assert!((quotas[0].used_percent - 7.0).abs() < f64::EPSILON);
+        assert_eq!(quotas[0].reset_at.as_deref(), Some(expected_reset.as_str()));
+        assert_eq!(quotas[0].source, "codex_jsonl");
+        assert_eq!(quotas[0].guardrail, GuardrailLevel::Ok);
+        assert!(!quotas[0].stale);
+
+        // Case 2: append newer event with both primary and secondary (82.5%, 300 -> "5h" -> Warn).
+        let with_secondary = format!(
+            r#"{{"timestamp":"{now_rfc}","type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"limit_id":"codex","primary":{{"used_percent":7.0,"window_minutes":10080,"resets_at":1799028003}},"secondary":{{"used_percent":82.5,"window_minutes":300,"resets_at":1799029000}}}}}}}}"#
+        );
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&session_file)
+            .unwrap();
+        writeln!(f, "{with_secondary}").unwrap();
+        drop(f);
+
+        let quotas2 = fetch_live_quotas(&cfg, &store);
+        assert_eq!(quotas2.len(), 2);
+        let p = quotas2.iter().find(|q| q.window_name == "7d").unwrap();
+        assert!((p.used_percent - 7.0).abs() < f64::EPSILON);
+        assert_eq!(p.guardrail, GuardrailLevel::Ok);
+
+        let s = quotas2.iter().find(|q| q.window_name == "5h").unwrap();
+        assert!((s.used_percent - 82.5).abs() < f64::EPSILON);
+        assert_eq!(s.guardrail, GuardrailLevel::Warn);
+        assert!(!s.stale);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_stale_codex_jsonl_quota_is_not_cached_as_fresh_in_store() {
+        let root = make_temp_dir("codex-stale-quota");
+        let codex_home = root.join(".codex");
+        let sessions_dir = codex_home
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("28");
+        fs::create_dir_all(&sessions_dir).unwrap();
+
+        let stale_ts = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        let session_file = sessions_dir.join("rollout-stale.jsonl");
+        let stale_line = format!(
+            r#"{{"timestamp":"{stale_ts}","type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"limit_id":"codex","primary":{{"used_percent":42.0,"window_minutes":300,"resets_at":1799028003}}}}}}}}"#
+        );
+        fs::write(&session_file, format!("{stale_line}\n")).unwrap();
+
+        let cfg = T0Config {
+            general: GeneralConfig::default(),
+            server: ServerConfig::default(),
+            hooks: HooksConfig::default(),
+            profiles: vec![ProfileConfig {
+                key: "1".into(),
+                group: "CODEX".into(),
+                name: "codex-stale".into(),
+                provider: "codex".into(),
+                shell_command: "codex".into(),
+                spawn_args: vec!["codex".into()],
+                home: Some(codex_home.to_string_lossy().to_string()),
+                env: BTreeMap::new(),
+            }],
+            shells: Vec::new(),
+        };
+
+        let store = Store::open_in_memory().expect("open store");
+        let quotas = fetch_live_quotas(&cfg, &store);
+        assert_eq!(quotas.len(), 1);
+        assert!(quotas[0].stale);
+        assert!(
+            store.latest_quotas().unwrap().is_empty(),
+            "stale quota reading must not be persisted with fresh recorded_at"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

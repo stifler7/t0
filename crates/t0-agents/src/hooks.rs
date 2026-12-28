@@ -72,7 +72,17 @@ pub struct HookEnvelope {
     pub event_type: Option<String>,
     pub state: AgentState,
     pub reason: Option<String>,
+    #[serde(default)]
+    pub session_file: Option<String>,
     pub payload: Value,
+}
+
+fn extract_session_file(payload: &Value) -> Option<String> {
+    str_field(
+        payload,
+        &["transcript_path", "session_file", "session_path"],
+    )
+    .map(str::to_string)
 }
 
 fn str_field<'a>(payload: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -452,6 +462,8 @@ pub fn handle_hook_stdin(provider: &str, endpoint_url: &str, max_bytes: usize) -
                 .map(|p| p.to_string_lossy().to_string())
         });
 
+    let session_file = extract_session_file(&payload);
+
     let envelope = HookEnvelope {
         provider: provider.to_ascii_lowercase(),
         profile: detect_profile_name(provider),
@@ -460,6 +472,7 @@ pub fn handle_hook_stdin(provider: &str, endpoint_url: &str, max_bytes: usize) -
         event_type,
         state,
         reason,
+        session_file,
         payload,
     };
 
@@ -993,5 +1006,45 @@ mod tests {
 
         let (st, _) = normalize_hook_event("agy", &json!({"hook_event_name": "AfterAgent"}));
         assert_eq!(st, AgentState::Idle);
+    }
+
+    #[test]
+    fn test_hook_envelope_session_file_backwards_compat_and_extraction() {
+        // Legacy JSON without `session_file` deserializes cleanly to `None`.
+        let legacy_json = json!({
+            "provider": "claude",
+            "profile": "claude",
+            "pane_id": "1",
+            "cwd": "/repo",
+            "event_type": "PreToolUse",
+            "state": "working",
+            "reason": "tool:Read",
+            "payload": { "hook_event_name": "PreToolUse" }
+        });
+        let legacy_env: HookEnvelope =
+            serde_json::from_value(legacy_json).expect("deserialize legacy HookEnvelope");
+        assert_eq!(legacy_env.session_file, None);
+
+        // Payload extraction prefers `transcript_path` and falls back to `session_file` / `session_path`.
+        let payload = json!({
+            "hook_event_name": "PreToolUse",
+            "transcript_path": "C:/Users/demo/.claude/projects/app/abc.jsonl"
+        });
+        assert_eq!(
+            extract_session_file(&payload).as_deref(),
+            Some("C:/Users/demo/.claude/projects/app/abc.jsonl")
+        );
+        assert_eq!(
+            extract_session_file(&json!({ "session_file": " /tmp/s.jsonl " })).as_deref(),
+            Some("/tmp/s.jsonl")
+        );
+        assert_eq!(
+            extract_session_file(&json!({ "session_path": "/tmp/p.jsonl" })).as_deref(),
+            Some("/tmp/p.jsonl")
+        );
+        assert_eq!(
+            extract_session_file(&json!({ "transcript_path": "   " })),
+            None
+        );
     }
 }

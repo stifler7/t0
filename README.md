@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/STiFLeR7/t0/actions/workflows/ci.yml/badge.svg)](https://github.com/STiFLeR7/t0/actions/workflows/ci.yml)
 
-t0 launches and monitors Claude Code, Codex, and Antigravity inside your terminal. Switch profiles, inspect running panes, track usage, coordinate tasks in SQLite, and approve prompts over Tailscale in a single Rust binary.
+t0 launches and monitors Claude Code, Codex, and Antigravity inside your terminal. Switch profiles, inspect project-grouped panes, track usage, coordinate sub-agents with SQLite A2A messaging, and approve prompts over Tailscale in a single Rust binary.
 
 <p align="center">
   <a href="assets/t0-v0.2.mp4">
@@ -29,7 +29,9 @@ t0 init
 t0 ui
 ```
 
-`t0 init` discovers local profiles (`~/.codex*`, `~/.claude*`, `~/.gemini/antigravity-cli`), your host terminal, and Tailscale IP, then writes `~/.config/t0/config.toml`. `t0 ui` opens the sidebar.
+`t0 init` discovers local profiles (`~/.codex*`, `~/.claude*`, `~/.gemini/antigravity-cli`), your host terminal, and Tailscale IP, then writes `~/.config/t0/config.toml`. `t0 ui` opens the interactive sidebar (`[?]` for the built-in guide, `[c]` to change directory, `[p]` for project switching across panes, `[U]` for usage, `[O]` for orchestration).
+
+See the full walkthrough in [`docs/getting-started.md`](docs/getting-started.md).
 
 ## Commands
 
@@ -37,13 +39,15 @@ t0 ui
 | --- | --- |
 | `t0 info` | Show config, detected terminal, and Tailscale address |
 | `t0 panes` | List panes (`--json` for scripts) |
-| `t0 usage` | Scan session logs and show token totals (`--quotas` for provider probes) |
+| `t0 usage` | Scan session logs and show token totals (`--quotas` for live quotas, `--reset` to rebuild checkpoints and daily totals) |
 | `t0 chat <profile>` | Read the latest JSONL transcript without attaching to the PTY |
 | `t0 orch --help` | Manage runs, tasks, leases, gates, and worktrees |
+| `t0 orch dispatches` | List active and historical sub-agent pane/worktree dispatches |
+| `t0 orch messages` | Inspect the A2A (`ask` / `reply` / `done` / `failed`) message log |
 | `t0 bot list` | List configured bot definitions under `~/.t0/bots/` |
 | `t0 hooks install` | Add optional report-only hooks with `.t0.bak` backups |
 | `t0 hooks uninstall` | Remove t0-managed hooks |
-| `t0 daemon` | Run the local + Tailscale HTTP/WebSocket server (foreground) |
+| `t0 daemon` | Run the local + Tailscale HTTP/WebSocket server (`--qr` for 1-command mobile pairing; serves the 5-tab Mobile PWA: **Agents**, **Chat**, **Orch (A2A)**, **Terminal**, **Usage** plus `?` guide) |
 | `t0 pair` | Print a pairing QR code (run in a second terminal while `t0 daemon` runs) |
 
 ## Terminal support
@@ -61,6 +65,7 @@ t0 ui
 
 ## Documentation
 
+- [Getting Started](docs/getting-started.md)
 - [Architecture](docs/architecture.md)
 - [When to use t0](docs/comparison.md)
 - [Hooks](docs/hooks.md)

@@ -161,9 +161,57 @@ pub fn text_looks_like_idle_prompt(text: &str) -> bool {
         || trimmed.ends_with(" %")
 }
 
+pub fn classify_screen_text(text: &str) -> Option<PaneKind> {
+    let non_empty: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let start = non_empty.len().saturating_sub(25);
+    let tail_lower = non_empty[start..].join("\n").to_ascii_lowercase();
+
+    if tail_lower.contains("openai codex")
+        || tail_lower.contains("codex-cli")
+        || tail_lower.contains("codex v0.")
+        || tail_lower.contains("% context left")
+        || (tail_lower.contains("/model") && tail_lower.contains("codex"))
+    {
+        return Some(PaneKind::Agent("codex".into()));
+    }
+
+    if tail_lower.contains("claude code")
+        || tail_lower.contains("shift+tab to cycle")
+        || tail_lower.contains("bypass permissions")
+        || tail_lower.contains("auto-accept edits")
+    {
+        return Some(PaneKind::Agent("claude".into()));
+    }
+
+    if tail_lower.contains("antigravity")
+        || tail_lower.contains("gemini neon")
+        || tail_lower.contains("gemini hydrogen")
+        || tail_lower.contains("gemini helium")
+        || tail_lower.contains("/artifact to review")
+        || (tail_lower.contains("ctx ")
+            && tail_lower.contains('%')
+            && (tail_lower.contains("auto")
+                || tail_lower.contains("high")
+                || tail_lower.contains("medium")
+                || tail_lower.contains("low")))
+    {
+        return Some(PaneKind::Agent("agy".into()));
+    }
+
+    if text_looks_like_idle_prompt(text) {
+        return Some(PaneKind::IdleShell);
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::text_looks_like_idle_prompt;
+    use super::{PaneKind, classify_screen_text, text_looks_like_idle_prompt};
 
     #[test]
     fn test_idle_prompt_rejects_empty_and_question_lines() {
@@ -173,5 +221,48 @@ mod tests {
         assert!(text_looks_like_idle_prompt("PS D:\\repo>"));
         assert!(text_looks_like_idle_prompt("user@host:~$"));
         assert!(text_looks_like_idle_prompt("❯"));
+    }
+
+    #[test]
+    fn test_classify_screen_text_agents_idle_and_busy() {
+        assert_eq!(
+            classify_screen_text("Welcome to Claude Code\n❯ \n  shift+tab to cycle"),
+            Some(PaneKind::Agent("claude".into()))
+        );
+        assert_eq!(classify_screen_text("Working...\nesc to interrupt"), None);
+        assert_eq!(
+            classify_screen_text(
+                "OpenAI Codex v0.1.0\nWorking...\nesc to interrupt\n92% context left"
+            ),
+            Some(PaneKind::Agent("codex".into()))
+        );
+        assert_eq!(
+            classify_screen_text("OpenAI Codex v0.1.0\n92% context left\n❯"),
+            Some(PaneKind::Agent("codex".into()))
+        );
+        assert_eq!(
+            classify_screen_text("codex session\nType /model to switch"),
+            Some(PaneKind::Agent("codex".into()))
+        );
+        assert_eq!(
+            classify_screen_text("Antigravity CLI\nCtx 42% High"),
+            Some(PaneKind::Agent("agy".into()))
+        );
+        assert_eq!(
+            classify_screen_text("Gemini Neon\n/artifact to review"),
+            Some(PaneKind::Agent("agy".into()))
+        );
+        assert_eq!(
+            classify_screen_text("Ctx 15% Medium\n> "),
+            Some(PaneKind::Agent("agy".into()))
+        );
+        assert_eq!(
+            classify_screen_text("git status\nnothing to commit\nPS D:\\repo>"),
+            Some(PaneKind::IdleShell)
+        );
+        assert_eq!(
+            classify_screen_text("Compiling t0-terminal v0.2.0\n   Building [===>  ] 4/9"),
+            None
+        );
     }
 }

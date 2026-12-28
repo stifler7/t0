@@ -49,7 +49,47 @@ pub fn read_recent_transcript(
         latest
     };
 
-    let content = read_tail_utf8(&session_file, MAX_TAIL_BYTES)?;
+    read_transcript_file(&session_file, provider, limit)
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+fn check_no_symlink_or_reparse(path: &Path) -> Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("inspecting transcript path {}", path.display()))?;
+    if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+        anyhow::bail!(
+            "refusing to follow symlink or reparse point: {}",
+            path.display()
+        );
+    }
+    Ok(meta)
+}
+
+fn parse_transcript_from_file(
+    file: &mut File,
+    provider: &str,
+    limit: usize,
+) -> Result<Vec<TranscriptEntry>> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || is_reparse_point(&meta) {
+        anyhow::bail!("transcript handle is not a regular file");
+    }
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let content = read_tail_utf8_from_file(file, meta.len(), MAX_TAIL_BYTES)?;
     let mut entries = Vec::new();
     let mut call_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let provider_norm = provider.to_ascii_lowercase();
@@ -70,6 +110,82 @@ pub fn read_recent_transcript(
         entries.drain(0..start);
     }
     Ok(entries)
+}
+
+/// Reads a specific JSONL transcript file directly (bounded tail) without directory scanning.
+/// Rejects symlinks, directories, and non-regular files.
+pub fn read_transcript_file(
+    path: &Path,
+    provider: &str,
+    limit: usize,
+) -> Result<Vec<TranscriptEntry>> {
+    let meta = check_no_symlink_or_reparse(path)?;
+    if !meta.file_type().is_file() {
+        anyhow::bail!("transcript path is not a regular file: {}", path.display());
+    }
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    parse_transcript_from_file(&mut file, provider, limit)
+}
+
+/// Reads a specific JSONL transcript file only if its canonical path resides inside one of
+/// `allowed_roots` with no symlink/reparse-point components, validating on a single opened handle.
+pub fn read_transcript_file_confined(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+    provider: &str,
+    limit: usize,
+) -> Result<Vec<TranscriptEntry>> {
+    if allowed_roots.is_empty() {
+        anyhow::bail!("no allowed transcript roots configured");
+    }
+
+    let mut canon_roots = Vec::new();
+    for root in allowed_roots {
+        if let Ok(canon) = fs::canonicalize(root) {
+            canon_roots.push((root, canon));
+        }
+    }
+    if canon_roots.is_empty() {
+        anyhow::bail!("none of the allowed transcript roots exist");
+    }
+
+    let meta = check_no_symlink_or_reparse(path)?;
+    if !meta.file_type().is_file() {
+        anyhow::bail!("transcript path is not a regular file: {}", path.display());
+    }
+
+    let canon_path = fs::canonicalize(path)
+        .with_context(|| format!("canonicalizing transcript file {}", path.display()))?;
+
+    let matched_root = canon_roots
+        .iter()
+        .find(|(_, canon_root)| canon_path.starts_with(canon_root))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "transcript path {} is outside allowed roots",
+                path.display()
+            )
+        })?;
+
+    // Ensure no relative component under the matched root is a symlink/reparse point.
+    if let Ok(rel) = canon_path.strip_prefix(&matched_root.1) {
+        let mut cur = matched_root.1.clone();
+        for comp in rel.components() {
+            cur.push(comp);
+            check_no_symlink_or_reparse(&cur)?;
+        }
+    }
+    if let Ok(rel_raw) = path.strip_prefix(matched_root.0) {
+        let mut cur = matched_root.0.to_path_buf();
+        for comp in rel_raw.components() {
+            cur.push(comp);
+            check_no_symlink_or_reparse(&cur)?;
+        }
+    }
+
+    let mut file = File::open(&canon_path)
+        .with_context(|| format!("opening confined transcript {}", canon_path.display()))?;
+    parse_transcript_from_file(&mut file, provider, limit)
 }
 
 fn find_latest_jsonl(profile_home: &Path, provider: &str) -> Option<PathBuf> {
@@ -123,9 +239,7 @@ fn walk_latest_jsonl(dir: &Path, best: &mut Option<(SystemTime, PathBuf)>) {
     }
 }
 
-fn read_tail_utf8(path: &Path, max_bytes: u64) -> Result<String> {
-    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let len = file.metadata()?.len();
+fn read_tail_utf8_from_file(file: &mut File, len: u64, max_bytes: u64) -> Result<String> {
     let skip = len.saturating_sub(max_bytes);
     if skip > 0 {
         file.seek(SeekFrom::Start(skip))?;
@@ -416,4 +530,123 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         out.push_str("...");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "t0-agents-transcript-{label}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn test_read_transcript_file_parses_jsonl_and_rejects_non_files() {
+        let root = make_temp_dir("direct");
+        let file = root.join("session.jsonl");
+        let lines = [
+            r#"{"message":{"role":"user","content":"Check tests"}}"#,
+            r#"{"message":{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+            r#"{"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","is_error":true}]}}"#,
+            r#"{"message":{"role":"assistant","content":"Tests failed"}}"#,
+        ]
+        .join("\n");
+        fs::write(&file, format!("{lines}\n")).unwrap();
+
+        let entries = read_transcript_file(&file, "claude", 10).expect("read valid transcript");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries[0],
+            TranscriptEntry::User {
+                text: "Check tests".into()
+            }
+        );
+        assert_eq!(
+            entries[1],
+            TranscriptEntry::ToolCall {
+                name: "Bash".into(),
+                summary: "cargo test".into(),
+                ok: false,
+                duration_ms: None
+            }
+        );
+        assert_eq!(
+            entries[2],
+            TranscriptEntry::Assistant {
+                text: "Tests failed".into()
+            }
+        );
+
+        // Tail limit trims oldest entries cleanly.
+        let limited = read_transcript_file(&file, "claude", 1).expect("limit transcript");
+        assert_eq!(limited.len(), 1);
+        assert_eq!(
+            limited[0],
+            TranscriptEntry::Assistant {
+                text: "Tests failed".into()
+            }
+        );
+
+        // Reject directories and missing paths.
+        assert!(read_transcript_file(&root, "claude", 10).is_err());
+        assert!(read_transcript_file(&root.join("missing.jsonl"), "claude", 10).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_read_transcript_file_confined_enforces_allowed_roots() {
+        let root = make_temp_dir("confined");
+        let allowed_home = root.join("profile-a");
+        let nested = allowed_home.join("projects");
+        let outside_dir = root.join("profile-b");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let inside_file = nested.join("session.jsonl");
+        let outside_file = outside_dir.join("secret.jsonl");
+        fs::write(
+            &inside_file,
+            "{\"message\":{\"role\":\"user\",\"content\":\"inside ok\"}}\n",
+        )
+        .unwrap();
+        fs::write(
+            &outside_file,
+            "{\"message\":{\"role\":\"user\",\"content\":\"cross-profile secret\"}}\n",
+        )
+        .unwrap();
+
+        let allowed_roots = vec![allowed_home.clone()];
+        let entries = read_transcript_file_confined(&inside_file, &allowed_roots, "claude", 10)
+            .expect("inside file should parse");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0],
+            TranscriptEntry::User {
+                text: "inside ok".into()
+            }
+        );
+
+        // File outside allowed_roots MUST be rejected.
+        assert!(
+            read_transcript_file_confined(&outside_file, &allowed_roots, "claude", 10).is_err()
+        );
+        // Empty allowed_roots MUST be rejected.
+        assert!(read_transcript_file_confined(&inside_file, &[], "claude", 10).is_err());
+        // Traversal path resolving outside allowed_roots MUST be rejected.
+        let traversal = allowed_home
+            .join("..")
+            .join("profile-b")
+            .join("secret.jsonl");
+        assert!(read_transcript_file_confined(&traversal, &allowed_roots, "claude", 10).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

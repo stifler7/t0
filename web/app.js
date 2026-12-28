@@ -2,12 +2,28 @@
   'use strict';
 
   const TOKEN_KEY = 't0_auth_token';
+  const ALL_PROJECTS = '__all__';
 
   const state = {
     token: null,
     activeTab: 'agents',
     panes: [],
+    profiles: [],
+    profilesLoaded: false,
+    profilesError: null,
+    defaultWorkdir: '',
+    selectedProject: ALL_PROJECTS,
     selectedPaneId: null,
+    initialPanePending: true,
+    chatReqSeq: 0,
+    displayedChatPaneId: null,
+    orch: {
+      runs: [],
+      tasks: [],
+      dispatches: [],
+      messages: [],
+      gates: [],
+    },
     ws: null,
     wsRetryMs: 1000,
     termTimer: null,
@@ -30,6 +46,7 @@
 
     if (paneParam) {
       state.selectedPaneId = paneParam;
+      state.initialPanePending = false;
     }
 
     state.token = localStorage.getItem(TOKEN_KEY);
@@ -45,7 +62,7 @@
     el.textContent = msg;
     el.classList.add('visible');
     clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => el.classList.remove('visible'), 2200);
+    showToast._t = setTimeout(() => el.classList.remove('visible'), 2400);
   }
 
   function escapeHtml(value) {
@@ -78,6 +95,106 @@
       case 'ERR': return 'Error';
       default: return 'Idle';
     }
+  }
+
+  function normalizeCwdKey(rawCwd) {
+    const raw = String(rawCwd || '').trim();
+    if (!raw || raw === '~') return '~';
+    let normalized = raw.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (!normalized) return '/';
+    if (/^[A-Za-z]:$/.test(normalized)) {
+      normalized += '/';
+    }
+    return normalized;
+  }
+
+  function splitCwdSegments(key) {
+    if (!key || key === '~' || key === '/') return [];
+    return key.split('/').filter((seg) => seg && !/^[A-Za-z]:$/.test(seg));
+  }
+
+  function leafLabelForKey(key) {
+    if (!key || key === '~') return '~';
+    if (key === '/') return '/';
+    const segs = splitCwdSegments(key);
+    return segs.length > 0 ? segs[segs.length - 1] : key;
+  }
+
+  function parentLeafLabelForKey(key) {
+    const segs = splitCwdSegments(key);
+    if (segs.length >= 2) {
+      return `${segs[segs.length - 2]}/${segs[segs.length - 1]}`;
+    }
+    return key;
+  }
+
+  function projectKeyForPane(pane) {
+    const rawCwd = String((pane && pane.cwd) || '').trim();
+    if (rawCwd) return normalizeCwdKey(rawCwd);
+    if (pane && typeof pane.project === 'string' && pane.project.trim().length > 0) {
+      return pane.project.trim();
+    }
+    return '~';
+  }
+
+  function groupPanesByProject(panes) {
+    const map = new Map();
+    for (const pane of panes) {
+      const key = projectKeyForPane(pane);
+      if (!map.has(key)) {
+        map.set(key, {
+          key,
+          leaf: leafLabelForKey(key),
+          label: leafLabelForKey(key),
+          cwd: String((pane && pane.cwd) || '').trim() || key,
+          panes: [],
+        });
+      }
+      const entry = map.get(key);
+      if ((!entry.cwd || entry.cwd === '~') && pane && pane.cwd) {
+        entry.cwd = pane.cwd;
+      }
+      entry.panes.push(pane);
+    }
+
+    const groups = Array.from(map.values());
+    const leafCounts = new Map();
+    for (const g of groups) {
+      leafCounts.set(g.leaf, (leafCounts.get(g.leaf) || 0) + 1);
+    }
+
+    const parentCounts = new Map();
+    for (const g of groups) {
+      if ((leafCounts.get(g.leaf) || 0) > 1) {
+        const pl = parentLeafLabelForKey(g.key);
+        g.label = pl;
+        parentCounts.set(pl, (parentCounts.get(pl) || 0) + 1);
+      }
+    }
+    for (const g of groups) {
+      if ((leafCounts.get(g.leaf) || 0) > 1 && (parentCounts.get(g.label) || 0) > 1) {
+        g.label = g.key;
+      }
+    }
+
+    return groups;
+  }
+
+  function discoveredRepoDirs() {
+    const seen = new Map();
+    const addDir = (raw) => {
+      const trimmed = String(raw || '').trim();
+      if (!trimmed || trimmed === '~') return;
+      const key = normalizeCwdKey(trimmed);
+      if (!seen.has(key)) {
+        seen.set(key, trimmed);
+      }
+    };
+    addDir(state.defaultWorkdir);
+    for (const pane of state.panes) {
+      addDir(pane && pane.cwd);
+    }
+    return Array.from(seen.values());
   }
 
   async function apiFetch(path, options = {}) {
@@ -146,10 +263,14 @@
           const msg = JSON.parse(ev.data);
           if ((msg.type === 'snapshot' || msg.type === 'panes') && Array.isArray(msg.panes)) {
             applyPanes(msg.panes);
+          } else if (msg.type === 'orch') {
+            refreshOrch();
           } else if (msg.type === 'hook') {
             refreshPanes();
             if (state.activeTab === 'chat' && state.selectedPaneId) {
               refreshChat();
+            } else if (state.activeTab === 'orch') {
+              refreshOrch();
             }
           }
         } catch (_) {}
@@ -189,31 +310,51 @@
     if (tab === 'agents') {
       refreshPanes();
     } else if (tab === 'chat') {
+      syncPaneSelectors();
       refreshChat();
+    } else if (tab === 'orch') {
+      loadProfiles();
+      refreshOrch();
     } else if (tab === 'term') {
       refreshTerm();
       state.termTimer = setInterval(refreshTerm, 2000);
     } else if (tab === 'usage') {
       refreshUsage();
-    } else if (tab === 'bots') {
-      refreshBots();
     }
+  }
+
+  function updateApprovalButtons() {
+    const ready = Boolean(
+      state.selectedPaneId &&
+      state.displayedChatPaneId === String(state.selectedPaneId)
+    );
+    const approveBtn = $('btn-approve');
+    const denyBtn = $('btn-deny');
+    if (approveBtn) approveBtn.disabled = !ready;
+    if (denyBtn) denyBtn.disabled = !ready;
   }
 
   function applyPanes(panes) {
     state.panes = Array.isArray(panes) ? panes : [];
-    if (!state.selectedPaneId && state.panes.length > 0) {
-      state.selectedPaneId = String(state.panes[0].pane_id);
-    } else if (
+    if (
       state.selectedPaneId &&
-      state.panes.length > 0 &&
       !state.panes.some((p) => String(p.pane_id) === String(state.selectedPaneId))
     ) {
+      state.selectedPaneId = null;
+      state.displayedChatPaneId = null;
+      state.initialPanePending = false;
+      if (state.activeTab === 'chat') {
+        $('chat-stream').innerHTML = '<div class="empty-state">Selected pane is no longer available. Select a pane.</div>';
+      }
+    } else if (!state.selectedPaneId && state.initialPanePending && state.panes.length > 0) {
       state.selectedPaneId = String(state.panes[0].pane_id);
+      state.initialPanePending = false;
     }
 
     renderAgents();
     syncPaneSelectors();
+    syncOrchRepoList();
+    updateApprovalButtons();
   }
 
   async function refreshPanes() {
@@ -228,136 +369,274 @@
     }
   }
 
+  async function loadProfiles(force = false) {
+    if (!state.token) return;
+    if (state.profilesLoaded && !force) return;
+    try {
+      const data = await apiFetch('/api/profiles');
+      state.profiles = (data && Array.isArray(data.profiles)) ? data.profiles : [];
+      if (data && typeof data.default_workdir === 'string') {
+        state.defaultWorkdir = data.default_workdir;
+      }
+      state.profilesLoaded = true;
+      state.profilesError = null;
+      renderSpawnProfileChips();
+      if (state.activeTab === 'orch') {
+        renderOrch();
+      }
+    } catch (err) {
+      state.profilesError = (err && err.message) ? err.message : 'Unable to load profiles.';
+      renderSpawnProfileChips();
+      if (state.activeTab === 'orch') {
+        renderOrch();
+      }
+    }
+  }
+
+  function renderPaneRow(pane) {
+    const id = String(pane.pane_id);
+    const code = normalizeStatus(pane);
+    const title = pane.title || pane.profile || `pane ${id}`;
+    const cwd = pane.cwd || '~';
+    const profileTag = pane.profile || pane.provider || '';
+    const reason = pane.reason ? String(pane.reason) : '';
+    const classes = ['agent-row'];
+    if (code === 'APPR') classes.push('needs-approval');
+    if (id === String(state.selectedPaneId)) classes.push('selected');
+    return `
+      <div class="${classes.join(' ')}" data-pane-id="${escapeHtml(id)}">
+        <div class="agent-top">
+          <span class="agent-name">${escapeHtml(title)}</span>
+          <span class="agent-pane-id mono">#${escapeHtml(id)}</span>
+        </div>
+        <div class="agent-meta">
+          <span class="agent-tags">
+            <span class="status-label status-${escapeHtml(code)}">
+              <span class="status-dot"></span>${escapeHtml(statusText(code))}
+            </span>
+            ${profileTag ? `<span class="agent-profile-tag mono">${escapeHtml(profileTag)}</span>` : ''}
+          </span>
+          <span class="agent-cwd mono" title="${escapeHtml(cwd)}">${escapeHtml(cwd)}</span>
+        </div>
+        ${reason ? `<div class="agent-reason">${escapeHtml(reason)}</div>` : ''}
+        <div class="agent-actions">
+          <button class="btn btn-sm" type="button" data-action="chat" data-pane-id="${escapeHtml(id)}">Chat</button>
+          <button class="btn btn-sm" type="button" data-action="term" data-pane-id="${escapeHtml(id)}">Terminal</button>
+          ${code === 'APPR' ? `<button class="btn btn-primary btn-sm" type="button" data-action="quick-approve" data-pane-id="${escapeHtml(id)}">Approve</button>` : ''}
+        </div>
+      </div>
+    `;
+  }
+
   function renderAgents() {
     const list = $('agents-list');
+    const filtersEl = $('agents-project-filters');
+    const projectBar = $('agents-project-bar');
+    const projectCwdEl = $('agents-project-cwd');
+    const launchProjectBtn = $('btn-launch-project');
+
     const n = state.panes.length;
     $('agents-count').textContent = `${n} ${n === 1 ? 'pane' : 'panes'}`;
 
+    const groups = groupPanesByProject(state.panes);
+    if (
+      state.selectedProject !== ALL_PROJECTS &&
+      !groups.some((g) => g.key === state.selectedProject)
+    ) {
+      state.selectedProject = ALL_PROJECTS;
+    }
+
     if (n === 0) {
+      filtersEl.innerHTML = '';
+      projectBar.hidden = true;
       list.innerHTML = '<div class="empty-state">No panes. Start an agent to open one.</div>';
       return;
     }
 
-    list.innerHTML = state.panes
-      .map((pane) => {
-        const id = String(pane.pane_id);
-        const code = normalizeStatus(pane);
-        const title = pane.title || pane.profile || `pane ${id}`;
-        const cwd = pane.cwd || '~';
-        const classes = ['agent-row'];
-        if (code === 'APPR') classes.push('needs-approval');
-        if (id === String(state.selectedPaneId)) classes.push('selected');
-        return `
-          <div class="${classes.join(' ')}" data-pane-id="${escapeHtml(id)}">
-            <div class="agent-top">
-              <span class="agent-name">${escapeHtml(title)}</span>
-              <span class="agent-pane-id mono">#${escapeHtml(id)}</span>
+    const pillsHtml = [
+      `<button class="filter-pill${state.selectedProject === ALL_PROJECTS ? ' active' : ''}" type="button" data-project="${ALL_PROJECTS}">All <span class="filter-pill-count">${n}</span></button>`,
+      ...groups.map((g) => {
+        const active = state.selectedProject === g.key ? ' active' : '';
+        return `<button class="filter-pill${active}" type="button" data-project="${escapeHtml(g.key)}" title="${escapeHtml(g.cwd || g.key)}">${escapeHtml(g.label)} <span class="filter-pill-count">${g.panes.length}</span></button>`;
+      }),
+    ].join('');
+    filtersEl.innerHTML = pillsHtml;
+
+    if (state.selectedProject === ALL_PROJECTS) {
+      projectBar.hidden = true;
+      list.innerHTML = groups
+        .map((g) => `
+          <div class="project-group-header">
+            <div class="project-group-title" title="${escapeHtml(g.cwd || g.key)}">
+              <span>${escapeHtml(g.label)}</span>
+              <span class="count-label mono">(${g.panes.length})</span>
             </div>
-            <div class="agent-meta">
-              <span class="status-label status-${code}">
-                <span class="status-dot"></span>${escapeHtml(statusText(code))}
-              </span>
-              <span class="agent-cwd mono" title="${escapeHtml(cwd)}">${escapeHtml(cwd)}</span>
-            </div>
-            <div class="agent-actions">
-              <button class="btn" type="button" data-action="chat" data-pane-id="${escapeHtml(id)}">Chat</button>
-              <button class="btn" type="button" data-action="term" data-pane-id="${escapeHtml(id)}">Terminal</button>
-              ${code === 'APPR' ? `<button class="btn btn-primary" type="button" data-action="quick-approve" data-pane-id="${escapeHtml(id)}">Approve</button>` : ''}
-            </div>
+            <button class="btn btn-sm" type="button" data-action="launch-project" data-cwd="${escapeHtml(g.cwd || '')}">+ Launch</button>
           </div>
-        `;
-      })
-      .join('');
+          ${g.panes.map(renderPaneRow).join('')}
+        `)
+        .join('');
+    } else {
+      const selectedGroup = groups.find((g) => g.key === state.selectedProject);
+      if (!selectedGroup) {
+        projectBar.hidden = true;
+        list.innerHTML = '';
+        return;
+      }
+      projectBar.hidden = false;
+      projectCwdEl.textContent = selectedGroup.cwd || '~';
+      launchProjectBtn.textContent = `+ Launch in ${selectedGroup.label}`;
+      launchProjectBtn.dataset.cwd = selectedGroup.cwd || '';
+      list.innerHTML = selectedGroup.panes.map(renderPaneRow).join('');
+    }
   }
 
   function syncPaneSelectors() {
-    const options = state.panes.length
-      ? state.panes
-          .map((p) => {
-            const id = String(p.pane_id);
-            const label = `#${id} · ${p.title || p.profile || 'pane'} · ${statusText(normalizeStatus(p))}`;
-            const sel = id === String(state.selectedPaneId) ? ' selected' : '';
-            return `<option value="${escapeHtml(id)}"${sel}>${escapeHtml(label)}</option>`;
+    const groups = groupPanesByProject(state.panes);
+    const placeholder = !state.selectedPaneId && state.panes.length > 0
+      ? '<option value="" selected>Select a pane…</option>'
+      : '';
+    const optionsHtml = state.panes.length
+      ? placeholder + groups
+          .map((g) => {
+            const items = g.panes
+              .map((p) => {
+                const id = String(p.pane_id);
+                const label = `#${id} · ${p.title || p.profile || 'pane'} · ${statusText(normalizeStatus(p))}`;
+                const sel = id === String(state.selectedPaneId) ? ' selected' : '';
+                return `<option value="${escapeHtml(id)}"${sel}>${escapeHtml(label)}</option>`;
+              })
+              .join('');
+            return `<optgroup label="${escapeHtml(g.label)}">${items}</optgroup>`;
           })
           .join('')
       : '<option value="">No panes</option>';
 
-    $('chat-pane-select').innerHTML = options;
-    $('term-pane-select').innerHTML = options;
+    $('chat-pane-select').innerHTML = optionsHtml;
+    $('term-pane-select').innerHTML = optionsHtml;
+    updateChatSubtitle();
+    updateApprovalButtons();
+  }
+
+  function updateChatSubtitle() {
+    const sub = $('chat-pane-subtitle');
+    if (!state.selectedPaneId || state.panes.length === 0) {
+      sub.hidden = true;
+      sub.textContent = '';
+      return;
+    }
+    const pane = state.panes.find((p) => String(p.pane_id) === String(state.selectedPaneId));
+    if (!pane) {
+      sub.hidden = true;
+      sub.textContent = '';
+      return;
+    }
+    const groups = groupPanesByProject(state.panes);
+    const paneKey = projectKeyForPane(pane);
+    const group = groups.find((g) => g.key === paneKey);
+    const project = group ? group.label : leafLabelForKey(paneKey);
+    const profile = pane.profile || pane.provider || pane.title || `pane ${pane.pane_id}`;
+    const code = normalizeStatus(pane);
+    sub.hidden = false;
+    sub.textContent = `${project} · ${profile} · #${pane.pane_id} · ${statusText(code)}`;
   }
 
   async function refreshChat() {
     const stream = $('chat-stream');
-    if (!state.token || !state.selectedPaneId) {
+    const targetPaneId = state.selectedPaneId ? String(state.selectedPaneId) : null;
+    if (!targetPaneId || state.displayedChatPaneId !== targetPaneId) {
+      state.displayedChatPaneId = null;
+    }
+    updateChatSubtitle();
+    updateApprovalButtons();
+
+    const seq = ++state.chatReqSeq;
+    if (!state.token || !targetPaneId) {
       stream.innerHTML = '<div class="empty-state">Select a pane.</div>';
       return;
     }
 
     try {
-      const data = await apiFetch(`/api/chat/${encodeURIComponent(state.selectedPaneId)}`);
+      const data = await apiFetch(`/api/chat/${encodeURIComponent(targetPaneId)}`);
+      if (seq !== state.chatReqSeq || String(state.selectedPaneId || '') !== targetPaneId) {
+        return;
+      }
       const messages = Array.isArray(data) ? data : (data.messages || []);
       if (messages.length === 0) {
         const note = (data && data.note) || 'No transcript available.';
         stream.innerHTML = `<div class="empty-state">${escapeHtml(note)}</div>`;
-        return;
-      }
-
-      stream.innerHTML = messages
-        .map((m) => {
-          const kind = String(m.kind || m.role || 'assistant').toLowerCase();
-          if (kind === 'tool_call') {
-            const ok = m.ok !== false;
-            const summary = m.summary ? ` ${m.summary}` : '';
-            return `
-              <div class="chat-msg">
-                <div class="tool-row mono">
-                  <span>${escapeHtml(m.name || 'tool')}${escapeHtml(summary)}</span>
-                  <span class="${ok ? 'tool-ok' : 'tool-err'}">${ok ? 'ok' : 'err'}</span>
+      } else {
+        stream.innerHTML = messages
+          .map((m) => {
+            const kind = String(m.kind || m.role || 'assistant').toLowerCase();
+            if (kind === 'tool_call') {
+              const ok = m.ok !== false;
+              const summary = m.summary ? ` ${m.summary}` : '';
+              return `
+                <div class="chat-msg">
+                  <div class="tool-row mono">
+                    <span>${escapeHtml(m.name || 'tool')}${escapeHtml(summary)}</span>
+                    <span class="${ok ? 'tool-ok' : 'tool-err'}">${ok ? 'ok' : 'err'}</span>
+                  </div>
                 </div>
-              </div>
-            `;
-          }
-          if (kind === 'question') {
-            const opts = Array.isArray(m.options) && m.options.length
-              ? ` (${m.options.join(', ')})`
-              : '';
+              `;
+            }
+            if (kind === 'question') {
+              const opts = Array.isArray(m.options) && m.options.length
+                ? ` (${m.options.join(', ')})`
+                : '';
+              return `
+                <div class="chat-msg">
+                  <div class="chat-role">Question</div>
+                  <div class="chat-body">${escapeHtml((m.text || m.content || '') + opts)}</div>
+                </div>
+              `;
+            }
+            const roleLabel = kind === 'user' ? 'You' : 'Assistant';
             return `
               <div class="chat-msg">
-                <div class="chat-role">Question</div>
-                <div class="chat-body">${escapeHtml((m.text || m.content || '') + opts)}</div>
+                <div class="chat-role role-${escapeHtml(kind)}">${roleLabel}</div>
+                <div class="chat-body">${escapeHtml(m.text || m.content || '')}</div>
               </div>
             `;
-          }
-          const roleLabel = kind === 'user' ? 'You' : 'Assistant';
-          return `
-            <div class="chat-msg">
-              <div class="chat-role role-${escapeHtml(kind)}">${roleLabel}</div>
-              <div class="chat-body">${escapeHtml(m.text || m.content || '')}</div>
-            </div>
-          `;
-        })
-        .join('');
+          })
+          .join('');
+      }
+      state.displayedChatPaneId = targetPaneId;
+      updateApprovalButtons();
     } catch (err) {
+      if (seq !== state.chatReqSeq) return;
+      state.displayedChatPaneId = null;
+      updateApprovalButtons();
       if (err.message !== 'Unauthorized') {
         stream.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
       }
     }
   }
 
-  async function approveCurrent(allow) {
-    if (!state.selectedPaneId) return;
+  async function approvePane(paneId, allow) {
+    if (!paneId) return;
     const action = allow ? 'approve' : 'deny';
     try {
-      await apiFetch(`/api/panes/${encodeURIComponent(state.selectedPaneId)}/${action}`, {
+      await apiFetch(`/api/panes/${encodeURIComponent(paneId)}/${action}`, {
         method: 'POST',
         body: JSON.stringify({}),
       });
       showToast(allow ? 'Approval sent' : 'Denial sent');
       refreshPanes();
-      refreshChat();
+      if (state.activeTab === 'chat' && String(state.selectedPaneId || '') === String(paneId)) {
+        refreshChat();
+      }
     } catch (err) {
       showToast(`Error: ${err.message}`);
     }
+  }
+
+  async function approveCurrent(allow) {
+    if (!state.selectedPaneId || state.displayedChatPaneId !== String(state.selectedPaneId)) {
+      return;
+    }
+    return approvePane(state.selectedPaneId, allow);
   }
 
   async function sendChatReply() {
@@ -375,6 +654,384 @@
       setTimeout(refreshChat, 400);
     } catch (err) {
       showToast(`Send failed: ${err.message}`);
+    }
+  }
+
+  function badgeClassForStatus(status) {
+    const s = String(status || '').toLowerCase();
+    if (s === 'done' || s === 'running' || s === 'active' || s === 'reply' || s === 'resolved') {
+      return 'badge-mint';
+    }
+    if (s === 'failed' || s === 'error' || s === 'err' || s === 'expired') {
+      return 'badge-coral';
+    }
+    return 'badge-muted';
+  }
+
+  function syncOrchRepoList() {
+    const datalist = $('orch-repo-list');
+    if (!datalist) return;
+    datalist.innerHTML = discoveredRepoDirs()
+      .map((dir) => `<option value="${escapeHtml(dir)}"></option>`)
+      .join('');
+  }
+
+  function renderOrchProfileControl(taskId) {
+    if (state.profiles.length > 0) {
+      const options = state.profiles
+        .map((p) => `<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)}</option>`)
+        .join('');
+      return `
+        <select class="select select-compact mono" aria-label="Select profile for task ${escapeHtml(taskId)}" data-orch-profile-for="${escapeHtml(taskId)}">
+          ${options}
+        </select>
+      `;
+    }
+    if (state.profilesLoaded) {
+      return '';
+    }
+    return `
+      <input
+        class="input input-sm mono"
+        type="text"
+        placeholder="Profile name"
+        aria-label="Profile name for task ${escapeHtml(taskId)}"
+        data-orch-profile-for="${escapeHtml(taskId)}"
+        autocomplete="off"
+      >
+    `;
+  }
+
+  async function refreshOrch() {
+    if (!state.token) return;
+    try {
+      const data = await apiFetch('/api/orch');
+      state.orch = {
+        runs: Array.isArray(data && data.runs) ? data.runs : [],
+        tasks: Array.isArray(data && data.tasks) ? data.tasks : [],
+        dispatches: Array.isArray(data && data.dispatches) ? data.dispatches : [],
+        messages: Array.isArray(data && data.messages) ? data.messages : [],
+        gates: Array.isArray(data && data.gates) ? data.gates : [],
+      };
+      renderOrch();
+    } catch (err) {
+      state.orch = { runs: [], tasks: [], dispatches: [], messages: [], gates: [] };
+      $('orch-count').textContent = 'Unavailable';
+      $('orch-empty').hidden = true;
+      $('orch-content').hidden = false;
+      $('orch-runs').innerHTML = `
+        <div class="card orch-error-card">
+          <div class="orch-error-text">${escapeHtml(err && err.message ? err.message : 'Unable to load orchestrator state.')}</div>
+          <button class="btn btn-sm" type="button" data-action="orch-retry">Retry</button>
+        </div>
+      `;
+      $('orch-messages').innerHTML = '<div class="empty-state">Unavailable while orchestrator data failed to load.</div>';
+      $('orch-gates').innerHTML = '<div class="empty-state">Unavailable while orchestrator data failed to load.</div>';
+    }
+  }
+
+  function findDispatchForTask(task, dispatches) {
+    if (task.owner_dispatch_id) {
+      const exact = dispatches.find((d) => String(d.id) === String(task.owner_dispatch_id));
+      if (exact) return exact;
+    }
+    const matching = dispatches.filter((d) => String(d.task_id) === String(task.id));
+    return matching.length > 0 ? matching[matching.length - 1] : null;
+  }
+
+  function renderTaskRow(task, dispatches) {
+    const dispatch = findDispatchForTask(task, dispatches);
+    const taskStatus = String(task.status || 'pending');
+    const isReady = taskStatus.toLowerCase() === 'ready';
+    const dispatchStatus = dispatch ? String(dispatch.status || '').toLowerCase() : '';
+    const hasLiveDispatch = Boolean(
+      dispatch && (dispatchStatus === 'running' || dispatchStatus === 'active' || dispatchStatus === 'working')
+    );
+    const depsList = Array.isArray(task.deps) ? task.deps : [];
+    const paneId = dispatch && dispatch.pane_id ? String(dispatch.pane_id) : '';
+    const noConfiguredProfiles = state.profilesLoaded && state.profiles.length === 0;
+    const repos = discoveredRepoDirs();
+    const defaultRepo = repos[0] || '';
+
+    return `
+      <div class="orch-task-row">
+        <div class="orch-task-head">
+          <span class="orch-task-name">${escapeHtml(task.name || task.id)} <span class="count-label mono">(${escapeHtml(task.id)})</span></span>
+          <span class="orch-badge ${badgeClassForStatus(taskStatus)}">${escapeHtml(taskStatus)}</span>
+        </div>
+        ${task.spec ? `<div class="orch-task-spec">${escapeHtml(task.spec)}</div>` : ''}
+        ${task.summary ? `<div class="orch-task-spec">${escapeHtml(task.summary)}</div>` : ''}
+        ${depsList.length > 0 ? `<div class="orch-dispatch-meta mono">deps: ${escapeHtml(depsList.join(', '))}</div>` : ''}
+        ${dispatch ? `
+          <div class="orch-dispatch-meta mono">
+            <span>${escapeHtml(dispatch.profile || 'agent')}</span>
+            ${paneId ? `<span>#${escapeHtml(paneId)}</span>` : ''}
+            ${dispatch.branch ? `<span>${escapeHtml(dispatch.branch)}</span>` : ''}
+            ${dispatch.status ? `<span>${escapeHtml(dispatch.status)}</span>` : ''}
+          </div>
+        ` : ''}
+        <div class="agent-actions">
+          ${paneId ? `
+            <button class="btn btn-sm" type="button" data-action="orch-chat" data-pane-id="${escapeHtml(paneId)}">Chat</button>
+            <button class="btn btn-sm" type="button" data-action="orch-term" data-pane-id="${escapeHtml(paneId)}">Terminal</button>
+          ` : ''}
+          ${isReady && !hasLiveDispatch ? (noConfiguredProfiles ? `
+            <div class="orch-spawn-bar">
+              <span class="orch-dispatch-meta">No profiles configured. Run t0 init.</span>
+              <button class="btn btn-primary btn-sm" type="button" disabled>Spawn</button>
+            </div>
+          ` : `
+            <div class="orch-spawn-bar">
+              ${renderOrchProfileControl(task.id)}
+              <input
+                class="input input-sm mono orch-repo-input"
+                type="text"
+                list="orch-repo-list"
+                value="${escapeHtml(defaultRepo)}"
+                placeholder="Repository directory"
+                aria-label="Repository directory for task ${escapeHtml(task.id)}"
+                data-orch-repo-for="${escapeHtml(task.id)}"
+                autocomplete="off"
+              >
+              <label class="orch-checkbox">
+                <input type="checkbox" checked data-orch-worktree-for="${escapeHtml(task.id)}">
+                <span>Use worktree</span>
+              </label>
+              <button class="btn btn-primary btn-sm" type="button" data-action="orch-spawn" data-task-id="${escapeHtml(task.id)}">Spawn</button>
+            </div>
+          `) : ''}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderOrch() {
+    const { runs, tasks, dispatches, messages, gates } = state.orch;
+    const totalEmpty = runs.length === 0 && tasks.length === 0 && messages.length === 0 && gates.length === 0;
+
+    syncOrchRepoList();
+    $('orch-count').textContent = `${runs.length} ${runs.length === 1 ? 'run' : 'runs'} · ${tasks.length} ${tasks.length === 1 ? 'task' : 'tasks'}`;
+    $('orch-empty').hidden = !totalEmpty;
+    $('orch-content').hidden = totalEmpty;
+
+    if (totalEmpty) return;
+
+    const runsEl = $('orch-runs');
+    if (runs.length === 0 && tasks.length === 0) {
+      runsEl.innerHTML = '<div class="empty-state">No runs recorded yet.</div>';
+    } else {
+      const runIds = new Set(runs.map((r) => String(r.id)));
+      const orphanTasks = tasks.filter((t) => !runIds.has(String(t.run_id)));
+      const runCards = runs.map((run) => {
+        const runTasks = tasks.filter((t) => String(t.run_id) === String(run.id));
+        const runStatus = String(run.status || 'active');
+        return `
+          <div class="card orch-run-card">
+            <div class="orch-run-head">
+              <div class="orch-run-title-row">
+                <span class="orch-run-name">${escapeHtml(run.name || run.id)}</span>
+                <span class="orch-badge ${badgeClassForStatus(runStatus)}">${escapeHtml(runStatus)}</span>
+              </div>
+              <div class="orch-run-obj">${escapeHtml(run.objective || '')}</div>
+              <div class="count-label mono">run: ${escapeHtml(run.id)}</div>
+            </div>
+            <div class="orch-task-list">
+              ${runTasks.length > 0
+                ? runTasks.map((t) => renderTaskRow(t, dispatches)).join('')
+                : '<div class="empty-state">No tasks in this run yet.</div>'}
+            </div>
+          </div>
+        `;
+      });
+
+      if (orphanTasks.length > 0) {
+        runCards.push(`
+          <div class="card orch-run-card">
+            <div class="orch-run-head">
+              <div class="orch-run-title-row">
+                <span class="orch-run-name">Tasks</span>
+                <span class="orch-badge badge-muted">${orphanTasks.length}</span>
+              </div>
+            </div>
+            <div class="orch-task-list">
+              ${orphanTasks.map((t) => renderTaskRow(t, dispatches)).join('')}
+            </div>
+          </div>
+        `);
+      }
+
+      runsEl.innerHTML = runCards.join('');
+    }
+
+    const msgsEl = $('orch-messages');
+    if (messages.length === 0) {
+      msgsEl.innerHTML = '<div class="empty-state">No A2A messages yet.</div>';
+    } else {
+      const ordered = [...messages].sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
+      msgsEl.innerHTML = ordered
+        .map((m) => {
+          const kind = String(m.kind || 'ask').toLowerCase();
+          const msgId = String(m.id ?? '');
+          const taskId = m.task_id ? String(m.task_id) : '';
+          const runId = String(m.run_id || '');
+          const opts = Array.isArray(m.options) ? m.options : [];
+          const canReply = kind === 'ask' && !m.consumed;
+
+          return `
+            <div class="card orch-msg-card">
+              <div class="orch-msg-head">
+                <span class="orch-msg-meta">
+                  <span class="orch-badge ${badgeClassForStatus(kind)}">${escapeHtml(kind)}</span>
+                  <span class="mono">#${escapeHtml(msgId)}</span>
+                  ${taskId ? `<span class="mono">${escapeHtml(taskId)}</span>` : ''}
+                  ${m.reply_to != null ? `<span class="mono">↳ #${escapeHtml(m.reply_to)}</span>` : ''}
+                </span>
+                ${m.created_at ? `<span class="mono">${escapeHtml(m.created_at)}</span>` : ''}
+              </div>
+              <div class="orch-msg-body">${escapeHtml(m.body || '')}</div>
+              ${canReply && opts.length > 0 ? `
+                <div class="chip-row">
+                  ${opts.map((opt) => `
+                    <button
+                      class="chip"
+                      type="button"
+                      data-action="orch-reply-option"
+                      data-run-id="${escapeHtml(runId)}"
+                      data-task-id="${escapeHtml(taskId)}"
+                      data-msg-id="${escapeHtml(msgId)}"
+                      data-option="${escapeHtml(opt)}"
+                    >${escapeHtml(opt)}</button>
+                  `).join('')}
+                </div>
+              ` : ''}
+              ${canReply ? `
+                <div class="orch-reply-row">
+                  <input
+                    class="input input-sm"
+                    type="text"
+                    placeholder="Reply to #${escapeHtml(msgId)}"
+                    data-orch-reply-input="${escapeHtml(msgId)}"
+                    data-run-id="${escapeHtml(runId)}"
+                    data-task-id="${escapeHtml(taskId)}"
+                    autocomplete="off"
+                  >
+                  <button
+                    class="btn btn-primary btn-sm"
+                    type="button"
+                    data-action="orch-reply-send"
+                    data-run-id="${escapeHtml(runId)}"
+                    data-task-id="${escapeHtml(taskId)}"
+                    data-msg-id="${escapeHtml(msgId)}"
+                  >Reply</button>
+                </div>
+              ` : ''}
+            </div>
+          `;
+        })
+        .join('');
+    }
+
+    const gatesEl = $('orch-gates');
+    if (gates.length === 0) {
+      gatesEl.innerHTML = '<div class="empty-state">No decision gates.</div>';
+    } else {
+      gatesEl.innerHTML = gates
+        .map((g) => {
+          const gateId = String(g.id || '');
+          const resolved = Boolean(g.resolution);
+          const opts = Array.isArray(g.options) ? g.options : [];
+          return `
+            <div class="card orch-gate-card">
+              <div class="orch-msg-head">
+                <span class="orch-msg-meta">
+                  <span class="orch-badge ${resolved ? 'badge-mint' : 'badge-muted'}">${resolved ? 'resolved' : 'open'}</span>
+                  <span class="mono">${escapeHtml(gateId)}</span>
+                  ${g.task_id ? `<span class="mono">${escapeHtml(g.task_id)}</span>` : ''}
+                </span>
+                ${g.resolved_at ? `<span class="mono">${escapeHtml(g.resolved_at)}</span>` : ''}
+              </div>
+              <div class="orch-msg-body">${escapeHtml(g.question || '')}</div>
+              ${resolved ? `
+                <div class="orch-dispatch-meta mono">Resolution: ${escapeHtml(g.resolution)}</div>
+              ` : `
+                <div class="chip-row">
+                  ${opts.map((opt) => `
+                    <button
+                      class="btn btn-sm"
+                      type="button"
+                      data-action="orch-gate-resolve"
+                      data-gate-id="${escapeHtml(gateId)}"
+                      data-option="${escapeHtml(opt)}"
+                    >${escapeHtml(opt)}</button>
+                  `).join('')}
+                </div>
+              `}
+            </div>
+          `;
+        })
+        .join('');
+    }
+  }
+
+  async function sendOrchReply(runId, taskId, replyToId, body) {
+    const trimmed = String(body || '').trim();
+    if (!trimmed) return;
+    try {
+      await apiFetch('/api/orch/reply', {
+        method: 'POST',
+        body: JSON.stringify({
+          run_id: runId,
+          task_id: taskId || null,
+          reply_to: Number(replyToId),
+          body: trimmed,
+        }),
+      });
+      showToast(`Replied to #${replyToId}`);
+      refreshOrch();
+    } catch (err) {
+      showToast(`Reply failed: ${err.message}`);
+    }
+  }
+
+  async function resolveOrchGate(gateId, resolution) {
+    try {
+      await apiFetch(`/api/orch/gates/${encodeURIComponent(gateId)}/resolve`, {
+        method: 'POST',
+        body: JSON.stringify({ resolution }),
+      });
+      showToast(`Gate ${gateId} resolved`);
+      refreshOrch();
+    } catch (err) {
+      showToast(`Gate error: ${err.message}`);
+    }
+  }
+
+  async function spawnOrchTask(taskId, profile, repo, worktree) {
+    const cleanProfile = String(profile || '').trim();
+    const cleanRepo = String(repo || '').trim();
+    if (!cleanProfile) {
+      showToast('Select or enter a profile');
+      return;
+    }
+    if (!cleanRepo) {
+      showToast('Enter a repository directory');
+      return;
+    }
+    try {
+      await apiFetch('/api/orch/spawn', {
+        method: 'POST',
+        body: JSON.stringify({
+          task_id: taskId,
+          profile: cleanProfile,
+          repo: cleanRepo,
+          worktree: Boolean(worktree),
+        }),
+      });
+      showToast(`Spawned ${taskId} on ${cleanProfile}`);
+      refreshOrch();
+      refreshPanes();
+    } catch (err) {
+      showToast(`Spawn failed: ${err.message}`);
     }
   }
 
@@ -447,11 +1104,16 @@
             const value = raw == null ? NaN : Number(raw);
             const known = Number.isFinite(value);
             const pct = known ? Math.max(0, Math.min(100, value)) : 0;
-            const level = !known ? 'unknown' : (p.guardrail || (pct >= 95 ? 'pause' : pct >= 80 ? 'warn' : 'ok'));
+            const rawGuardrail = p.guardrail == null ? '' : String(p.guardrail).trim().toLowerCase();
+            const level = !known
+              ? 'unknown'
+              : (rawGuardrail === 'ok' || rawGuardrail === 'warn' || rawGuardrail === 'pause'
+                  ? rawGuardrail
+                  : (pct >= 95 ? 'pause' : pct >= 80 ? 'warn' : 'ok'));
             const win = p.window_name ?? p.window ?? '';
             const staleTag = p.stale ? ' · stale' : '';
             const statLabel = known
-              ? `${pct.toFixed(0)}%${win ? ` · ${win}` : ''}${level === 'pause' ? ' · pause' : level === 'warn' ? ' · warn' : ''}${staleTag}`
+              ? `${pct.toFixed(0)}%${win ? ` · ${win}` : ''}${level === 'pause' ? ' · pause (>=95%)' : level === 'warn' ? ' · warn (>=80%)' : ''}${staleTag}`
               : 'Unavailable';
             return `
               <div class="quota-item">
@@ -487,57 +1149,64 @@
     }
   }
 
-  async function refreshBots() {
-    const botsList = $('bots-list');
-    if (!state.token) return;
+  function renderSpawnProfileChips() {
+    const wrap = $('spawn-profiles-wrap');
+    const chipsEl = $('spawn-profile-chips');
+    const noteEl = $('spawn-profiles-note');
+    const submitBtn = $('btn-spawn-submit');
 
-    try {
-      const data = await apiFetch('/api/bots');
-      const bots = Array.isArray(data) ? data : (data.bots || []);
-
-      if (bots.length === 0) {
-        botsList.innerHTML = '<div class="empty-state">No bots configured in ~/.t0/bots/.</div>';
-      } else {
-        botsList.innerHTML = bots
-          .map((b) => {
-            const name = b.name || (b.config && b.config.name) || 'bot';
-            const profile = b.profile || (b.config && b.config.profile) || '';
-            const sched = b.schedule || (b.config && b.config.schedule) || 'manual';
-            const enabled = b.enabled !== false && (!b.config || b.config.enabled !== false);
-            return `
-              <div class="card bot-row">
-                <div class="bot-info">
-                  <span class="bot-name">${escapeHtml(name)}</span>
-                  <span class="bot-sub mono">${escapeHtml(profile)} · ${escapeHtml(sched)} · ${enabled ? 'enabled' : 'paused'}</span>
-                </div>
-                <button class="btn" type="button" data-bot-run="${escapeHtml(name)}">Run</button>
-              </div>
-            `;
-          })
-          .join('');
+    if (state.profilesLoaded && state.profiles.length === 0) {
+      wrap.hidden = true;
+      chipsEl.innerHTML = '';
+      if (noteEl) {
+        noteEl.textContent = 'No profiles configured. Run t0 init.';
+        noteEl.hidden = false;
       }
-    } catch (err) {
-      if (err.message !== 'Unauthorized') {
-        botsList.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
-      }
+      if (submitBtn) submitBtn.disabled = true;
+      return;
     }
+
+    if (submitBtn) submitBtn.disabled = false;
+
+    if (!state.profiles.length) {
+      wrap.hidden = true;
+      chipsEl.innerHTML = '';
+      if (noteEl) {
+        if (state.profilesError) {
+          noteEl.textContent = 'Could not load profiles from daemon. Enter a configured profile name manually.';
+          noteEl.hidden = false;
+        } else {
+          noteEl.hidden = true;
+          noteEl.textContent = '';
+        }
+      }
+      return;
+    }
+
+    if (noteEl) {
+      noteEl.hidden = true;
+      noteEl.textContent = '';
+    }
+    const current = $('spawn-profile').value.trim().toLowerCase();
+    wrap.hidden = false;
+    chipsEl.innerHTML = state.profiles
+      .map((p) => {
+        const active = current === String(p.name || '').toLowerCase() ? ' active' : '';
+        return `<button class="chip${active}" type="button" data-action="pick-profile" data-profile="${escapeHtml(p.name)}">${escapeHtml(p.name)}</button>`;
+      })
+      .join('');
   }
 
-  async function triggerBot(name) {
-    try {
-      await apiFetch(`/api/bots/${encodeURIComponent(name)}/run`, {
-        method: 'POST',
-        body: JSON.stringify({}),
-      });
-      showToast(`Started ${name}`);
-      refreshBots();
-    } catch (err) {
-      showToast(err.message || `Could not run ${name}`);
+  async function openSpawnModal(presetWorkdir) {
+    if (typeof presetWorkdir === 'string' && presetWorkdir.trim().length > 0) {
+      $('spawn-workdir').value = presetWorkdir.trim();
     }
-  }
-
-  function openSpawnModal() {
     $('spawn-modal').classList.add('open');
+    renderSpawnProfileChips();
+    await loadProfiles();
+    if (!$('spawn-workdir').value.trim() && state.defaultWorkdir) {
+      $('spawn-workdir').value = state.defaultWorkdir;
+    }
     $('spawn-profile').focus();
   }
 
@@ -545,8 +1214,17 @@
     $('spawn-modal').classList.remove('open');
   }
 
+  function openGuideModal() {
+    $('guide-modal').classList.add('open');
+  }
+
+  function closeGuideModal() {
+    $('guide-modal').classList.remove('open');
+  }
+
   async function submitSpawn(ev) {
     ev.preventDefault();
+    if (state.profilesLoaded && state.profiles.length === 0) return;
     const profile = $('spawn-profile').value.trim();
     const workdir = $('spawn-workdir').value.trim() || null;
     const prompt = $('spawn-prompt').value.trim() || null;
@@ -562,6 +1240,9 @@
       showToast(`Started ${profile}`);
       if (res && res.pane_id) {
         state.selectedPaneId = String(res.pane_id);
+        state.initialPanePending = false;
+        state.displayedChatPaneId = null;
+        updateApprovalButtons();
       }
       refreshPanes();
     } catch (err) {
@@ -589,6 +1270,7 @@
     closeAuthModal();
     connectWs();
     refreshPanes();
+    loadProfiles();
   }
 
   function bindEvents() {
@@ -596,44 +1278,162 @@
       btn.addEventListener('click', () => switchTab(btn.dataset.tab));
     });
 
-    $('btn-spawn-open').addEventListener('click', openSpawnModal);
+    $('btn-guide-open').addEventListener('click', openGuideModal);
+    $('btn-guide-close').addEventListener('click', closeGuideModal);
+    $('guide-modal').addEventListener('click', (ev) => {
+      if (ev.target === $('guide-modal')) closeGuideModal();
+    });
+
+    $('btn-spawn-open').addEventListener('click', () => openSpawnModal(''));
     $('btn-spawn-cancel').addEventListener('click', closeSpawnModal);
+    $('spawn-modal').addEventListener('click', (ev) => {
+      if (ev.target === $('spawn-modal')) closeSpawnModal();
+    });
+
+    $('spawn-profile-chips').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-action="pick-profile"]');
+      if (!btn) return;
+      $('spawn-profile').value = btn.dataset.profile || '';
+      renderSpawnProfileChips();
+    });
+    $('spawn-profile').addEventListener('input', renderSpawnProfileChips);
+
     $('spawn-form').addEventListener('submit', submitSpawn);
     $('auth-form').addEventListener('submit', submitAuth);
+
+    $('btn-launch-project').addEventListener('click', (ev) => {
+      openSpawnModal(ev.currentTarget.dataset.cwd || '');
+    });
+
+    $('agents-project-filters').addEventListener('click', (ev) => {
+      const pill = ev.target.closest('button[data-project]');
+      if (!pill) return;
+      state.selectedProject = pill.dataset.project || ALL_PROJECTS;
+      renderAgents();
+    });
 
     $('agents-list').addEventListener('click', (ev) => {
       const btn = ev.target.closest('button[data-action]');
       if (btn) {
         ev.stopPropagation();
+        const action = btn.dataset.action;
+        if (action === 'launch-project') {
+          openSpawnModal(btn.dataset.cwd || '');
+          return;
+        }
         const paneId = btn.dataset.paneId;
+        if (action === 'quick-approve') {
+          approvePane(paneId, true);
+          return;
+        }
+        if (String(state.selectedPaneId || '') !== String(paneId || '')) {
+          state.displayedChatPaneId = null;
+        }
         state.selectedPaneId = paneId;
+        state.initialPanePending = false;
         syncPaneSelectors();
-        if (btn.dataset.action === 'chat') {
+        if (action === 'chat') {
           switchTab('chat');
-        } else if (btn.dataset.action === 'term') {
+        } else if (action === 'term') {
           switchTab('term');
-        } else if (btn.dataset.action === 'quick-approve') {
-          approveCurrent(true);
         }
         return;
       }
 
       const row = ev.target.closest('.agent-row');
       if (row) {
-        state.selectedPaneId = row.dataset.paneId;
+        const paneId = row.dataset.paneId;
+        if (String(state.selectedPaneId || '') !== String(paneId || '')) {
+          state.displayedChatPaneId = null;
+        }
+        state.selectedPaneId = paneId;
+        state.initialPanePending = false;
         syncPaneSelectors();
         switchTab('chat');
       }
     });
 
+    $('btn-orch-refresh').addEventListener('click', refreshOrch);
+
+    $('panel-orch').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-action]');
+      if (!btn) return;
+      const action = btn.dataset.action;
+      if (action === 'orch-retry') {
+        refreshOrch();
+      } else if (action === 'orch-chat') {
+        const paneId = btn.dataset.paneId;
+        if (String(state.selectedPaneId || '') !== String(paneId || '')) {
+          state.displayedChatPaneId = null;
+        }
+        state.selectedPaneId = paneId;
+        state.initialPanePending = false;
+        syncPaneSelectors();
+        switchTab('chat');
+      } else if (action === 'orch-term') {
+        const paneId = btn.dataset.paneId;
+        if (String(state.selectedPaneId || '') !== String(paneId || '')) {
+          state.displayedChatPaneId = null;
+        }
+        state.selectedPaneId = paneId;
+        state.initialPanePending = false;
+        syncPaneSelectors();
+        switchTab('term');
+      } else if (action === 'orch-spawn') {
+        const taskId = btn.dataset.taskId;
+        const profileEl = document.querySelector(`[data-orch-profile-for="${CSS.escape(taskId)}"]`);
+        const repoEl = document.querySelector(`input[data-orch-repo-for="${CSS.escape(taskId)}"]`);
+        const worktreeEl = document.querySelector(`input[data-orch-worktree-for="${CSS.escape(taskId)}"]`);
+        const profile = profileEl ? profileEl.value.trim() : '';
+        const repo = repoEl ? repoEl.value.trim() : '';
+        const worktree = worktreeEl ? Boolean(worktreeEl.checked) : true;
+        if (!repo && repoEl) {
+          repoEl.focus();
+        }
+        spawnOrchTask(taskId, profile, repo, worktree);
+      } else if (action === 'orch-reply-option') {
+        sendOrchReply(
+          btn.dataset.runId,
+          btn.dataset.taskId,
+          btn.dataset.msgId,
+          btn.dataset.option
+        );
+      } else if (action === 'orch-reply-send') {
+        const msgId = btn.dataset.msgId;
+        const input = document.querySelector(`input[data-orch-reply-input="${CSS.escape(msgId)}"]`);
+        if (input) {
+          sendOrchReply(btn.dataset.runId, btn.dataset.taskId, msgId, input.value);
+        }
+      } else if (action === 'orch-gate-resolve') {
+        resolveOrchGate(btn.dataset.gateId, btn.dataset.option);
+      }
+    });
+
+    $('panel-orch').addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Enter') return;
+      const input = ev.target.closest('input[data-orch-reply-input]');
+      if (!input) return;
+      ev.preventDefault();
+      sendOrchReply(
+        input.dataset.runId,
+        input.dataset.taskId,
+        input.dataset.orchReplyInput,
+        input.value
+      );
+    });
+
     $('chat-pane-select').addEventListener('change', (ev) => {
-      state.selectedPaneId = ev.target.value;
+      state.selectedPaneId = ev.target.value || null;
+      state.initialPanePending = false;
+      state.displayedChatPaneId = null;
       syncPaneSelectors();
       refreshChat();
     });
 
     $('term-pane-select').addEventListener('change', (ev) => {
-      state.selectedPaneId = ev.target.value;
+      state.selectedPaneId = ev.target.value || null;
+      state.initialPanePending = false;
+      state.displayedChatPaneId = null;
       syncPaneSelectors();
       refreshTerm();
     });
@@ -666,10 +1466,10 @@
       }
     });
 
-    $('bots-list').addEventListener('click', (ev) => {
-      const btn = ev.target.closest('button[data-bot-run]');
-      if (btn) {
-        triggerBot(btn.dataset.botRun);
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        closeGuideModal();
+        closeSpawnModal();
       }
     });
 
@@ -677,12 +1477,18 @@
       navigator.serviceWorker.register('/sw.js').catch(() => {});
       navigator.serviceWorker.addEventListener('message', (ev) => {
         if (ev.data && ev.data.type === 'focus_pane' && ev.data.pane_id) {
-          state.selectedPaneId = String(ev.data.pane_id);
+          const paneId = String(ev.data.pane_id);
+          if (String(state.selectedPaneId || '') !== paneId) {
+            state.displayedChatPaneId = null;
+          }
+          state.selectedPaneId = paneId;
+          state.initialPanePending = false;
           syncPaneSelectors();
           switchTab('chat');
         }
       });
     }
+    updateApprovalButtons();
   }
 
   bootstrapAuth();
@@ -690,5 +1496,6 @@
   if (state.token) {
     connectWs();
     refreshPanes();
+    loadProfiles();
   }
 })();

@@ -10,7 +10,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 use std::collections::HashMap;
 use std::io;
@@ -18,12 +18,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use t0_core::{LaunchMode, T0Config, expand_tilde, git_branch, tailscale_ip};
 use t0_store::{
-    DecisionGateRecord, PaneStateRecord, QuotaReading, RunRecord, Store, TaskRecord,
-    UsageDailyRecord,
+    DecisionGateRecord, DispatchRecord, MessageRecord, PaneStateRecord, QuotaReading, RunRecord,
+    Store, TaskRecord, UsageDailyRecord,
 };
 use t0_terminal::{
     PaneInfo, PaneKind, TerminalBackend,
-    launch::{ForceLayout, launch_in_work_area, work_panes_in_current_tab},
+    launch::{
+        ForceLayout, build_profile_shell_command, build_profile_spawn_args, launch_in_work_area,
+        work_panes_in_current_tab,
+    },
 };
 
 // Obsidian carbon, phosphor mint, and coral palette.
@@ -59,6 +62,37 @@ impl ActiveTab {
 enum InputOverlay {
     None,
     ChangeDir { buf: String },
+    Onboarding { page: usize },
+}
+
+pub fn onboarded_marker_path() -> PathBuf {
+    expand_tilde("~/.t0/.onboarded")
+}
+
+pub fn should_show_first_run_onboarding() -> bool {
+    !onboarded_marker_path().exists()
+}
+
+fn cwd_project_leaf(cwd: Option<&str>) -> String {
+    let raw = cwd.unwrap_or("").trim();
+    if raw.is_empty() || raw == "~" {
+        return "~".to_string();
+    }
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return "~".to_string();
+    }
+    match trimmed.rsplit(['/', '\\']).next() {
+        Some(leaf) if !leaf.is_empty() && !leaf.ends_with(':') => leaf.to_string(),
+        _ => "~".to_string(),
+    }
+}
+
+fn quota_bar(used_percent: f64) -> String {
+    let clamped = used_percent.clamp(0.0, 100.0);
+    let filled = ((clamped / 10.0).round() as usize).min(10);
+    let empty = 10usize.saturating_sub(filled);
+    format!("{}{}", "█".repeat(filled), "░".repeat(empty))
 }
 
 pub struct App {
@@ -77,15 +111,39 @@ pub struct App {
     quotas: Vec<QuotaReading>,
     runs: Vec<RunRecord>,
     tasks: Vec<TaskRecord>,
+    dispatches: Vec<DispatchRecord>,
+    messages: Vec<MessageRecord>,
     gates: Vec<DecisionGateRecord>,
     pane_state: ListState,
+    selected_pane_id: Option<String>,
     status_msg: String,
     overlay: InputOverlay,
+    onboarded_path: Option<PathBuf>,
     last_refresh: Instant,
 }
 
 impl App {
     pub fn new(cfg: T0Config, backend: Box<dyn TerminalBackend>, work_dir: PathBuf) -> Self {
+        let show_onboarding = if cfg!(test) {
+            false
+        } else {
+            should_show_first_run_onboarding()
+        };
+        let onboarded_path = if cfg!(test) {
+            None
+        } else {
+            Some(onboarded_marker_path())
+        };
+        Self::new_with_onboarding(cfg, backend, work_dir, show_onboarding, onboarded_path)
+    }
+
+    pub fn new_with_onboarding(
+        cfg: T0Config,
+        backend: Box<dyn TerminalBackend>,
+        work_dir: PathBuf,
+        show_onboarding: bool,
+        onboarded_path: Option<PathBuf>,
+    ) -> Self {
         let mode = cfg.general.default_mode;
         let branch = git_branch(&work_dir);
         let ts_ip = tailscale_ip();
@@ -94,6 +152,11 @@ impl App {
             Store::open(&db_path).ok()
         } else {
             None
+        };
+        let overlay = if show_onboarding {
+            InputOverlay::Onboarding { page: 0 }
+        } else {
+            InputOverlay::None
         };
         let mut app = Self {
             cfg,
@@ -111,14 +174,28 @@ impl App {
             quotas: Vec::new(),
             runs: Vec::new(),
             tasks: Vec::new(),
+            dispatches: Vec::new(),
+            messages: Vec::new(),
             gates: Vec::new(),
             pane_state: ListState::default(),
+            selected_pane_id: None,
             status_msg: String::new(),
-            overlay: InputOverlay::None,
+            overlay,
+            onboarded_path,
             last_refresh: Instant::now() - Duration::from_secs(10),
         };
         app.refresh(false);
         app
+    }
+
+    fn dismiss_onboarding(&mut self) {
+        self.overlay = InputOverlay::None;
+        if let Some(ref marker) = self.onboarded_path {
+            if let Some(parent) = marker.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(marker, "onboarded\n");
+        }
     }
 
     fn refresh(&mut self, update_env: bool) {
@@ -131,7 +208,7 @@ impl App {
             if let Ok(states) = store.list_pane_states() {
                 self.pane_states = states.into_iter().map(|s| (s.pane_id.clone(), s)).collect();
             }
-            if let Ok(daily) = store.list_usage_daily(7) {
+            if let Ok(daily) = store.list_usage_daily(14) {
                 self.usage_daily = daily;
             }
             if let Ok(q) = store.latest_quotas() {
@@ -139,10 +216,18 @@ impl App {
             }
             if let Ok(runs) = store.list_runs() {
                 let mut all_tasks = Vec::new();
+                let mut all_dispatches = Vec::new();
+                let mut all_messages = Vec::new();
                 let mut all_gates = Vec::new();
                 for r in &runs {
                     if let Ok(mut t) = store.list_tasks(&r.id) {
                         all_tasks.append(&mut t);
+                    }
+                    if let Ok(mut d) = store.list_dispatches(&r.id) {
+                        all_dispatches.append(&mut d);
+                    }
+                    if let Ok(mut m) = store.list_messages(&r.id, false) {
+                        all_messages.append(&mut m);
                     }
                     if let Ok(mut g) = store.list_gates(&r.id) {
                         all_gates.append(&mut g);
@@ -150,6 +235,8 @@ impl App {
                 }
                 self.runs = runs;
                 self.tasks = all_tasks;
+                self.dispatches = all_dispatches;
+                self.messages = all_messages;
                 self.gates = all_gates;
             }
         }
@@ -157,21 +244,56 @@ impl App {
             self.branch = git_branch(&self.work_dir);
             self.ts_ip = tailscale_ip();
         }
-        let work_len = self.work_panes().len();
-        if work_len == 0 {
-            self.pane_state.select(None);
-        } else if let Some(sel) = self.pane_state.selected() {
-            if sel >= work_len {
-                self.pane_state.select(Some(work_len - 1));
-            }
-        } else {
-            self.pane_state.select(Some(0));
-        }
+        self.sync_pane_selection();
         self.last_refresh = Instant::now();
+    }
+
+    fn sync_pane_selection(&mut self) {
+        let work = self.sorted_work_panes();
+        if work.is_empty() {
+            self.pane_state.select(None);
+            self.selected_pane_id = None;
+            return;
+        }
+        if let Some(ref target_id) = self.selected_pane_id
+            && let Some(idx) = work.iter().position(|p| &p.pane_id == target_id)
+        {
+            self.pane_state.select(Some(idx));
+            return;
+        }
+        let idx = self
+            .pane_state
+            .selected()
+            .map(|i| i.min(work.len() - 1))
+            .unwrap_or(0);
+        self.pane_state.select(Some(idx));
+        self.selected_pane_id = Some(work[idx].pane_id.clone());
+    }
+
+    fn selected_work_pane(&self) -> Option<PaneInfo> {
+        let work = self.sorted_work_panes();
+        if let Some(ref target_id) = self.selected_pane_id
+            && let Some(pane) = work.iter().find(|p| &p.pane_id == target_id)
+        {
+            return Some(pane.clone());
+        }
+        self.pane_state
+            .selected()
+            .and_then(|i| work.get(i).cloned())
     }
 
     fn work_panes(&self) -> Vec<PaneInfo> {
         work_panes_in_current_tab(self.backend.as_ref(), &self.all_panes)
+    }
+
+    fn sorted_work_panes(&self) -> Vec<PaneInfo> {
+        let mut panes = self.work_panes();
+        panes.sort_by(|a, b| {
+            let la = cwd_project_leaf(a.cwd.as_deref()).to_ascii_lowercase();
+            let lb = cwd_project_leaf(b.cwd.as_deref()).to_ascii_lowercase();
+            la.cmp(&lb).then_with(|| a.pane_id.cmp(&b.pane_id))
+        });
+        panes
     }
 
     fn default_shell_spawn(&self) -> Vec<String> {
@@ -199,6 +321,25 @@ impl App {
     fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
         if mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
             return true;
+        }
+
+        if let InputOverlay::Onboarding { ref mut page } = self.overlay {
+            match code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') => {
+                    self.dismiss_onboarding();
+                }
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('n') | KeyCode::Char(' ') => {
+                    *page = (*page + 1).min(4);
+                }
+                KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('p') => {
+                    *page = page.saturating_sub(1);
+                }
+                KeyCode::Char(c @ '1'..='5') => {
+                    *page = (c as usize) - ('1' as usize);
+                }
+                _ => {}
+            }
+            return false;
         }
 
         if let InputOverlay::ChangeDir { ref mut buf } = self.overlay {
@@ -238,6 +379,14 @@ impl App {
                 self.tab = self.tab.next();
                 self.refresh(false);
             }
+            KeyCode::Char('L') => {
+                self.tab = ActiveTab::Launch;
+                self.refresh(false);
+            }
+            KeyCode::Char('P') => {
+                self.tab = ActiveTab::Panes;
+                self.refresh(false);
+            }
             KeyCode::Char('u') | KeyCode::Char('U') => {
                 self.tab = ActiveTab::Usage;
                 self.refresh(false);
@@ -245,6 +394,9 @@ impl App {
             KeyCode::Char('o') | KeyCode::Char('O') => {
                 self.tab = ActiveTab::Orch;
                 self.refresh(false);
+            }
+            KeyCode::Char('?') => {
+                self.overlay = InputOverlay::Onboarding { page: 0 };
             }
             KeyCode::Char('q') | KeyCode::Char('Q') => return true,
             KeyCode::Char('s') | KeyCode::Char('S') => {
@@ -273,30 +425,31 @@ impl App {
                 self.do_launch("Shell (Tab)", "", &args, ForceLayout::Tab);
             }
             KeyCode::Down | KeyCode::Char('j') if self.tab == ActiveTab::Panes => {
-                let len = self.work_panes().len();
-                if len > 0 {
+                let panes = self.sorted_work_panes();
+                if !panes.is_empty() {
                     let next = self
                         .pane_state
                         .selected()
-                        .map(|i| (i + 1) % len)
+                        .map(|i| (i + 1) % panes.len())
                         .unwrap_or(0);
                     self.pane_state.select(Some(next));
+                    self.selected_pane_id = Some(panes[next].pane_id.clone());
                 }
             }
             KeyCode::Up | KeyCode::Char('k') if self.tab == ActiveTab::Panes => {
-                let len = self.work_panes().len();
-                if len > 0 {
+                let panes = self.sorted_work_panes();
+                if !panes.is_empty() {
                     let prev = self
                         .pane_state
                         .selected()
-                        .map(|i| if i == 0 { len - 1 } else { i - 1 })
+                        .map(|i| if i == 0 { panes.len() - 1 } else { i - 1 })
                         .unwrap_or(0);
                     self.pane_state.select(Some(prev));
+                    self.selected_pane_id = Some(panes[prev].pane_id.clone());
                 }
             }
             KeyCode::Enter if self.tab == ActiveTab::Panes => {
-                let panes = self.work_panes();
-                if let Some(sel) = self.pane_state.selected().and_then(|i| panes.get(i)) {
+                if let Some(sel) = self.selected_work_pane() {
                     match self.backend.focus_pane(&sel.pane_id) {
                         Ok(()) => self.status_msg = format!("Focused pane #{}", sel.pane_id),
                         Err(e) => self.status_msg = format!("Focus err: {e}"),
@@ -304,14 +457,30 @@ impl App {
                 }
             }
             KeyCode::Char('x') if self.tab == ActiveTab::Panes => {
-                let panes = self.work_panes();
-                if let Some(sel) = self.pane_state.selected().and_then(|i| panes.get(i)) {
+                if let Some(sel) = self.selected_work_pane() {
                     match self.backend.kill_pane(&sel.pane_id) {
                         Ok(()) => {
                             self.status_msg = format!("Closed pane #{}", sel.pane_id);
                             self.refresh(false);
                         }
                         Err(e) => self.status_msg = format!("Kill err: {e}"),
+                    }
+                }
+            }
+            KeyCode::Char('p') if self.tab == ActiveTab::Panes => {
+                if let Some(sel) = self.selected_work_pane() {
+                    if let Some(raw) = sel.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        let resolved = expand_tilde(raw);
+                        if resolved.is_dir() {
+                            self.work_dir = resolved.canonicalize().unwrap_or(resolved);
+                            self.work_dir_changed = true;
+                            self.branch = git_branch(&self.work_dir);
+                            self.status_msg = format!("Project: {}", self.dir_leaf());
+                        } else {
+                            self.status_msg = "Pane dir not found".into();
+                        }
+                    } else {
+                        self.status_msg = "Pane has no cwd".into();
                     }
                 }
             }
@@ -325,10 +494,12 @@ impl App {
                     .cloned()
                 {
                     let mode = self.mode;
+                    let shell_cmd = build_profile_shell_command(&prof);
+                    let spawn_args = build_profile_spawn_args(&prof);
                     self.do_launch(
                         &prof.name,
-                        &prof.shell_command,
-                        &prof.spawn_args,
+                        &shell_cmd,
+                        &spawn_args,
                         ForceLayout::UseMode(mode),
                     );
                 } else if let Some(sh) = self
@@ -398,19 +569,123 @@ impl App {
         }
         self.render_footer(f, chunks[3]);
 
-        if let InputOverlay::ChangeDir { ref buf } = self.overlay {
-            let popup = centered_rect(area, area.width.saturating_sub(2).max(16), 3);
-            let input = Paragraph::new(buf.as_str())
-                .style(Style::default().fg(FG).bg(SURFACE))
-                .block(
-                    Block::default()
-                        .title(" WorkDir (Enter / Esc) ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(MINT))
-                        .style(Style::default().bg(SURFACE)),
-                );
-            f.render_widget(input, popup);
+        match self.overlay {
+            InputOverlay::None => {}
+            InputOverlay::ChangeDir { ref buf } => {
+                let popup = centered_rect(area, area.width.saturating_sub(2).max(16), 3);
+                f.render_widget(Clear, popup);
+                let input = Paragraph::new(buf.as_str())
+                    .style(Style::default().fg(FG).bg(SURFACE))
+                    .block(
+                        Block::default()
+                            .title(" WorkDir (Enter / Esc) ")
+                            .borders(Borders::ALL)
+                            .border_style(Style::default().fg(MINT))
+                            .style(Style::default().bg(SURFACE)),
+                    );
+                f.render_widget(input, popup);
+            }
+            InputOverlay::Onboarding { page } => {
+                self.render_onboarding(f, area, page);
+            }
         }
+    }
+
+    fn render_onboarding(&self, f: &mut Frame, area: Rect, page: usize) {
+        let popup = centered_rect(
+            area,
+            area.width.saturating_sub(2).max(24),
+            area.height.saturating_sub(4).clamp(11, 18),
+        );
+        f.render_widget(Clear, popup);
+
+        let (heading, body_lines): (&str, Vec<&str>) = match page {
+            0 => (
+                "What is t0",
+                vec![
+                    "Terminal Zero. Harness Zero. Electron Zero.",
+                    "",
+                    "t0 launches unmodified AI CLIs in real",
+                    "terminal panes with SQLite WAL state",
+                    "and report-only native hooks.",
+                ],
+            ),
+            1 => (
+                "Projects & Working Agents",
+                vec![
+                    "[L] Launch profiles (1-9) & shells",
+                    "[c] Change working project directory",
+                    "[s] Cycle Work / Split / Tab mode",
+                    "[P] Panes grouped by project folder",
+                    "[p] Adopt selected pane's project dir",
+                ],
+            ),
+            2 => (
+                "Live Usage & Quotas",
+                vec![
+                    "[U] 14-day token totals & quota meters",
+                    "Run `t0 usage --quotas` for live limits",
+                    "across profiles.",
+                    "",
+                    "Guardrails: 80% WARN, 95% PAUSE.",
+                ],
+            ),
+            3 => (
+                "Orchestrator, Sub-Agents & A2A",
+                vec![
+                    "[O] 1 orchestrator + parallel workers",
+                    "Flow: run-create -> task-create ->",
+                    "spawn -> ask / reply / done.",
+                    "",
+                    "Includes live A2A comms & gates.",
+                ],
+            ),
+            _ => (
+                "Mobile Control (Tailscale)",
+                vec![
+                    "Run `t0 daemon --qr` to start the",
+                    "authenticated HTTP/WS daemon + PWA.",
+                    "",
+                    "Scan QR over Tailscale to approve,",
+                    "reply to asks, and spawn workers.",
+                ],
+            ),
+        };
+
+        let mut lines = vec![
+            Line::from(Span::styled(
+                heading,
+                Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+            )),
+            Line::raw(""),
+        ];
+        for l in body_lines {
+            lines.push(Line::from(Span::styled(l, Style::default().fg(FG))));
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled("<-/-> ", Style::default().fg(FG_SEC)),
+            Span::styled("page  ", Style::default().fg(FG_DIM)),
+            Span::styled("1-5 ", Style::default().fg(FG_SEC)),
+            Span::styled("jump  ", Style::default().fg(FG_DIM)),
+            Span::styled("Esc/? ", Style::default().fg(FG_SEC)),
+            Span::styled("close", Style::default().fg(FG_DIM)),
+        ]));
+
+        let card = Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .style(Style::default().fg(FG).bg(SURFACE))
+            .block(
+                Block::default()
+                    .title(Span::styled(
+                        format!(" t0 Guide ({}/5) ", page.min(4) + 1),
+                        Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+                    ))
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(MINT))
+                    .style(Style::default().bg(SURFACE)),
+            );
+        f.render_widget(card, popup);
     }
 
     fn render_header(&self, f: &mut Frame, area: Rect) {
@@ -575,7 +850,7 @@ impl App {
     }
 
     fn render_panes(&mut self, f: &mut Frame, area: Rect) {
-        let work = self.work_panes();
+        let work = self.sorted_work_panes();
         if work.is_empty() {
             let msg = if self.backend.capabilities().can_list {
                 "No work panes in this tab.\nPress 1-9 or d/e to open one."
@@ -589,6 +864,7 @@ impl App {
         let items: Vec<ListItem> = work
             .iter()
             .map(|p| {
+                let project = cwd_project_leaf(p.cwd.as_deref());
                 let badge = self
                     .pane_states
                     .get(&p.pane_id)
@@ -605,10 +881,10 @@ impl App {
                 } else {
                     p.title.clone()
                 };
-                let mut spans = vec![Span::styled(
-                    format!("#{} ", p.pane_id),
-                    Style::default().fg(FG_DIM),
-                )];
+                let mut spans = vec![
+                    Span::styled(format!("#{} ", p.pane_id), Style::default().fg(FG_DIM)),
+                    Span::styled(format!("[{project}] "), Style::default().fg(FG_SEC)),
+                ];
                 if let Some((tag, tcolor)) = badge
                     && !tag.is_empty()
                 {
@@ -627,7 +903,7 @@ impl App {
             .block(
                 Block::default()
                     .title(Span::styled(
-                        " Enter:focus  x:kill ",
+                        " Enter:focus  p:project  x:kill ",
                         Style::default().fg(FG_DIM),
                     ))
                     .borders(Borders::TOP)
@@ -660,8 +936,10 @@ impl App {
                 } else {
                     (MINT, "")
                 };
+                let bar = quota_bar(q.used_percent);
                 lines.push(Line::from(vec![
                     Span::styled(format!(" {:<10} ", q.profile), Style::default().fg(FG)),
+                    Span::styled(format!("{bar} "), Style::default().fg(color)),
                     Span::styled(
                         format!("{:>5.1}%", q.used_percent),
                         Style::default()
@@ -686,7 +964,7 @@ impl App {
 
         lines.push(Line::raw(""));
         lines.push(Line::from(Span::styled(
-            "RECENT TOKENS",
+            "RECENT TOKENS (14d)",
             Style::default().fg(FG_DIM).add_modifier(Modifier::BOLD),
         )));
         if self.usage_daily.is_empty() {
@@ -746,11 +1024,71 @@ impl App {
                         "failed" => CORAL,
                         _ => FG_DIM,
                     };
-                    lines.push(Line::from(vec![
+                    let dispatch = t
+                        .owner_dispatch_id
+                        .as_deref()
+                        .and_then(|did| self.dispatches.iter().find(|d| d.id == did))
+                        .or_else(|| self.dispatches.iter().rfind(|d| d.task_id == t.id));
+                    let mut spans = vec![
                         Span::styled(format!("   [{}] ", t.status), Style::default().fg(color)),
                         Span::styled(t.name.clone(), Style::default().fg(FG_SEC)),
-                    ]));
+                    ];
+                    if let Some(d) = dispatch {
+                        let mut meta = vec![d.profile.clone()];
+                        if let Some(ref pid) = d.pane_id {
+                            meta.push(format!("#{pid}"));
+                        }
+                        if let Some(ref br) = d.branch {
+                            meta.push(br.clone());
+                        }
+                        spans.push(Span::styled(
+                            format!(" ({})", meta.join(" ")),
+                            Style::default().fg(FG_DIM),
+                        ));
+                    }
+                    lines.push(Line::from(spans));
                 }
+            }
+        }
+
+        if !self.messages.is_empty() {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(
+                "A2A COMMS",
+                Style::default().fg(FG).add_modifier(Modifier::BOLD),
+            )));
+            let mut sorted_msgs: Vec<&MessageRecord> = self.messages.iter().collect();
+            sorted_msgs.sort_by_key(|m| m.id);
+            let start = sorted_msgs.len().saturating_sub(6);
+            for m in &sorted_msgs[start..] {
+                let (tag, tcolor) = match m.kind.as_str() {
+                    "ask" => (
+                        format!("[ask #{}]", m.id),
+                        if m.consumed { FG_DIM } else { MINT },
+                    ),
+                    "reply" => (
+                        match m.reply_to {
+                            Some(id) => format!("[reply ->#{id}]"),
+                            None => "[reply]".to_string(),
+                        },
+                        FG_SEC,
+                    ),
+                    "done" => ("[done]".to_string(), MINT),
+                    "failed" => ("[failed]".to_string(), CORAL),
+                    other => (format!("[{other}]"), FG_DIM),
+                };
+                let mut spans = vec![Span::styled(
+                    format!(" {tag} "),
+                    Style::default().fg(tcolor).add_modifier(Modifier::BOLD),
+                )];
+                if let Some(ref tid) = m.task_id {
+                    spans.push(Span::styled(
+                        format!("{tid}: "),
+                        Style::default().fg(FG_DIM),
+                    ));
+                }
+                spans.push(Span::styled(m.body.clone(), Style::default().fg(FG)));
+                lines.push(Line::from(spans));
             }
         }
 
@@ -775,7 +1113,7 @@ impl App {
 
         let block = Paragraph::new(lines).block(
             Block::default()
-                .title(Span::styled(" Tasks ", Style::default().fg(FG_DIM)))
+                .title(Span::styled(" Orch & A2A ", Style::default().fg(FG_DIM)))
                 .borders(Borders::TOP)
                 .border_style(Style::default().fg(BORDER)),
         );
@@ -788,7 +1126,9 @@ impl App {
                 Span::styled("^Sp+hjkl ", Style::default().fg(FG_SEC)),
                 Span::styled("move  ", Style::default().fg(FG_DIM)),
                 Span::styled("^Sp+z ", Style::default().fg(FG_SEC)),
-                Span::styled("zoom", Style::default().fg(FG_DIM)),
+                Span::styled("zoom  ", Style::default().fg(FG_DIM)),
+                Span::styled("[?] ", Style::default().fg(FG_SEC)),
+                Span::styled("guide", Style::default().fg(FG_DIM)),
             ]),
             Line::from(vec![
                 Span::styled("^Sp+x ", Style::default().fg(FG_SEC)),
@@ -862,5 +1202,520 @@ pub fn run_sidebar(
         if app.last_refresh.elapsed() >= refresh_every {
             app.refresh(false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use t0_core::{GeneralConfig, HooksConfig, ProfileConfig, ServerConfig};
+    use t0_terminal::{Capabilities, SplitDirection};
+
+    #[derive(Default)]
+    struct RecordingBackend {
+        sent: Mutex<Vec<String>>,
+        splits: Mutex<Vec<Vec<String>>>,
+        panes: Mutex<Vec<PaneInfo>>,
+    }
+
+    struct SharedMock(Arc<RecordingBackend>);
+
+    impl TerminalBackend for SharedMock {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                can_list: true,
+                can_spawn: true,
+                can_read: true,
+                can_send: true,
+                can_focus: true,
+                can_kill: true,
+            }
+        }
+
+        fn self_pane_id(&self) -> Option<String> {
+            Some("0".into())
+        }
+
+        fn list_panes(&self) -> Result<Vec<PaneInfo>> {
+            Ok(self.0.panes.lock().unwrap().clone())
+        }
+
+        fn get_text(
+            &self,
+            _pane_id: &str,
+            _start_line: Option<i32>,
+            _escapes: bool,
+        ) -> Result<String> {
+            Ok(String::new())
+        }
+
+        fn send_text(&self, _pane_id: &str, text: &str) -> Result<()> {
+            self.0.sent.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+
+        fn spawn_tab(&self, _cwd: &Path, args: &[String]) -> Result<Option<String>> {
+            self.0.splits.lock().unwrap().push(args.to_vec());
+            Ok(Some("20".into()))
+        }
+
+        fn split_pane(
+            &self,
+            _target_pane: Option<&str>,
+            _dir: SplitDirection,
+            _percent: u8,
+            _cwd: &Path,
+            args: &[String],
+        ) -> Result<Option<String>> {
+            self.0.splits.lock().unwrap().push(args.to_vec());
+            Ok(Some("21".into()))
+        }
+
+        fn focus_pane(&self, _pane_id: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn kill_pane(&self, _pane_id: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn tui_profile_launch_injects_env_in_work_and_split_modes() {
+        let rec = Arc::new(RecordingBackend::default());
+        rec.panes.lock().unwrap().push(PaneInfo {
+            pane_id: "2".into(),
+            tab_id: "0".into(),
+            window_id: "0".into(),
+            title: "shell".into(),
+            cwd: None,
+            cols: 120,
+            rows: 40,
+            is_active: false,
+            kind: PaneKind::IdleShell,
+        });
+
+        let mut env = BTreeMap::new();
+        env.insert("CODEX_HOME".into(), "/tmp/codex-work".into());
+        let cfg = T0Config {
+            general: GeneralConfig {
+                terminal: "mock".into(),
+                default_mode: LaunchMode::Work,
+                db_path: "/nonexistent/t0-tui-test.db".into(),
+            },
+            server: ServerConfig::default(),
+            hooks: HooksConfig::default(),
+            profiles: vec![ProfileConfig {
+                key: "1".into(),
+                group: "CODEX".into(),
+                name: "codex-work".into(),
+                provider: "codex".into(),
+                shell_command: "codex".into(),
+                spawn_args: vec!["codex".into()],
+                home: None,
+                env,
+            }],
+            shells: Vec::new(),
+        };
+
+        let mut app = App::new(cfg, Box::new(SharedMock(rec.clone())), PathBuf::from("."));
+
+        // Work mode reuses idle pane via build_profile_shell_command.
+        assert!(!app.handle_key(KeyCode::Char('1'), KeyModifiers::NONE));
+        {
+            let sent = rec.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(
+                sent[0].contains("T0_PROFILE="),
+                "missing T0_PROFILE in {}",
+                sent[0]
+            );
+            assert!(
+                sent[0].contains("CODEX_HOME="),
+                "missing CODEX_HOME in {}",
+                sent[0]
+            );
+        }
+
+        // Switch to Split mode (`s`) and launch via build_profile_spawn_args.
+        assert!(!app.handle_key(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(!app.handle_key(KeyCode::Char('1'), KeyModifiers::NONE));
+        {
+            let splits = rec.splits.lock().unwrap();
+            assert_eq!(splits.len(), 1);
+            #[cfg(windows)]
+            let joined = {
+                assert_eq!(splits[0][3], "-EncodedCommand");
+                assert!(splits[0].iter().all(|a| !a.contains(';')));
+                decode_ps_encoded(&splits[0][4])
+            };
+            #[cfg(not(windows))]
+            let joined = splits[0].join(" ");
+            assert!(
+                joined.contains("T0_PROFILE="),
+                "missing T0_PROFILE in {joined}"
+            );
+            assert!(
+                joined.contains("CODEX_HOME="),
+                "missing CODEX_HOME in {joined}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn decode_ps_encoded(encoded: &str) -> String {
+        fn val(b: u8) -> Option<u8> {
+            match b {
+                b'A'..=b'Z' => Some(b - b'A'),
+                b'a'..=b'z' => Some(b - b'a' + 26),
+                b'0'..=b'9' => Some(b - b'0' + 52),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
+            }
+        }
+        let mut bytes = Vec::new();
+        for chunk in encoded.as_bytes().chunks(4) {
+            let a = val(chunk[0]).unwrap();
+            let b = val(chunk[1]).unwrap();
+            bytes.push((a << 2) | (b >> 4));
+            if chunk[2] != b'=' {
+                let c = val(chunk[2]).unwrap();
+                bytes.push((b << 4) | (c >> 2));
+                if chunk[3] != b'=' {
+                    let d = val(chunk[3]).unwrap();
+                    bytes.push((c << 6) | d);
+                }
+            }
+        }
+        let (chunks, rem) = bytes.as_chunks::<2>();
+        assert!(rem.is_empty());
+        let units: Vec<u16> = chunks
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16(&units).unwrap()
+    }
+
+    fn test_config() -> T0Config {
+        T0Config {
+            general: GeneralConfig {
+                terminal: "mock".into(),
+                default_mode: LaunchMode::Work,
+                db_path: "/nonexistent/t0-tui-test.db".into(),
+            },
+            server: ServerConfig::default(),
+            hooks: HooksConfig::default(),
+            profiles: Vec::new(),
+            shells: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn onboarding_overlay_pages_and_dismisses_cleanly() {
+        let rec = Arc::new(RecordingBackend::default());
+        let marker = std::env::temp_dir().join(format!("t0-onboard-test-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+
+        let mut app = App::new_with_onboarding(
+            test_config(),
+            Box::new(SharedMock(rec)),
+            PathBuf::from("."),
+            true,
+            Some(marker.clone()),
+        );
+        assert!(matches!(app.overlay, InputOverlay::Onboarding { page: 0 }));
+
+        // Page forward with Right / l / n / Space, clamp at 4.
+        app.handle_key(KeyCode::Right, KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::Onboarding { page: 1 }));
+        app.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::Onboarding { page: 2 }));
+        app.handle_key(KeyCode::Char('5'), KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::Onboarding { page: 4 }));
+        app.handle_key(KeyCode::Right, KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::Onboarding { page: 4 }));
+
+        // Page backward with Left and jump with '1'.
+        app.handle_key(KeyCode::Left, KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::Onboarding { page: 3 }));
+        app.handle_key(KeyCode::Char('1'), KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::Onboarding { page: 0 }));
+
+        // Dismiss with Esc writes marker; '?' reopens and '?' dismisses.
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::None));
+        assert!(marker.exists());
+
+        app.handle_key(KeyCode::Char('?'), KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::Onboarding { page: 0 }));
+        app.handle_key(KeyCode::Char('?'), KeyModifiers::NONE);
+        assert!(matches!(app.overlay, InputOverlay::None));
+
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn panes_tab_adopt_project_uses_sorted_selection() {
+        let base = std::env::temp_dir().join(format!("t0-tui-proj-{}", std::process::id()));
+        let alpha = base.join("alpha-app");
+        let zeta = base.join("zeta-app");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&zeta).unwrap();
+
+        let rec = Arc::new(RecordingBackend::default());
+        {
+            let mut panes = rec.panes.lock().unwrap();
+            // Intentionally insert zeta first so sorting puts alpha-app at index 0.
+            panes.push(PaneInfo {
+                pane_id: "1".into(),
+                tab_id: "0".into(),
+                window_id: "0".into(),
+                title: "codex".into(),
+                cwd: Some(zeta.to_string_lossy().to_string()),
+                cols: 80,
+                rows: 24,
+                is_active: false,
+                kind: PaneKind::Agent("codex".into()),
+            });
+            panes.push(PaneInfo {
+                pane_id: "2".into(),
+                tab_id: "0".into(),
+                window_id: "0".into(),
+                title: "claude".into(),
+                cwd: Some(alpha.to_string_lossy().to_string()),
+                cols: 80,
+                rows: 24,
+                is_active: false,
+                kind: PaneKind::Agent("claude".into()),
+            });
+        }
+
+        let mut app = App::new(test_config(), Box::new(SharedMock(rec)), base.clone());
+        // Switch to Panes tab.
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.tab, ActiveTab::Panes);
+        assert_eq!(app.pane_state.selected(), Some(0));
+
+        // Index 0 in sorted order is alpha-app; pressing 'p' adopts alpha-app.
+        app.handle_key(KeyCode::Char('p'), KeyModifiers::NONE);
+        assert_eq!(app.dir_leaf(), "alpha-app");
+        assert!(app.work_dir_changed);
+        assert_eq!(app.status_msg, "Project: alpha-app");
+
+        // Move down to index 1 (zeta-app) and adopt it.
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('p'), KeyModifiers::NONE);
+        assert_eq!(app.dir_leaf(), "zeta-app");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn render_orch_displays_dispatches_and_a2a_messages() {
+        let rec = Arc::new(RecordingBackend::default());
+        let mut app = App::new(test_config(), Box::new(SharedMock(rec)), PathBuf::from("."));
+        app.tab = ActiveTab::Orch;
+        app.runs.push(RunRecord {
+            id: "run-a2a".into(),
+            name: "A2A Build".into(),
+            objective: "Ship feature".into(),
+            status: "active".into(),
+            created_at: 1,
+        });
+        app.tasks.push(TaskRecord {
+            id: "t-impl".into(),
+            run_id: "run-a2a".into(),
+            name: "Implement API".into(),
+            spec: "Add endpoints".into(),
+            deps: Vec::new(),
+            status: "running".into(),
+            owner_dispatch_id: Some("d-impl".into()),
+            lease_expires_at: Some(9999999999),
+            summary: None,
+            updated_at: 2,
+        });
+        app.dispatches.push(DispatchRecord {
+            id: "d-impl".into(),
+            task_id: "t-impl".into(),
+            pane_id: Some("14".into()),
+            profile: "claude-work".into(),
+            worktree_path: None,
+            branch: Some("feat/api".into()),
+            status: "running".into(),
+            started_at: 2,
+            finished_at: None,
+        });
+        app.messages.push(MessageRecord {
+            id: 5,
+            run_id: "run-a2a".into(),
+            task_id: Some("t-impl".into()),
+            kind: "ask".into(),
+            body: "Which port?".into(),
+            options: None,
+            reply_to: None,
+            consumed: true,
+            created_at: 3,
+        });
+        app.messages.push(MessageRecord {
+            id: 6,
+            run_id: "run-a2a".into(),
+            task_id: Some("t-impl".into()),
+            kind: "reply".into(),
+            body: "Use 7420".into(),
+            options: None,
+            reply_to: Some(5),
+            consumed: false,
+            created_at: 4,
+        });
+
+        let backend = ratatui::backend::TestBackend::new(64, 26);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        let buf = terminal.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+
+        assert!(
+            rendered.contains("claude-work #14 feat/api"),
+            "rendered:\n{rendered}"
+        );
+        assert!(rendered.contains("A2A COMMS"), "rendered:\n{rendered}");
+        assert!(rendered.contains("[ask #5]"), "rendered:\n{rendered}");
+        assert!(rendered.contains("[reply ->#5]"), "rendered:\n{rendered}");
+        assert!(rendered.contains("Use 7420"), "rendered:\n{rendered}");
+    }
+
+    #[test]
+    fn panes_selection_stays_pinned_by_pane_id_on_refresh_and_shortcuts_switch_tabs() {
+        let base = std::env::temp_dir().join(format!("t0-tui-pin-{}", std::process::id()));
+        let alpha = base.join("alpha-new");
+        let zeta = base.join("zeta-orig");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&zeta).unwrap();
+
+        let rec = Arc::new(RecordingBackend::default());
+        rec.panes.lock().unwrap().push(PaneInfo {
+            pane_id: "1".into(),
+            tab_id: "0".into(),
+            window_id: "0".into(),
+            title: "codex".into(),
+            cwd: Some(zeta.to_string_lossy().to_string()),
+            cols: 80,
+            rows: 24,
+            is_active: false,
+            kind: PaneKind::Agent("codex".into()),
+        });
+
+        let mut app = App::new(
+            test_config(),
+            Box::new(SharedMock(rec.clone())),
+            base.clone(),
+        );
+        // Uppercase P switches directly to Panes tab; uppercase L switches to Launch tab.
+        app.handle_key(KeyCode::Char('P'), KeyModifiers::NONE);
+        assert_eq!(app.tab, ActiveTab::Panes);
+        assert_eq!(app.selected_pane_id.as_deref(), Some("1"));
+        assert_eq!(app.pane_state.selected(), Some(0));
+
+        // A new pane sorting BEFORE zeta-orig arrives and refresh() runs.
+        rec.panes.lock().unwrap().push(PaneInfo {
+            pane_id: "2".into(),
+            tab_id: "0".into(),
+            window_id: "0".into(),
+            title: "claude".into(),
+            cwd: Some(alpha.to_string_lossy().to_string()),
+            cols: 80,
+            rows: 24,
+            is_active: false,
+            kind: PaneKind::Agent("claude".into()),
+        });
+        app.refresh(false);
+
+        // Selection MUST remain pinned to pane_id "1" (now at sorted index 1), NOT shift to "2".
+        assert_eq!(app.selected_pane_id.as_deref(), Some("1"));
+        assert_eq!(app.pane_state.selected(), Some(1));
+
+        // Lowercase 'p' in Panes tab adopts zeta-orig (pane "1"), not alpha-new.
+        app.handle_key(KeyCode::Char('p'), KeyModifiers::NONE);
+        assert_eq!(app.dir_leaf(), "zeta-orig");
+
+        // Uppercase 'L' switches to Launch tab even from Panes tab.
+        app.handle_key(KeyCode::Char('L'), KeyModifiers::NONE);
+        assert_eq!(app.tab, ActiveTab::Launch);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn render_orch_sorts_messages_globally_by_id_and_usage_shows_14d() {
+        let rec = Arc::new(RecordingBackend::default());
+        let mut app = App::new(test_config(), Box::new(SharedMock(rec)), PathBuf::from("."));
+        app.tab = ActiveTab::Orch;
+        // Intentionally push out-of-order messages from two runs.
+        for (id, run_id, body) in [
+            (10, "r1", "msg-10"),
+            (2, "r2", "msg-02-old"),
+            (11, "r2", "msg-11"),
+            (12, "r1", "msg-12"),
+            (13, "r2", "msg-13"),
+            (14, "r1", "msg-14"),
+            (15, "r2", "msg-15"),
+        ] {
+            app.messages.push(MessageRecord {
+                id,
+                run_id: run_id.into(),
+                task_id: None,
+                kind: "done".into(),
+                body: body.into(),
+                options: None,
+                reply_to: None,
+                consumed: false,
+                created_at: id,
+            });
+        }
+
+        let backend = ratatui::backend::TestBackend::new(60, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        let buf = terminal.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        assert!(!rendered.contains("msg-02-old"), "rendered:\n{rendered}");
+        assert!(rendered.contains("msg-10"), "rendered:\n{rendered}");
+        assert!(rendered.contains("msg-15"), "rendered:\n{rendered}");
+
+        app.tab = ActiveTab::Usage;
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buf2 = terminal.backend().buffer();
+        let mut rendered_usage = String::new();
+        for y in 0..buf2.area.height {
+            for x in 0..buf2.area.width {
+                rendered_usage.push_str(buf2[(x, y)].symbol());
+            }
+            rendered_usage.push('\n');
+        }
+        assert!(
+            rendered_usage.contains("RECENT TOKENS (14d)"),
+            "rendered_usage:\n{rendered_usage}"
+        );
     }
 }

@@ -47,6 +47,7 @@
     :root {
       color-scheme: dark;
       --canvas: #090B0A;
+      --canvas-raised: #0E110F;
       --surface: #121614;
       --surface-raised: #181E1A;
       --selected: #192A20;
@@ -75,7 +76,7 @@
       -webkit-font-smoothing: antialiased;
     }
 
-    body { background: var(--canvas); color: var(--ink); }
+    body { background: var(--canvas); color: var(--ink); overflow-x: hidden; }
     a { color: inherit; text-decoration: none; }
     code, pre, .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 
@@ -105,7 +106,7 @@
     .nav-links {
       display: flex;
       align-items: center;
-      gap: 28px;
+      gap: 24px;
       font-size: 14px;
       color: var(--ink-2);
     }
@@ -186,7 +187,7 @@
     .sec-lead {
       font-size: 17px;
       color: var(--ink-2);
-      max-width: 600px;
+      max-width: 640px;
       margin-bottom: 36px;
     }
 
@@ -223,6 +224,373 @@
       cursor: pointer;
     }
     .copy-btn:hover { color: var(--ink); border-color: var(--mint); }
+
+    /* Interactive UI Showcase */
+    .ui-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 24px;
+    }
+    .ui-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-height: 42px;
+      padding: 0 16px;
+      border-radius: 8px;
+      border: 1px solid var(--hair-hi);
+      background: var(--surface);
+      color: var(--ink-2);
+      font-family: var(--sans);
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+    }
+    .ui-tab:hover {
+      background: var(--surface-raised);
+      color: var(--ink);
+    }
+    .ui-tab[aria-selected="true"] {
+      background: var(--selected);
+      border-color: var(--mint);
+      color: var(--ink);
+    }
+    .ui-tab-num {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--mint);
+    }
+    .ui-stage {
+      border-radius: 16px;
+      border: 1px solid transparent;
+      background:
+        linear-gradient(var(--canvas-raised), var(--canvas-raised)) padding-box,
+        linear-gradient(155deg, var(--rim) 0%, var(--hair-hi) 35%, var(--hair) 70%) border-box;
+      padding: 24px;
+    }
+    .ui-panel[hidden] { display: none; }
+
+    .ui-split {
+      display: grid;
+      grid-template-columns: 280px 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+    .ui-card {
+      background: var(--surface);
+      border: 1px solid var(--hair);
+      border-radius: 12px;
+      padding: 18px;
+    }
+    .ui-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 12px;
+      margin-bottom: 14px;
+      border-bottom: 1px solid var(--hair);
+      font-size: 13px;
+      color: var(--ink-2);
+    }
+    .ui-card-head strong { color: var(--ink); font-size: 14px; }
+    .ui-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .ui-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--hair);
+      background: var(--canvas-raised);
+      font-size: 13px;
+    }
+    .ui-row.selected {
+      background: var(--selected);
+      border-color: var(--rim);
+    }
+    .ui-key {
+      display: inline-block;
+      min-width: 24px;
+      text-align: center;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--surface-raised);
+      border: 1px solid var(--hair-hi);
+      color: var(--mint);
+      font-family: var(--mono);
+      font-size: 12px;
+      margin-right: 8px;
+    }
+    .ui-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--hair-hi);
+      color: var(--ink-2);
+      background: var(--surface);
+      flex-shrink: 0;
+    }
+    .ui-badge.mint {
+      border-color: var(--rim);
+      background: var(--selected);
+      color: var(--mint);
+    }
+    .ui-badge.coral {
+      border-color: rgba(248, 113, 113, 0.38);
+      background: rgba(248, 113, 113, 0.1);
+      color: var(--coral);
+    }
+    .ui-note {
+      margin-top: 14px;
+      padding: 12px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--hair);
+      border-left: 2px solid var(--mint);
+      background: var(--surface-raised);
+      font-size: 13px;
+      color: var(--ink-2);
+    }
+    .ui-note code { color: var(--ink); }
+
+    .proj-group {
+      margin-bottom: 14px;
+    }
+    .proj-group:last-child { margin-bottom: 0; }
+    .proj-title {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--ink-2);
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+    }
+    .proj-title strong { color: var(--ink); }
+
+    /* Chat showcase */
+    .chat-box {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .chat-entry {
+      padding: 12px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--hair);
+      background: var(--canvas-raised);
+      font-size: 14px;
+    }
+    .chat-entry-role {
+      font-size: 12px;
+      font-weight: 600;
+      margin-bottom: 4px;
+      color: var(--ink-2);
+    }
+    .chat-entry-role.user { color: var(--mint); }
+    .chat-tool {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      font-family: var(--mono);
+      font-size: 13px;
+      color: var(--ink-2);
+    }
+    .chat-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .mock-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 38px;
+      padding: 0 16px;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      border: 1px solid var(--hair-hi);
+      background: var(--surface-raised);
+      color: var(--ink);
+    }
+    .mock-btn.approve {
+      background: var(--mint-strong);
+      border-color: var(--mint-strong);
+      color: #090B0A;
+    }
+    .mock-btn.deny {
+      background: transparent;
+      border-color: rgba(248, 113, 113, 0.4);
+      color: var(--coral);
+    }
+    .mock-input {
+      flex: 1;
+      min-width: 180px;
+      height: 38px;
+      padding: 0 12px;
+      border-radius: 6px;
+      border: 1px solid var(--hair-hi);
+      background: var(--canvas);
+      color: var(--ink-2);
+      display: flex;
+      align-items: center;
+      font-size: 13px;
+    }
+
+    /* Usage showcase */
+    .usage-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+    .quota-meter {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 14px;
+    }
+    .quota-meter:last-child { margin-bottom: 0; }
+    .quota-top {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 13px;
+    }
+    .bar-track {
+      height: 7px;
+      border-radius: 4px;
+      background: var(--surface-raised);
+      overflow: hidden;
+    }
+    .bar-fill { height: 100%; border-radius: 4px; background: var(--mint); }
+    .bar-fill.warn { background: var(--ink); }
+    .bar-fill.pause { background: var(--coral); }
+    .w-7 { width: 7%; }
+    .w-82 { width: 82%; }
+    .w-96 { width: 96%; }
+
+    .mini-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    .mini-table th, .mini-table td {
+      text-align: left;
+      padding: 8px 6px;
+      border-bottom: 1px solid var(--hair);
+    }
+    .mini-table th { color: var(--ink-2); font-size: 12px; }
+    .mini-table th.num, .mini-table td.num { text-align: right; font-family: var(--mono); }
+    .mini-table tr:last-child td { border-bottom: none; }
+
+    /* Orch showcase */
+    .orch-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+    .orch-node {
+      padding: 12px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--hair);
+      background: var(--canvas-raised);
+      margin-bottom: 10px;
+    }
+    .orch-node:last-child { margin-bottom: 0; }
+    .orch-node-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 4px;
+      font-size: 13px;
+    }
+    .orch-node-meta {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+    .a2a-item {
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--hair);
+      background: var(--canvas-raised);
+      margin-bottom: 8px;
+      font-size: 13px;
+    }
+    .a2a-item:last-child { margin-bottom: 0; }
+    .a2a-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 4px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+
+    /* 5-Step Onboarding */
+    .steps-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .step-card {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 20px 16px;
+      border-radius: 12px;
+      border: 1px solid var(--hair);
+      background: var(--surface);
+      min-width: 0;
+    }
+    .step-num {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--mint);
+    }
+    .step-card h3 {
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      line-height: 1.25;
+    }
+    .step-card p {
+      font-size: 13px;
+      color: var(--ink-2);
+      line-height: 1.5;
+    }
+    .step-cmd {
+      margin-top: auto;
+      padding: 10px;
+      border-radius: 6px;
+      background: var(--canvas);
+      border: 1px solid var(--hair);
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.5;
+      color: var(--mint);
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
 
     /* Terminal compatibility */
     .compat-list {
@@ -348,12 +716,25 @@
     .foot-links { display: flex; gap: 24px; flex-wrap: wrap; }
     .foot-links a:hover { color: var(--ink); }
 
+    @media (max-width: 1040px) {
+      .steps-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .ui-split, .usage-grid, .orch-grid { grid-template-columns: 1fr; }
+    }
+
     @media (max-width: 820px) {
       .cut-grid { grid-template-columns: 1fr; }
       .cut-dark, .cut-white { padding: 56px 24px; }
       .compat-row { grid-template-columns: 1fr; gap: 6px; }
       .compat-row .mono { text-align: left; }
+      .nav-links { gap: 16px; }
       .nav-links a.hide-sm { display: none; }
+    }
+
+    @media (max-width: 560px) {
+      .steps-grid { grid-template-columns: 1fr; }
+      .ui-stage { padding: 16px; }
+      .hero { padding: 72px 0 64px; }
+      .sec { padding: 64px 0; }
     }
   </style>
 </head>
@@ -365,8 +746,10 @@
       </a>
       <nav class="nav-links" aria-label="Primary">
         <a href="#install">Install</a>
+        <a href="#ui">UI</a>
+        <a href="#onboarding">Guide</a>
         <a href="#terminals" class="hide-sm">Terminals</a>
-        <a href="https://github.com/STiFLeR7/t0/blob/master/docs/architecture.md" class="hide-sm">Docs</a>
+        <a href="https://github.com/STiFLeR7/t0/blob/master/docs/getting-started.md" class="hide-sm">Docs</a>
         <a href="https://github.com/STiFLeR7/t0" rel="noopener">GitHub ↗</a>
       </nav>
     </div>
@@ -379,6 +762,7 @@
         <p class="hero-lead">A native Rust control plane for Claude Code, Codex, and Antigravity. Keep your terminal and your existing CLIs.</p>
         <div class="hero-actions">
           <a class="btn-mint" href="#install">Get started</a>
+          <a class="link-plain" href="#ui">Explore UI &amp; A2A</a>
           <a class="link-plain" href="https://github.com/STiFLeR7/t0/blob/master/assets/t0-v0.2.mp4" rel="noopener">Watch 24s ↗</a>
         </div>
         <div class="meaning">Terminal Zero<span>·</span>Harness Zero<span>·</span>Electron Zero</div>
@@ -401,6 +785,311 @@
           <div class="cmd-row">
             <code id="cmd-3">t0 ui</code>
             <button class="copy-btn" type="button" data-copy="cmd-3">Copy</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="sec" id="ui">
+      <div class="wrap">
+        <h2>Inside <span>the control plane.</span></h2>
+        <p class="sec-lead">Inspect the four live views shared across the terminal sidebar and Mobile PWA.</p>
+
+        <div class="ui-tabs" role="tablist" aria-label="t0 interface showcase">
+          <button class="ui-tab" type="button" role="tab" id="tab-agents" aria-selected="true" aria-controls="panel-ui-agents" tabindex="0">
+            <span class="ui-tab-num">01</span> Working Agents &amp; Projects
+          </button>
+          <button class="ui-tab" type="button" role="tab" id="tab-chat" aria-selected="false" aria-controls="panel-ui-chat" tabindex="-1">
+            <span class="ui-tab-num">02</span> Project Chat
+          </button>
+          <button class="ui-tab" type="button" role="tab" id="tab-usage" aria-selected="false" aria-controls="panel-ui-usage" tabindex="-1">
+            <span class="ui-tab-num">03</span> Usage &amp; Quotas
+          </button>
+          <button class="ui-tab" type="button" role="tab" id="tab-orch" aria-selected="false" aria-controls="panel-ui-orch" tabindex="-1">
+            <span class="ui-tab-num">04</span> Orchestrator + 2 Sub-Agents (A2A)
+          </button>
+        </div>
+
+        <div class="ui-stage">
+          <!-- Tab 1: Working Agents & Projects -->
+          <div class="ui-panel" role="tabpanel" id="panel-ui-agents" aria-labelledby="tab-agents">
+            <div class="ui-split">
+              <div class="ui-card">
+                <div class="ui-card-head">
+                  <strong>t0 ui sidebar</strong>
+                  <span class="mono">[L] Launch</span>
+                </div>
+                <div class="ui-list">
+                  <div class="ui-row selected">
+                    <span><span class="ui-key">c</span>payments-api</span>
+                    <span class="mono" style="color:var(--ink-2);">main</span>
+                  </div>
+                  <div class="ui-row">
+                    <span><span class="ui-key">1</span>codex</span>
+                    <span class="ui-badge">codex</span>
+                  </div>
+                  <div class="ui-row">
+                    <span><span class="ui-key">2</span>codex-plus</span>
+                    <span class="ui-badge mint">7%</span>
+                  </div>
+                  <div class="ui-row">
+                    <span><span class="ui-key">3</span>claude-work</span>
+                    <span class="ui-badge">82%</span>
+                  </div>
+                  <div class="ui-row">
+                    <span><span class="ui-key">4</span>agy</span>
+                    <span class="ui-badge">ready</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="ui-card">
+                <div class="ui-card-head">
+                  <strong>Working Panes by Project</strong>
+                  <span class="mono">[P] Panes · [p] Adopt dir</span>
+                </div>
+                <div class="proj-group">
+                  <div class="proj-title">
+                    <strong>payments-api</strong>
+                    <span>2 panes</span>
+                  </div>
+                  <div class="ui-list">
+                    <div class="ui-row">
+                      <span><span class="mono">#12</span> · claude-work</span>
+                      <span class="ui-badge mint">WORK</span>
+                    </div>
+                    <div class="ui-row selected">
+                      <span><span class="mono">#18</span> · codex-plus</span>
+                      <span class="ui-badge mint">APPR</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="proj-group">
+                  <div class="proj-title">
+                    <strong>t0</strong>
+                    <span>1 pane</span>
+                  </div>
+                  <div class="ui-list">
+                    <div class="ui-row">
+                      <span><span class="mono">#21</span> · agy</span>
+                      <span class="ui-badge">IDLE</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="ui-note">
+                  Zero-wrapper spawn: <code>t0</code> sets <code>T0_PROFILE</code> and <code>CODEX_HOME</code> / <code>CLAUDE_CONFIG_DIR</code> directly on the child process and never wraps CLI flags or prompts.
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 2: Project Chat -->
+          <div class="ui-panel" role="tabpanel" id="panel-ui-chat" aria-labelledby="tab-chat" hidden>
+            <div class="ui-card">
+              <div class="ui-card-head">
+                <strong>payments-api / #18 · codex-plus</strong>
+                <span class="ui-badge mint">APPR</span>
+              </div>
+              <div class="chat-box">
+                <div class="chat-entry">
+                  <div class="chat-entry-role user">You</div>
+                  <div>Check token expiry validation and tighten the clock skew tolerance to 30s.</div>
+                </div>
+                <div class="chat-entry">
+                  <div class="chat-entry-role">Assistant</div>
+                  <div>Found 120s leeway in <code>verify_jwt()</code>. Updating <code>src/auth.rs</code> and running auth tests.</div>
+                </div>
+                <div class="chat-entry">
+                  <div class="chat-tool">
+                    <span>[ok] apply_patch src/auth.rs</span>
+                    <span class="ui-badge mint">ok</span>
+                  </div>
+                </div>
+                <div class="chat-actions">
+                  <span class="mock-btn approve">Approve</span>
+                  <span class="mock-btn deny">Deny</span>
+                  <span class="mock-input">Send reply to pane #18…</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 3: Usage & Quotas -->
+          <div class="ui-panel" role="tabpanel" id="panel-ui-usage" aria-labelledby="tab-usage" hidden>
+            <div class="usage-grid">
+              <div class="ui-card">
+                <div class="ui-card-head">
+                  <strong>Live Quotas</strong>
+                  <span class="mono">80% warn · 95% pause</span>
+                </div>
+                <div class="quota-meter">
+                  <div class="quota-top">
+                    <span class="mono">codex-plus</span>
+                    <span class="mono" style="color:var(--mint);">7% · 7d · ok</span>
+                  </div>
+                  <div class="bar-track"><div class="bar-fill w-7"></div></div>
+                </div>
+                <div class="quota-meter">
+                  <div class="quota-top">
+                    <span class="mono">claude-work</span>
+                    <span class="mono" style="color:var(--ink);">82% · 5h · WARN</span>
+                  </div>
+                  <div class="bar-track"><div class="bar-fill warn w-82"></div></div>
+                </div>
+                <div class="quota-meter">
+                  <div class="quota-top">
+                    <span class="mono">codex-personal</span>
+                    <span class="mono" style="color:var(--coral);">96% · 5h · PAUSE</span>
+                  </div>
+                  <div class="bar-track"><div class="bar-fill pause w-96"></div></div>
+                </div>
+                <div class="ui-note">
+                  Recommended next codex profile: <code>codex-plus</code>
+                </div>
+              </div>
+
+              <div class="ui-card">
+                <div class="ui-card-head">
+                  <strong>14-Day Deduplicated SQLite Tokens</strong>
+                  <span class="mono">WAL</span>
+                </div>
+                <table class="mini-table">
+                  <thead>
+                    <tr>
+                      <th>Day</th>
+                      <th>Profile</th>
+                      <th class="num">Input</th>
+                      <th class="num">Output</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td class="mono">2026-12-28</td>
+                      <td>codex-plus</td>
+                      <td class="num">184,220</td>
+                      <td class="num">21,490</td>
+                    </tr>
+                    <tr>
+                      <td class="mono">2026-12-28</td>
+                      <td>claude-work</td>
+                      <td class="num">612,840</td>
+                      <td class="num">48,110</td>
+                    </tr>
+                    <tr>
+                      <td class="mono">2026-12-27</td>
+                      <td>codex-personal</td>
+                      <td class="num">940,105</td>
+                      <td class="num">63,400</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 4: Orchestrator + 2 Sub-Agents (A2A) -->
+          <div class="ui-panel" role="tabpanel" id="panel-ui-orch" aria-labelledby="tab-orch" hidden>
+            <div class="orch-grid">
+              <div class="ui-card">
+                <div class="ui-card-head">
+                  <strong>1 Orchestrator → 2 Sub-Agents</strong>
+                  <span class="mono">run: auth-refactor</span>
+                </div>
+                <div class="orch-node">
+                  <div class="orch-node-head">
+                    <strong>Sub-Agent 1 · jwt-claims</strong>
+                    <span class="ui-badge mint">running</span>
+                  </div>
+                  <div class="orch-node-meta">pane #14 · claude-work · wt/auth-jwt</div>
+                </div>
+                <div class="orch-node">
+                  <div class="orch-node-head">
+                    <strong>Sub-Agent 2 · auth-tests</strong>
+                    <span class="ui-badge mint">running</span>
+                  </div>
+                  <div class="orch-node-meta">pane #19 · codex-plus · wt/auth-tests</div>
+                </div>
+                <div class="ui-note">
+                  Each sub-agent runs in its own terminal pane and isolated git worktree with a SQLite lease.
+                </div>
+              </div>
+
+              <div class="ui-card">
+                <div class="ui-card-head">
+                  <strong>A2A Communication Log</strong>
+                  <span class="mono">SQLite WAL</span>
+                </div>
+                <div class="a2a-item">
+                  <div class="a2a-top">
+                    <span>ask #1 · Sub-Agent 1 (jwt-claims)</span>
+                    <span class="ui-badge">consumed</span>
+                  </div>
+                  <div>Keep refresh token TTL at 7d or tighten to 24h?</div>
+                </div>
+                <div class="a2a-item">
+                  <div class="a2a-top">
+                    <span>reply #2 · Orchestrator → #1</span>
+                    <span class="ui-badge mint">reply</span>
+                  </div>
+                  <div>Tighten to 24h and emit audit event on rotation.</div>
+                </div>
+                <div class="a2a-item">
+                  <div class="a2a-top">
+                    <span>done #3 · Sub-Agent 2 (auth-tests)</span>
+                    <span class="ui-badge mint">done</span>
+                  </div>
+                  <div>Added 14 integration assertions; cargo test passes.</div>
+                </div>
+                <div class="a2a-item">
+                  <div class="a2a-top">
+                    <span>gate-1 · Rollout check</span>
+                    <span class="ui-badge mint">resolved: merge-main</span>
+                  </div>
+                  <div>Merge both worktrees into main after CI?</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="sec" id="onboarding">
+      <div class="wrap">
+        <h2>How to use <span>t0 in 5 steps.</span></h2>
+        <p class="sec-lead">From discovery to parallel git worktrees and phone pairing. See <a class="link-plain" href="https://github.com/STiFLeR7/t0/blob/master/docs/getting-started.md">docs/getting-started.md</a> for full examples.</p>
+        <div class="steps-grid">
+          <div class="step-card">
+            <span class="step-num">01</span>
+            <h3>Discover profiles &amp; init</h3>
+            <p>Auto-detect Claude, Codex, and Antigravity home folders, terminal adapter, and Tailscale IP.</p>
+            <pre class="step-cmd">t0 init</pre>
+          </div>
+          <div class="step-card">
+            <span class="step-num">02</span>
+            <h3>Launch by project</h3>
+            <p>Open the sidebar, pick a dir with <code>[c]</code>, launch <code>1-6</code>, switch tabs (<code>[L]</code>/<code>[P]</code>/<code>[U]</code>/<code>[O]</code> or <code>[Tab]</code>), adopt pane dir with <code>[p]</code>, or open <code>[?]</code> guide.</p>
+            <pre class="step-cmd">t0 ui</pre>
+          </div>
+          <div class="step-card">
+            <span class="step-num">03</span>
+            <h3>Watch usage &amp; quotas</h3>
+            <p>Inspect deduplicated 14-day SQLite token totals and live <code>80% warn / 95% pause</code> quotas.</p>
+            <pre class="step-cmd">t0 usage --quotas</pre>
+          </div>
+          <div class="step-card">
+            <span class="step-num">04</span>
+            <h3>Orchestrate A2A sub-agents</h3>
+            <p>Create a run and tasks, spawn worktree sub-agents, exchange <code>ask/reply/done</code>, and watch <code>[O]</code>.</p>
+            <pre class="step-cmd">t0 orch run-create ...
+t0 orch task-create ...
+t0 orch spawn --worktree</pre>
+          </div>
+          <div class="step-card">
+            <span class="step-num">05</span>
+            <h3>Pair over Tailscale</h3>
+            <p>Start the daemon with an instant terminal QR code to control all 5 PWA tabs from your phone.</p>
+            <pre class="step-cmd">t0 daemon --qr</pre>
           </div>
         </div>
       </div>
@@ -450,7 +1139,7 @@
         </div>
         <div class="cut-white">
           <h2>Approve anywhere.</h2>
-          <p>Run <code>t0 daemon</code> in one terminal and <code>t0 pair</code> in another. Connect directly over Tailscale with bearer auth and no cloud relay.</p>
+          <p>Run <code>t0 daemon --qr</code> in a single command to start the daemon and print a pairing QR code. Connect over Tailscale (for example <code>100.64.0.10:7420</code>) with bearer auth and zero cloud relay.</p>
           <a class="btn-mint" href="https://github.com/STiFLeR7/t0/blob/master/docs/tailscale-mobile.md" rel="noopener">Tailscale setup</a>
         </div>
       </div>
@@ -486,6 +1175,7 @@
       <div>t0 · MIT License</div>
       <div class="foot-links">
         <a href="https://github.com/STiFLeR7/t0" rel="noopener">Source</a>
+        <a href="https://github.com/STiFLeR7/t0/blob/master/docs/getting-started.md" rel="noopener">Getting started</a>
         <a href="https://github.com/STiFLeR7/t0/blob/master/docs/architecture.md" rel="noopener">Architecture</a>
         <a href="https://github.com/STiFLeR7/t0/blob/master/docs/hooks.md" rel="noopener">Hooks</a>
         <a href="https://github.com/STiFLeR7/t0/blob/master/docs/security.md" rel="noopener">Security</a>
@@ -506,6 +1196,40 @@
         });
       });
     });
+
+    (function () {
+      var tabs = Array.prototype.slice.call(document.querySelectorAll('.ui-tab[role="tab"]'));
+      if (!tabs.length) return;
+
+      function activateTab(tab) {
+        tabs.forEach(function (btn) {
+          var selected = btn === tab;
+          btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+          btn.setAttribute('tabindex', selected ? '0' : '-1');
+          var panelId = btn.getAttribute('aria-controls');
+          var panel = panelId ? document.getElementById(panelId) : null;
+          if (panel) {
+            panel.hidden = !selected;
+          }
+        });
+      }
+
+      tabs.forEach(function (tab, idx) {
+        tab.addEventListener('click', function () {
+          activateTab(tab);
+        });
+        tab.addEventListener('keydown', function (ev) {
+          var nextIdx = null;
+          if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+          else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+          if (nextIdx !== null) {
+            ev.preventDefault();
+            tabs[nextIdx].focus();
+            activateTab(tabs[nextIdx]);
+          }
+        });
+      });
+    })();
   </script>
 </body>
 </html>

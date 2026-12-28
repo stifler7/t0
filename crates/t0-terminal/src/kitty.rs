@@ -1,4 +1,7 @@
-use crate::{Capabilities, PaneInfo, SplitDirection, TerminalBackend, classify_title};
+use crate::{
+    Capabilities, PaneInfo, PaneKind, SplitDirection, TerminalBackend, classify_screen_text,
+    classify_title,
+};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::io::Write;
@@ -100,7 +103,13 @@ impl TerminalBackend for KittyBackend {
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false);
                             let is_self = self.self_pane.as_deref() == Some(pid.as_str());
-                            let kind = classify_title(&title, is_self);
+                            let mut kind = classify_title(&title, is_self);
+                            if kind == PaneKind::BusyShell
+                                && let Ok(tail) = self.get_text(&pid, Some(-25), false)
+                                && let Some(refined) = classify_screen_text(&tail)
+                            {
+                                kind = refined;
+                            }
                             panes.push(PaneInfo {
                                 pane_id: pid,
                                 tab_id: tid.clone(),

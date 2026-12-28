@@ -2,18 +2,19 @@ mod daemon;
 
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use t0_agents::{
-    fetch_live_quotas, handle_hook_stdin, install_hooks, read_recent_transcript,
+    GuardrailLevel, fetch_live_quotas, handle_hook_stdin, install_hooks, read_recent_transcript,
     recommend_next_profile, scan_all_profiles, uninstall_hooks,
 };
 use t0_bots::{default_bots_dir, discover_bots, init_sample_bot};
 use t0_core::{T0Config, expand_tilde, tailscale_ip};
 use t0_orch::{OrchEngine, SpawnWorkerRequest};
 use t0_server::{load_or_create_token, pairing_url, render_pairing_qr};
-use t0_store::Store;
-use t0_terminal::{PaneKind, SplitDirection, detect_backend};
+use t0_store::{PaneStateRecord, Store};
+use t0_terminal::{PaneInfo, PaneKind, SplitDirection, detect_backend};
 
 #[derive(Parser)]
 #[command(
@@ -50,6 +51,9 @@ enum Commands {
         /// Port (default from config.toml: 7420)
         #[arg(long)]
         port: Option<u16>,
+        /// Print Mobile PWA pairing QR code on startup when bound to Tailscale
+        #[arg(long)]
+        qr: bool,
     },
     /// Print Mobile PWA Tailscale URL and terminal QR code
     Pair {
@@ -72,6 +76,8 @@ enum Commands {
         json: bool,
         #[arg(long)]
         quotas: bool,
+        #[arg(long)]
+        reset: bool,
     },
     /// Read-only transcript lens for a profile's most recent session JSONL
     Chat {
@@ -203,6 +209,20 @@ enum OrchAction {
         #[arg(long)]
         resolution: String,
     },
+    /// List A2A ask/reply/done/failed messages for an orchestration run
+    Messages {
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List worker dispatches for an orchestration run
+    Dispatches {
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -229,11 +249,15 @@ fn main() -> Result<()> {
     match cli.command.unwrap_or(Commands::Ui { workdir: None }) {
         Commands::Init { force } => cmd_init(cfg_override, force),
         Commands::Ui { workdir } => cmd_ui(cfg_override, workdir),
-        Commands::Daemon { bind, port } => cmd_daemon(cfg_override, bind, port),
+        Commands::Daemon { bind, port, qr } => cmd_daemon(cfg_override, bind, port, qr),
         Commands::Pair { port } => cmd_pair(cfg_override, port),
         Commands::Hook { provider } => cmd_hook(cfg_override, &provider),
         Commands::Hooks { action } => cmd_hooks(cfg_override, action),
-        Commands::Usage { json, quotas } => cmd_usage(cfg_override, json, quotas),
+        Commands::Usage {
+            json,
+            quotas,
+            reset,
+        } => cmd_usage(cfg_override, json, quotas, reset),
         Commands::Chat {
             profile,
             limit,
@@ -285,6 +309,11 @@ fn cmd_init(config_override: Option<&Path>, force: bool) -> Result<()> {
             .map(|ip| format!("{ip}:{}", cfg.server.port))
             .unwrap_or_else(|| "not detected (localhost only)".into())
     );
+    println!("\nNext steps:");
+    println!("  1. t0 ui           (press ? for interactive guide)");
+    println!("  2. t0 usage --quotas");
+    println!("  3. t0 orch --help  (1 orchestrator + sub-agents + A2A)");
+    println!("  4. t0 daemon --qr  (Tailscale mobile)");
     Ok(())
 }
 
@@ -302,12 +331,13 @@ fn cmd_daemon(
     config_override: Option<&Path>,
     bind: Option<String>,
     port: Option<u16>,
+    qr: bool,
 ) -> Result<()> {
     let (cfg, _) = T0Config::load_or_discover(config_override)?;
     let store = Arc::new(open_store(&cfg)?);
     let backend: Arc<dyn t0_terminal::TerminalBackend> =
         Arc::from(detect_backend(&cfg.general.terminal));
-    daemon::run_daemon(cfg, backend, store, bind.as_deref(), port)
+    daemon::run_daemon(cfg, backend, store, bind.as_deref(), port, qr)
 }
 
 fn cmd_pair(config_override: Option<&Path>, port_override: Option<u16>) -> Result<()> {
@@ -361,9 +391,22 @@ fn cmd_hooks(config_override: Option<&Path>, action: HooksAction) -> Result<()> 
     Ok(())
 }
 
-fn cmd_usage(config_override: Option<&Path>, json_out: bool, include_quotas: bool) -> Result<()> {
+fn cmd_usage(
+    config_override: Option<&Path>,
+    json_out: bool,
+    include_quotas: bool,
+    reset: bool,
+) -> Result<()> {
     let (cfg, _) = T0Config::load_or_discover(config_override)?;
     let store = open_store(&cfg)?;
+    if reset {
+        store.reset_usage()?;
+        if json_out {
+            eprintln!("Reset usage checkpoints and daily totals.");
+        } else {
+            println!("Reset usage checkpoints and daily totals.");
+        }
+    }
     let summary = scan_all_profiles(&cfg, &store)?;
     let daily = store.list_usage_daily(14)?;
     let quotas = if include_quotas {
@@ -409,17 +452,27 @@ fn cmd_usage(config_override: Option<&Path>, json_out: bool, include_quotas: boo
             );
         }
     }
-    if !quotas.is_empty() {
+    if include_quotas {
         println!("\nLive Quotas:");
-        for q in &quotas {
-            println!(
-                "  {:<16} {:<6} {:>5.1}%  [{:?}]  src={}",
-                q.profile, q.window_name, q.used_percent, q.guardrail, q.source
-            );
-        }
-        for prov in ["codex", "claude", "agy"] {
-            if let Some(rec) = recommend_next_profile(prov, &cfg.profiles, &quotas) {
-                println!("Recommended {prov} profile: {}", rec.name);
+        if quotas.is_empty() {
+            println!("  (no live quotas available)");
+        } else {
+            for q in &quotas {
+                let guardrail = match q.guardrail {
+                    GuardrailLevel::Ok => "ok",
+                    GuardrailLevel::Warn => "warn",
+                    GuardrailLevel::Pause => "pause",
+                };
+                let stale = if q.stale { "  [stale]" } else { "" };
+                println!(
+                    "  {:<16} {:<10} {:>5.1}%  [{}]{}  src={}",
+                    q.profile, q.window_name, q.used_percent, guardrail, stale, q.source
+                );
+            }
+            for prov in ["codex", "claude", "agy"] {
+                if let Some(rec) = recommend_next_profile(prov, &cfg.profiles, &quotas) {
+                    println!("Recommended {prov} profile: {}", rec.name);
+                }
             }
         }
     }
@@ -605,6 +658,44 @@ fn cmd_orch(config_override: Option<&Path>, action: OrchAction) -> Result<()> {
             let g = engine.gate_resolve(&id, &resolution)?;
             println!("{}", serde_json::to_string_pretty(&g)?);
         }
+        OrchAction::Messages { run, json } => {
+            let msgs = store.list_messages(&run, false)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&msgs)?);
+            } else if msgs.is_empty() {
+                println!("No messages for run '{run}'.");
+            } else {
+                for m in msgs {
+                    let task = m.task_id.as_deref().unwrap_or("-");
+                    let reply_tag = m.reply_to.map(|r| format!(" ->#{r}")).unwrap_or_default();
+                    let state = if m.consumed { "read" } else { "new" };
+                    println!(
+                        "#{:<4} {:<6} task={:<12} [{}]{} {}",
+                        m.id, m.kind, task, state, reply_tag, m.body
+                    );
+                }
+            }
+        }
+        OrchAction::Dispatches { run, json } => {
+            let dispatches = store.list_dispatches(&run)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&dispatches)?);
+            } else if dispatches.is_empty() {
+                println!("No dispatches for run '{run}'.");
+            } else {
+                for d in dispatches {
+                    println!(
+                        "{:<24} task={:<12} profile={:<14} pane={} branch={} status={}",
+                        d.id,
+                        d.task_id,
+                        d.profile,
+                        d.pane_id.as_deref().unwrap_or("-"),
+                        d.branch.as_deref().unwrap_or("-"),
+                        d.status
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -653,10 +744,46 @@ fn cmd_bot(action: BotAction) -> Result<()> {
     Ok(())
 }
 
+fn load_pane_states(cfg: &T0Config) -> Vec<PaneStateRecord> {
+    let db_path = expand_tilde(&cfg.general.db_path);
+    if !db_path.exists() {
+        return Vec::new();
+    }
+    Store::open(&db_path)
+        .and_then(|s| s.list_pane_states())
+        .unwrap_or_default()
+}
+
+fn merge_pane_states(panes: &mut [PaneInfo], states: &[PaneStateRecord]) {
+    let state_map: HashMap<&str, &PaneStateRecord> =
+        states.iter().map(|s| (s.pane_id.as_str(), s)).collect();
+    for pane in panes {
+        if matches!(pane.kind, PaneKind::Sidebar | PaneKind::Agent(_)) {
+            continue;
+        }
+        if let Some(st) = state_map.get(pane.pane_id.as_str())
+            && matches!(
+                st.state.as_str(),
+                "working" | "waiting_approval" | "waiting_question"
+            )
+        {
+            let label = st
+                .provider
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| st.profile.clone().filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| "agent".to_string());
+            pane.kind = PaneKind::Agent(label);
+        }
+    }
+}
+
 fn cmd_panes(config_override: Option<&Path>, json: bool) -> Result<()> {
     let (cfg, _) = T0Config::load_or_discover(config_override)?;
     let backend = detect_backend(&cfg.general.terminal);
-    let panes = backend.list_panes()?;
+    let mut panes = backend.list_panes()?;
+    let states = load_pane_states(&cfg);
+    merge_pane_states(&mut panes, &states);
     if json {
         println!("{}", serde_json::to_string_pretty(&panes)?);
         return Ok(());
@@ -684,7 +811,9 @@ fn cmd_panes(config_override: Option<&Path>, json: bool) -> Result<()> {
 fn cmd_status(config_override: Option<&Path>, bar: bool) -> Result<()> {
     let (cfg, _) = T0Config::load_or_discover(config_override)?;
     let backend = detect_backend(&cfg.general.terminal);
-    let panes = backend.list_panes().unwrap_or_default();
+    let mut panes = backend.list_panes().unwrap_or_default();
+    let states = load_pane_states(&cfg);
+    merge_pane_states(&mut panes, &states);
     let agents = panes
         .iter()
         .filter(|p| matches!(p.kind, PaneKind::Agent(_)))
@@ -730,4 +859,67 @@ fn cmd_info(config_override: Option<&Path>) -> Result<()> {
         tailscale_ip().unwrap_or_else(|| "none".into())
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_pane(id: &str, kind: PaneKind) -> PaneInfo {
+        PaneInfo {
+            pane_id: id.to_string(),
+            tab_id: "0".to_string(),
+            window_id: "0".to_string(),
+            title: "pwsh".to_string(),
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            is_active: false,
+            kind,
+        }
+    }
+
+    fn mk_state(
+        id: &str,
+        state: &str,
+        provider: Option<&str>,
+        profile: Option<&str>,
+    ) -> PaneStateRecord {
+        PaneStateRecord {
+            pane_id: id.to_string(),
+            profile: profile.map(str::to_string),
+            provider: provider.map(str::to_string),
+            cwd: None,
+            state: state.to_string(),
+            reason: None,
+            session_file: None,
+            updated_at: 100,
+        }
+    }
+
+    #[test]
+    fn merge_pane_states_promotes_active_hook_panes_without_clobbering_sidebar_or_idle() {
+        let mut panes = vec![
+            mk_pane("1", PaneKind::Sidebar),
+            mk_pane("2", PaneKind::IdleShell),
+            mk_pane("3", PaneKind::BusyShell),
+            mk_pane("4", PaneKind::IdleShell),
+            mk_pane("5", PaneKind::Agent("codex".into())),
+        ];
+        let states = vec![
+            mk_state("1", "working", Some("claude"), None),
+            mk_state("2", "waiting_approval", Some("claude"), Some("claude-work")),
+            mk_state("3", "working", None, Some("codex-plus")),
+            mk_state("4", "done", Some("claude"), None),
+            mk_state("5", "idle", Some("codex"), None),
+        ];
+
+        merge_pane_states(&mut panes, &states);
+
+        assert_eq!(panes[0].kind, PaneKind::Sidebar);
+        assert_eq!(panes[1].kind, PaneKind::Agent("claude".into()));
+        assert_eq!(panes[2].kind, PaneKind::Agent("codex-plus".into()));
+        assert_eq!(panes[3].kind, PaneKind::IdleShell);
+        assert_eq!(panes[4].kind, PaneKind::Agent("codex".into()));
+    }
 }

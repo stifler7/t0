@@ -33,28 +33,35 @@
           <span class="conn-dot"></span>
           <span id="conn-label">Disconnected</span>
         </span>
+        <button id="btn-guide-open" class="btn btn-icon" type="button" aria-label="How to use t0" title="How to use t0">?</button>
         <button id="btn-spawn-open" class="btn btn-primary" type="button">New agent</button>
       </div>
     </header>
 
     <main class="main">
-      <section id="panel-agents" class="panel active" aria-label="Panes">
+      <section id="panel-agents" class="panel active" aria-label="Agents">
         <div class="section-header">
-          <h1 class="section-title">Panes</h1>
+          <h1 class="section-title">Agents</h1>
           <span id="agents-count" class="count-label tabular">0 panes</span>
+        </div>
+        <div id="agents-project-filters" class="filter-pills" role="tablist" aria-label="Filter panes by project"></div>
+        <div id="agents-project-bar" class="project-launch-bar" hidden>
+          <span id="agents-project-cwd" class="meta-label mono"></span>
+          <button id="btn-launch-project" class="btn btn-primary btn-sm" type="button">+ Launch</button>
         </div>
         <div id="agents-list" class="row-list">
           <div class="empty-state">Loading panes…</div>
         </div>
       </section>
 
-      <section id="panel-chat" class="panel" aria-label="Transcript">
+      <section id="panel-chat" class="panel" aria-label="Chat">
         <div class="pane-bar">
           <select id="chat-pane-select" class="select" aria-label="Select pane"></select>
         </div>
+        <div id="chat-pane-subtitle" class="pane-subtitle mono" hidden></div>
         <div class="approval-bar">
-          <button id="btn-approve" class="btn btn-approve" type="button">Approve</button>
-          <button id="btn-deny" class="btn btn-deny" type="button">Deny</button>
+          <button id="btn-approve" class="btn btn-approve" type="button" disabled>Approve</button>
+          <button id="btn-deny" class="btn btn-deny" type="button" disabled>Deny</button>
         </div>
         <div id="chat-stream" class="chat-stream">
           <div class="empty-state">Select a pane.</div>
@@ -62,6 +69,50 @@
         <div class="reply-bar">
           <input id="chat-reply-input" class="input" type="text" placeholder="Reply" autocomplete="off">
           <button id="btn-chat-send" class="btn btn-primary" type="button">Send</button>
+        </div>
+      </section>
+
+      <section id="panel-orch" class="panel" aria-label="Orchestrator">
+        <div class="section-header">
+          <h2 class="section-title">Orchestrator</h2>
+          <div class="section-actions">
+            <span id="orch-count" class="count-label tabular">0 runs</span>
+            <button id="btn-orch-refresh" class="btn btn-sm" type="button">Refresh</button>
+          </div>
+        </div>
+        <div id="orch-empty" class="card orch-empty" hidden>
+          <p class="orch-empty-title">No active orchestration runs.</p>
+          <p class="orch-empty-note">Start a 1-orchestrator + sub-agent run from your terminal:</p>
+          <pre class="code-block mono">t0 orch run-create --id auth --name "Auth Refactor" --objective "Split JWT and tests"
+t0 orch task-create --id jwt --run auth --name "JWT module" --spec "Update token expiry"
+t0 orch spawn --task jwt --profile claude-work --worktree</pre>
+        </div>
+        <div id="orch-content" class="orch-stack">
+          <datalist id="orch-repo-list"></datalist>
+          <div class="orch-section">
+            <div class="section-header">
+              <h3 class="subsection-title">Orchestrator &amp; Sub-Agents</h3>
+            </div>
+            <div id="orch-runs" class="list-stack">
+              <div class="empty-state">Loading runs…</div>
+            </div>
+          </div>
+          <div class="orch-section">
+            <div class="section-header">
+              <h3 class="subsection-title">A2A Communications</h3>
+            </div>
+            <div id="orch-messages" class="list-stack">
+              <div class="empty-state">No A2A messages yet.</div>
+            </div>
+          </div>
+          <div class="orch-section">
+            <div class="section-header">
+              <h3 class="subsection-title">Decision Gates</h3>
+            </div>
+            <div id="orch-gates" class="list-stack">
+              <div class="empty-state">No decision gates.</div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -111,15 +162,6 @@
           </table>
         </div>
       </section>
-
-      <section id="panel-bots" class="panel" aria-label="Bots">
-        <div class="section-header">
-          <h2 class="section-title">Bots</h2>
-        </div>
-        <div id="bots-list" class="list-stack">
-          <div class="empty-state">Loading bots…</div>
-        </div>
-      </section>
     </main>
 
     <nav class="tabbar" aria-label="Primary navigation">
@@ -135,6 +177,17 @@
           <path d="M21 12a8 8 0 0 1-8 8H5l-2 2V12a8 8 0 1 1 18 0Z"></path>
         </svg>
         <span>Chat</span>
+      </button>
+      <button class="tab-btn" type="button" data-tab="orch">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="6" cy="6" r="2.5"></circle>
+          <circle cx="18" cy="8" r="2.5"></circle>
+          <circle cx="18" cy="18" r="2.5"></circle>
+          <path d="M8.5 6.8H13a2 2 0 0 1 2 2v6.7"></path>
+          <path d="M15 8h.5"></path>
+          <path d="M15 18h.5"></path>
+        </svg>
+        <span>Orch</span>
       </button>
       <button class="tab-btn" type="button" data-tab="term">
         <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -153,15 +206,6 @@
         </svg>
         <span>Usage</span>
       </button>
-      <button class="tab-btn" type="button" data-tab="bots">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <rect x="4" y="7" width="16" height="12" rx="2"></rect>
-          <path d="M12 3v4"></path>
-          <path d="M9 12h.01"></path>
-          <path d="M15 12h.01"></path>
-        </svg>
-        <span>Bots</span>
-      </button>
     </nav>
   </div>
 
@@ -170,9 +214,14 @@
       <div class="modal-header">
         <span id="spawn-title" class="modal-title">New agent</span>
       </div>
+      <div id="spawn-profiles-wrap" class="field" hidden>
+        <span class="field-label">Quick profiles</span>
+        <div id="spawn-profile-chips" class="chip-row"></div>
+      </div>
+      <div id="spawn-profiles-note" class="field-note" hidden></div>
       <div class="field">
         <label for="spawn-profile">Profile</label>
-        <input id="spawn-profile" class="input mono" type="text" placeholder="claude, codex, agy" required>
+        <input id="spawn-profile" class="input mono" type="text" placeholder="Enter configured profile name" required>
       </div>
       <div class="field">
         <label for="spawn-workdir">Directory</label>
@@ -184,9 +233,40 @@
       </div>
       <div class="modal-footer">
         <button id="btn-spawn-cancel" class="btn btn-ghost" type="button">Cancel</button>
-        <button class="btn btn-primary" type="submit">Start</button>
+        <button id="btn-spawn-submit" class="btn btn-primary" type="submit">Start</button>
       </div>
     </form>
+  </div>
+
+  <div id="guide-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="guide-title">
+    <div class="modal modal-guide">
+      <div class="modal-header modal-header-row">
+        <span id="guide-title" class="modal-title">How to use t0</span>
+        <button id="btn-guide-close" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+      <div class="guide-list">
+        <div class="guide-item">
+          <strong class="guide-heading">5 Live Tabs</strong>
+          <p class="guide-text">Switch between <strong>Agents</strong> (project panes &amp; launch), <strong>Chat</strong> (JSONL transcript &amp; approvals), <strong>Orch</strong> (orchestrator + sub-agents A2A), <strong>Terminal</strong> (raw screen &amp; soft keys), and <strong>Usage</strong> (quotas &amp; daily tokens).</p>
+        </div>
+        <div class="guide-item">
+          <strong class="guide-heading">Project-wise Launch &amp; Chat</strong>
+          <p class="guide-text">Filter panes by project pill, tap <code>+ Launch in &lt;project&gt;</code> to pre-fill the directory, and pick a profile chip. Chat groups panes by project and displays the active project and profile.</p>
+        </div>
+        <div class="guide-item">
+          <strong class="guide-heading">Live Usage Quotas</strong>
+          <p class="guide-text">Tracks incremental JSONL tokens in SQLite and flags live provider quotas at <span class="mono">80% warn</span> and <span class="mono">95% pause</span>.</p>
+        </div>
+        <div class="guide-item">
+          <strong class="guide-heading">1 Orchestrator + Sub-Agents (A2A)</strong>
+          <p class="guide-text">Monitor DAG tasks and git worktree dispatches, jump straight to any sub-agent's Chat or Terminal, spawn ready tasks, reply inline to <code>ask</code> messages, and resolve decision gates.</p>
+        </div>
+        <div class="guide-item">
+          <strong class="guide-heading">Tailscale Pairing</strong>
+          <p class="guide-text">Start the daemon with a terminal QR code in one command: <code>t0 daemon --qr</code> (or run <code>t0 pair</code> in a second terminal).</p>
+        </div>
+      </div>
+    </div>
   </div>
 
   <div id="auth-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="auth-title">
@@ -195,7 +275,7 @@
         <span id="auth-title" class="modal-title">Pair with t0</span>
       </div>
       <p id="auth-note" class="auth-note">
-        Scan the QR code from <code>t0 pair</code> or enter your token.
+        Scan the QR code from <code>t0 daemon --qr</code> or <code>t0 pair</code>, or enter your token.
       </p>
       <div class="field">
         <label for="auth-token-input">Token</label>

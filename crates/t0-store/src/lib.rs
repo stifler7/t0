@@ -283,6 +283,40 @@ impl Store {
     // ---------------------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
+    fn upsert_pane_state_with_conn(
+        conn: &Connection,
+        pane_id: &str,
+        profile: Option<&str>,
+        provider: Option<&str>,
+        cwd: Option<&str>,
+        state: &str,
+        reason: Option<&str>,
+        session_file: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO pane_states (pane_id, profile, provider, cwd, state, reason, session_file, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(pane_id) DO UPDATE SET
+                session_file = CASE
+                    WHEN (excluded.profile IS NOT NULL AND (pane_states.profile IS NULL OR pane_states.profile != excluded.profile))
+                      OR (excluded.provider IS NOT NULL AND (pane_states.provider IS NULL OR pane_states.provider != excluded.provider))
+                    THEN excluded.session_file
+                    ELSE COALESCE(excluded.session_file, pane_states.session_file)
+                END,
+                profile = COALESCE(excluded.profile, pane_states.profile),
+                provider = COALESCE(excluded.provider, pane_states.provider),
+                cwd = COALESCE(excluded.cwd, pane_states.cwd),
+                state = excluded.state,
+                reason = excluded.reason,
+                updated_at = excluded.updated_at",
+            params![pane_id, profile, provider, cwd, state, reason, session_file, now],
+        )
+        .context("upserting pane state")?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_pane_state(
         &self,
         pane_id: &str,
@@ -295,21 +329,17 @@ impl Store {
     ) -> Result<()> {
         let now = now_secs();
         let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO pane_states (pane_id, profile, provider, cwd, state, reason, session_file, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(pane_id) DO UPDATE SET
-                profile = COALESCE(excluded.profile, pane_states.profile),
-                provider = COALESCE(excluded.provider, pane_states.provider),
-                cwd = COALESCE(excluded.cwd, pane_states.cwd),
-                state = excluded.state,
-                reason = excluded.reason,
-                session_file = COALESCE(excluded.session_file, pane_states.session_file),
-                updated_at = excluded.updated_at",
-            params![pane_id, profile, provider, cwd, state, reason, session_file, now],
+        Self::upsert_pane_state_with_conn(
+            &conn,
+            pane_id,
+            profile,
+            provider,
+            cwd,
+            state,
+            reason,
+            session_file,
+            now,
         )
-        .context("upserting pane state")?;
-        Ok(())
     }
 
     pub fn list_pane_states(&self) -> Result<Vec<PaneStateRecord>> {
@@ -376,18 +406,16 @@ impl Store {
             .context("starting hook ingest transaction")?;
 
         if let (Some(pid), Some(st)) = (pane_id, state) {
-            tx.execute(
-                "INSERT INTO pane_states (pane_id, profile, provider, cwd, state, reason, session_file, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(pane_id) DO UPDATE SET
-                    profile = COALESCE(excluded.profile, pane_states.profile),
-                    provider = COALESCE(excluded.provider, pane_states.provider),
-                    cwd = COALESCE(excluded.cwd, pane_states.cwd),
-                    state = excluded.state,
-                    reason = excluded.reason,
-                    session_file = COALESCE(excluded.session_file, pane_states.session_file),
-                    updated_at = excluded.updated_at",
-                params![pid, profile, provider, cwd, st, reason, session_file, now],
+            Self::upsert_pane_state_with_conn(
+                &tx,
+                pid,
+                profile,
+                provider,
+                cwd,
+                st,
+                reason,
+                session_file,
+                now,
             )
             .context("upserting pane state in hook ingest")?;
         }
@@ -601,6 +629,20 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Atomically clears `usage_checkpoints` and `usage_daily` so a subsequent scan starts from byte 0.
+    pub fn reset_usage(&self) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting reset_usage transaction")?;
+        tx.execute("DELETE FROM usage_checkpoints", [])
+            .context("clearing usage_checkpoints")?;
+        tx.execute("DELETE FROM usage_daily", [])
+            .context("clearing usage_daily")?;
+        tx.commit().context("committing reset_usage")?;
+        Ok(())
     }
 
     // ---------------------------------------------------------------------
@@ -950,19 +992,7 @@ impl Store {
              ORDER BY d.started_at ASC, d.id ASC",
         )?;
         let rows = stmt
-            .query_map(params![run_id], |row| {
-                Ok(DispatchRecord {
-                    id: row.get(0)?,
-                    task_id: row.get(1)?,
-                    pane_id: row.get(2)?,
-                    profile: row.get(3)?,
-                    worktree_path: row.get(4)?,
-                    branch: row.get(5)?,
-                    status: row.get(6)?,
-                    started_at: row.get(7)?,
-                    finished_at: row.get(8)?,
-                })
-            })?
+            .query_map(params![run_id], row_to_dispatch)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -1127,28 +1157,14 @@ impl Store {
         };
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt
-            .query_map(params![run_id], |row| {
-                let opts_raw: Option<String> = row.get(5)?;
-                let options = opts_raw.and_then(|s| serde_json::from_str(&s).ok());
-                let consumed_int: i64 = row.get(7)?;
-                Ok(MessageRecord {
-                    id: row.get(0)?,
-                    run_id: row.get(1)?,
-                    task_id: row.get(2)?,
-                    kind: row.get(3)?,
-                    body: row.get(4)?,
-                    options,
-                    reply_to: row.get(6)?,
-                    consumed: consumed_int != 0,
-                    created_at: row.get(8)?,
-                })
-            })?
+            .query_map(params![run_id], row_to_message)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
     /// Atomically verifies `reply_to` is an unconsumed `ask` message belonging to `run_id`,
-    /// marks it consumed, and inserts the reply.
+    /// verifies any supplied `task_id` matches the ask's `task_id` (or inherits it when `None`),
+    /// marks the ask consumed, and inserts the reply.
     pub fn reply_to_ask_atomic(
         &self,
         run_id: &str,
@@ -1161,6 +1177,30 @@ impl Store {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("starting reply transaction")?;
+
+        let ask_task_id: Option<Option<String>> = tx
+            .query_row(
+                "SELECT task_id FROM messages WHERE id = ?1 AND run_id = ?2 AND kind = 'ask' AND consumed = 0",
+                params![reply_to, run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("looking up ask message")?;
+
+        let Some(resolved_task_id) = ask_task_id else {
+            bail!(
+                "ask message #{reply_to} not found, belongs to another run, or is already consumed"
+            );
+        };
+
+        if let Some(supplied) = task_id
+            && resolved_task_id.as_deref() != Some(supplied)
+        {
+            bail!(
+                "invalid task_id '{supplied}' for ask message #{reply_to} (expected {:?})",
+                resolved_task_id
+            );
+        }
 
         let consumed = tx
             .execute(
@@ -1179,7 +1219,7 @@ impl Store {
         tx.execute(
             "INSERT INTO messages (run_id, task_id, kind, body, options_json, reply_to, consumed, created_at)
              VALUES (?1, ?2, 'reply', ?3, NULL, ?4, 0, ?5)",
-            params![run_id, task_id, body, reply_to, now],
+            params![run_id, resolved_task_id.as_deref(), body, reply_to, now],
         )
         .context("inserting reply message")?;
         let id = tx.last_insert_rowid();
@@ -1264,6 +1304,12 @@ impl Store {
             );
         }
 
+        if !gate.options.is_empty() && !gate.options.iter().any(|o| o == resolution) {
+            bail!(
+                "decision gate '{id}' resolution '{resolution}' is not one of the declared options"
+            );
+        }
+
         let updated = tx
             .execute(
                 "UPDATE decision_gates
@@ -1295,6 +1341,116 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
+
+    /// Reads all five orchestration collections in a single consistent SQLite transaction.
+    #[allow(clippy::type_complexity)]
+    pub fn orch_snapshot(
+        &self,
+    ) -> Result<(
+        Vec<RunRecord>,
+        Vec<TaskRecord>,
+        Vec<DispatchRecord>,
+        Vec<MessageRecord>,
+        Vec<DecisionGateRecord>,
+    )> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .context("starting orch_snapshot transaction")?;
+
+        let runs = {
+            let mut stmt = tx.prepare(
+                "SELECT id, name, objective, status, created_at
+                 FROM runs
+                 ORDER BY created_at DESC, id ASC",
+            )?;
+            stmt.query_map([], |row| {
+                Ok(RunRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    objective: row.get(2)?,
+                    status: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let tasks = {
+            let mut stmt = tx.prepare(
+                "SELECT id, run_id, name, spec, deps_json, status, owner_dispatch_id, lease_expires_at, summary, updated_at
+                 FROM tasks
+                 ORDER BY updated_at ASC, id ASC",
+            )?;
+            stmt.query_map([], row_to_task)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let dispatches = {
+            let mut stmt = tx.prepare(
+                "SELECT id, task_id, pane_id, profile, worktree_path, branch, status, started_at, finished_at
+                 FROM dispatches
+                 ORDER BY started_at ASC, id ASC",
+            )?;
+            stmt.query_map([], row_to_dispatch)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let messages = {
+            let mut stmt = tx.prepare(
+                "SELECT id, run_id, task_id, kind, body, options_json, reply_to, consumed, created_at
+                 FROM messages
+                 ORDER BY id ASC",
+            )?;
+            stmt.query_map([], row_to_message)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let gates = {
+            let mut stmt = tx.prepare(
+                "SELECT id, run_id, task_id, question, options_json, resolution, resolved_at, created_at
+                 FROM decision_gates
+                 ORDER BY created_at ASC, id ASC",
+            )?;
+            stmt.query_map([], row_to_gate)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        tx.commit()
+            .context("committing orch_snapshot transaction")?;
+        Ok((runs, tasks, dispatches, messages, gates))
+    }
+}
+
+fn row_to_dispatch(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchRecord> {
+    Ok(DispatchRecord {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        pane_id: row.get(2)?,
+        profile: row.get(3)?,
+        worktree_path: row.get(4)?,
+        branch: row.get(5)?,
+        status: row.get(6)?,
+        started_at: row.get(7)?,
+        finished_at: row.get(8)?,
+    })
+}
+
+fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
+    let opts_raw: Option<String> = row.get(5)?;
+    let options = opts_raw.and_then(|s| serde_json::from_str(&s).ok());
+    let consumed_int: i64 = row.get(7)?;
+    Ok(MessageRecord {
+        id: row.get(0)?,
+        run_id: row.get(1)?,
+        task_id: row.get(2)?,
+        kind: row.get(3)?,
+        body: row.get(4)?,
+        options,
+        reply_to: row.get(6)?,
+        consumed: consumed_int != 0,
+        created_at: row.get(8)?,
+    })
 }
 
 fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
@@ -1626,5 +1782,232 @@ mod tests {
         assert_eq!(daily.len(), 1);
         assert_eq!(daily[0].input_tokens, 100);
         assert_eq!(daily[0].output_tokens, 20);
+    }
+
+    #[test]
+    fn test_reset_usage_clears_checkpoints_and_daily_rows() {
+        let store = Store::open_in_memory().unwrap();
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let deltas = vec![(today.clone(), 250, 75, 30, 10)];
+
+        assert!(
+            store
+                .commit_usage_scan_atomic("session.jsonl", 0, 1024, 42, "codex", "codex", &deltas)
+                .unwrap()
+        );
+        assert!(store.get_checkpoint("session.jsonl").unwrap().is_some());
+        assert_eq!(store.list_usage_daily(7).unwrap().len(), 1);
+
+        // Reset clears both tables atomically.
+        store.reset_usage().unwrap();
+        assert!(store.get_checkpoint("session.jsonl").unwrap().is_none());
+        assert!(store.list_usage_daily(7).unwrap().is_empty());
+
+        // Subsequent scan can restart from byte 0 without hitting stale checkpoint conflict.
+        assert!(
+            store
+                .commit_usage_scan_atomic("session.jsonl", 0, 1024, 42, "codex", "codex", &deltas)
+                .unwrap()
+        );
+        let daily = store.list_usage_daily(7).unwrap();
+        assert_eq!(daily.len(), 1);
+        assert_eq!(daily[0].input_tokens, 250);
+        assert_eq!(daily[0].output_tokens, 75);
+    }
+
+    #[test]
+    fn test_pane_identity_change_clears_stale_session_file() {
+        let store = Store::open_in_memory().unwrap();
+
+        // Initial Claude session maps mapped-a.jsonl.
+        store
+            .ingest_hook_atomic(
+                Some("pane-1"),
+                Some("claude-work"),
+                Some("claude"),
+                Some("/repo"),
+                Some("working"),
+                None,
+                Some("mapped-a.jsonl"),
+                Some("PreToolUse"),
+                "{}",
+            )
+            .unwrap();
+
+        // Same profile/provider without session_file preserves mapped-a.jsonl.
+        store
+            .upsert_pane_state(
+                "pane-1",
+                Some("claude-work"),
+                Some("claude"),
+                None,
+                "idle",
+                None,
+                None,
+            )
+            .unwrap();
+        let st1 = store
+            .list_pane_states()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.pane_id == "pane-1")
+            .unwrap();
+        assert_eq!(st1.session_file.as_deref(), Some("mapped-a.jsonl"));
+
+        // Reused pane changes to codex without session_file -> clears stale session_file to None.
+        store
+            .ingest_hook_atomic(
+                Some("pane-1"),
+                Some("codex-plus"),
+                Some("codex"),
+                Some("/repo"),
+                Some("working"),
+                None,
+                None,
+                Some("Start"),
+                "{}",
+            )
+            .unwrap();
+        let st2 = store
+            .list_pane_states()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.pane_id == "pane-1")
+            .unwrap();
+        assert_eq!(st2.profile.as_deref(), Some("codex-plus"));
+        assert_eq!(st2.provider.as_deref(), Some("codex"));
+        assert_eq!(st2.session_file, None);
+
+        // Same-profile update with None/None identity preserves new session_file if set.
+        store
+            .upsert_pane_state(
+                "pane-1",
+                Some("codex-plus"),
+                Some("codex"),
+                None,
+                "waiting_approval",
+                None,
+                Some("mapped-b.jsonl"),
+            )
+            .unwrap();
+        store
+            .upsert_pane_state("pane-1", None, None, None, "working", None, None)
+            .unwrap();
+        let st3 = store
+            .list_pane_states()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.pane_id == "pane-1")
+            .unwrap();
+        assert_eq!(st3.session_file.as_deref(), Some("mapped-b.jsonl"));
+    }
+
+    #[test]
+    fn test_reply_to_ask_atomic_verifies_and_inherits_task_id() {
+        let store = Store::open_in_memory().unwrap();
+        store.create_run("r-msg", "MsgRun", "obj").unwrap();
+        store
+            .create_task("t-1", "r-msg", "Task 1", "spec", &[])
+            .unwrap();
+        store
+            .create_task("t-2", "r-msg", "Task 2", "spec", &[])
+            .unwrap();
+
+        let ask_id = store
+            .post_message("r-msg", Some("t-1"), "ask", "Which port?", None, None)
+            .unwrap();
+
+        // Mismatched task_id is rejected without consuming the ask.
+        assert!(
+            store
+                .reply_to_ask_atomic("r-msg", Some("t-2"), ask_id, "7420")
+                .is_err()
+        );
+        let unconsumed = store.list_messages("r-msg", true).unwrap();
+        assert_eq!(unconsumed.len(), 1);
+        assert_eq!(unconsumed[0].id, ask_id);
+
+        // Passing None inherits ask's task_id ("t-1").
+        let reply_id = store
+            .reply_to_ask_atomic("r-msg", None, ask_id, "7420")
+            .unwrap();
+        let all = store.list_messages("r-msg", false).unwrap();
+        let reply = all.into_iter().find(|m| m.id == reply_id).unwrap();
+        assert_eq!(reply.task_id.as_deref(), Some("t-1"));
+        assert_eq!(reply.reply_to, Some(ask_id));
+
+        // Run-level ask (task_id = None) also rejects non-None supplied task_id.
+        let run_ask = store
+            .post_message("r-msg", None, "ask", "Global question?", None, None)
+            .unwrap();
+        assert!(
+            store
+                .reply_to_ask_atomic("r-msg", Some("t-1"), run_ask, "yes")
+                .is_err()
+        );
+        let run_reply = store
+            .reply_to_ask_atomic("r-msg", None, run_ask, "yes")
+            .unwrap();
+        let all2 = store.list_messages("r-msg", false).unwrap();
+        let rr = all2.into_iter().find(|m| m.id == run_reply).unwrap();
+        assert_eq!(rr.task_id, None);
+    }
+
+    #[test]
+    fn test_decision_gate_rejects_undeclared_option() {
+        let store = Store::open_in_memory().unwrap();
+        store.create_run("r-opt", "OptRun", "obj").unwrap();
+        store
+            .create_gate(
+                "g-opt",
+                "r-opt",
+                None,
+                "Choose strategy?",
+                &["fast".into(), "safe".into()],
+            )
+            .unwrap();
+
+        assert!(store.resolve_gate("g-opt", "yolo").is_err());
+        let g = store.list_gates("r-opt").unwrap();
+        assert_eq!(g[0].resolution, None);
+
+        let resolved = store.resolve_gate("g-opt", "safe").unwrap();
+        assert_eq!(resolved.resolution.as_deref(), Some("safe"));
+    }
+
+    #[test]
+    fn test_orch_snapshot_returns_consistent_collections() {
+        let store = Store::open_in_memory().unwrap();
+        store.create_run("r-snap", "Snap", "obj").unwrap();
+        store
+            .create_task("t-snap", "r-snap", "T", "spec", &[])
+            .unwrap();
+        store.claim_task_lease("t-snap", "d-snap", 60).unwrap();
+        store
+            .record_dispatch(&DispatchRecord {
+                id: "d-snap".into(),
+                task_id: "t-snap".into(),
+                pane_id: Some("9".into()),
+                profile: "codex".into(),
+                worktree_path: None,
+                branch: None,
+                status: "running".into(),
+                started_at: now_secs(),
+                finished_at: None,
+            })
+            .unwrap();
+        store
+            .post_message("r-snap", Some("t-snap"), "ask", "Ready?", None, None)
+            .unwrap();
+        store
+            .create_gate("g-snap", "r-snap", Some("t-snap"), "Ship?", &["yes".into()])
+            .unwrap();
+
+        let (runs, tasks, dispatches, messages, gates) = store.orch_snapshot().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(gates.len(), 1);
     }
 }

@@ -121,18 +121,14 @@ impl<'a> OrchEngine<'a> {
         };
 
         // Spawn unmodified CLI via TerminalBackend (zero harness wrapper).
+        let spawn_args = t0_terminal::launch::build_profile_spawn_args(&req.profile);
         let spawn_result = match req.split_dir {
             Some(dir) => {
                 let own = self.terminal.self_pane_id();
-                self.terminal.split_pane(
-                    own.as_deref(),
-                    dir,
-                    50,
-                    &work_dir,
-                    &req.profile.spawn_args,
-                )
+                self.terminal
+                    .split_pane(own.as_deref(), dir, 50, &work_dir, &spawn_args)
             }
-            None => self.terminal.spawn_tab(&work_dir, &req.profile.spawn_args),
+            None => self.terminal.spawn_tab(&work_dir, &spawn_args),
         };
 
         let pane_id = match spawn_result {
@@ -315,4 +311,202 @@ fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Mutex;
+    use t0_terminal::{Capabilities, PaneInfo};
+
+    struct MockTerminal {
+        fail_spawn: bool,
+        spawn_calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl TerminalBackend for MockTerminal {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                can_list: true,
+                can_spawn: true,
+                can_read: true,
+                can_send: true,
+                can_focus: true,
+                can_kill: true,
+            }
+        }
+
+        fn self_pane_id(&self) -> Option<String> {
+            Some("1".to_string())
+        }
+
+        fn list_panes(&self) -> Result<Vec<PaneInfo>> {
+            Ok(Vec::new())
+        }
+
+        fn get_text(
+            &self,
+            _pane_id: &str,
+            _start_line: Option<i32>,
+            _escapes: bool,
+        ) -> Result<String> {
+            Ok(String::new())
+        }
+
+        fn send_text(&self, _pane_id: &str, _text: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn spawn_tab(&self, _cwd: &Path, args: &[String]) -> Result<Option<String>> {
+            self.spawn_calls.lock().unwrap().push(args.to_vec());
+            if self.fail_spawn {
+                bail!("spawn failed");
+            }
+            Ok(Some("77".to_string()))
+        }
+
+        fn split_pane(
+            &self,
+            _target_pane: Option<&str>,
+            _dir: SplitDirection,
+            _percent: u8,
+            _cwd: &Path,
+            args: &[String],
+        ) -> Result<Option<String>> {
+            self.spawn_calls.lock().unwrap().push(args.to_vec());
+            if self.fail_spawn {
+                bail!("spawn failed");
+            }
+            Ok(Some("88".to_string()))
+        }
+
+        fn focus_pane(&self, _pane_id: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn kill_pane(&self, _pane_id: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn codex_profile() -> ProfileConfig {
+        let mut env = BTreeMap::new();
+        env.insert("CODEX_HOME".into(), "/tmp/codex-plus".into());
+        ProfileConfig {
+            key: "1".into(),
+            group: "CODEX".into(),
+            name: "codex-plus".into(),
+            provider: "codex".into(),
+            shell_command: "codex".into(),
+            spawn_args: vec!["codex".into()],
+            home: Some("/tmp/codex-plus".into()),
+            env,
+        }
+    }
+
+    #[test]
+    fn spawn_worker_injects_profile_env_and_releases_lease_on_failure() {
+        let store = Store::open_in_memory().unwrap();
+        let term = MockTerminal {
+            fail_spawn: false,
+            spawn_calls: Mutex::new(Vec::new()),
+        };
+        let engine = OrchEngine::new(&store, &term);
+        engine.create_run("run1", "Run 1", "Test").unwrap();
+        engine
+            .add_task("task1", "run1", "Task 1", "Do work", &[])
+            .unwrap();
+
+        let res = engine
+            .spawn_worker(&SpawnWorkerRequest {
+                task_id: "task1".into(),
+                profile: codex_profile(),
+                repo_root: PathBuf::from("."),
+                use_worktree: false,
+                lease_secs: 60,
+                split_dir: Some(SplitDirection::Right),
+            })
+            .unwrap();
+        assert_eq!(res.pane_id.as_deref(), Some("88"));
+
+        let calls = term.spawn_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        #[cfg(windows)]
+        let joined = {
+            assert_eq!(calls[0][3], "-EncodedCommand");
+            assert!(calls[0].iter().all(|a| !a.contains(';')));
+            let val = |b: u8| -> u8 {
+                match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => panic!("invalid base64 byte"),
+                }
+            };
+            let mut bytes = Vec::new();
+            for chunk in calls[0][4].as_bytes().chunks(4) {
+                let a = val(chunk[0]);
+                let b = val(chunk[1]);
+                bytes.push((a << 2) | (b >> 4));
+                if chunk[2] != b'=' {
+                    let c = val(chunk[2]);
+                    bytes.push((b << 4) | (c >> 2));
+                    if chunk[3] != b'=' {
+                        let d = val(chunk[3]);
+                        bytes.push((c << 6) | d);
+                    }
+                }
+            }
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&units).unwrap()
+        };
+        #[cfg(not(windows))]
+        let joined = calls[0].join(" ");
+        assert!(
+            joined.contains("T0_PROFILE="),
+            "missing T0_PROFILE in {joined}"
+        );
+        assert!(
+            joined.contains("CODEX_HOME="),
+            "missing CODEX_HOME in {joined}"
+        );
+
+        // Failure path: lease must be released if spawn fails.
+        engine
+            .add_task("task2", "run1", "Task 2", "Do work", &[])
+            .unwrap();
+        let failing_term = MockTerminal {
+            fail_spawn: true,
+            spawn_calls: Mutex::new(Vec::new()),
+        };
+        let failing_engine = OrchEngine::new(&store, &failing_term);
+        let err = failing_engine
+            .spawn_worker(&SpawnWorkerRequest {
+                task_id: "task2".into(),
+                profile: codex_profile(),
+                repo_root: PathBuf::from("."),
+                use_worktree: false,
+                lease_secs: 60,
+                split_dir: None,
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("spawn failed"));
+
+        let task2 = store.get_task("task2").unwrap().unwrap();
+        assert_eq!(task2.status, "ready");
+        assert_eq!(task2.owner_dispatch_id, None);
+    }
 }

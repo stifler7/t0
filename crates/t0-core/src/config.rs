@@ -1,4 +1,4 @@
-use crate::detect::{command_exists, home_dir};
+use crate::detect::{command_exists, expand_tilde, home_dir};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -199,78 +199,72 @@ impl T0Config {
         };
 
         // 1. Codex profiles (~/.codex, ~/.codex_personal, ~/.codex_plus, etc.)
-        let mut codex_candidates: Vec<(String, String, PathBuf)> = Vec::new();
+        let mut codex_candidates: Vec<(String, String, bool)> = Vec::new();
         if home.join(".codex").exists() || command_exists("codex") {
-            codex_candidates.push(("codex".into(), "~/.codex".into(), home.join(".codex")));
+            codex_candidates.push(("codex".into(), "~/.codex".into(), false));
         }
-        if let Ok(entries) = fs::read_dir(&home) {
-            let mut extras: Vec<String> = entries
-                .flatten()
-                .filter_map(|e| {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    if name.starts_with(".codex_") && e.path().is_dir() {
-                        Some(name)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            extras.sort();
-            for dir_name in extras {
-                let suffix = dir_name.trim_start_matches(".codex_");
-                let cli_name = format!("codex-{suffix}");
-                codex_candidates.push((cli_name, format!("~/{dir_name}"), home.join(&dir_name)));
-            }
+        for dir_name in collect_extra_profile_dirs(&home, ".codex_") {
+            let suffix = dir_name.trim_start_matches(".codex_");
+            let cli_name = format!("codex-{suffix}");
+            codex_candidates.push((cli_name, format!("~/{dir_name}"), true));
         }
-        for (name, tilde_home, _) in codex_candidates {
+        for (name, tilde_home, is_extra) in codex_candidates {
             let key = next_key();
+            let (shell_command, env) = if is_extra {
+                resolve_extra_profile_command(
+                    &name,
+                    "codex",
+                    "CODEX_HOME",
+                    &tilde_home,
+                    command_exists(&name),
+                )
+            } else {
+                (name.clone(), BTreeMap::new())
+            };
             profiles.push(ProfileConfig {
                 key,
                 group: "CODEX".into(),
-                shell_command: name.clone(),
-                spawn_args: make_spawn(&name),
+                spawn_args: make_spawn(&shell_command),
+                shell_command,
                 name,
                 provider: "codex".into(),
                 home: Some(tilde_home),
-                env: BTreeMap::new(),
+                env,
             });
         }
 
         // 2. Claude profiles (~/.claude, ~/.claude_personal, ~/.claude_work, etc.)
-        let mut claude_candidates: Vec<(String, String)> = Vec::new();
+        let mut claude_candidates: Vec<(String, String, bool)> = Vec::new();
         if home.join(".claude").exists() || command_exists("claude") {
-            claude_candidates.push(("claude".into(), "~/.claude".into()));
+            claude_candidates.push(("claude".into(), "~/.claude".into(), false));
         }
-        if let Ok(entries) = fs::read_dir(&home) {
-            let mut extras: Vec<String> = entries
-                .flatten()
-                .filter_map(|e| {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    if name.starts_with(".claude_") && e.path().is_dir() {
-                        Some(name)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            extras.sort();
-            for dir_name in extras {
-                let suffix = dir_name.trim_start_matches(".claude_");
-                let cli_name = format!("claude-{suffix}");
-                claude_candidates.push((cli_name, format!("~/{dir_name}")));
-            }
+        for dir_name in collect_extra_profile_dirs(&home, ".claude_") {
+            let suffix = dir_name.trim_start_matches(".claude_");
+            let cli_name = format!("claude-{suffix}");
+            claude_candidates.push((cli_name, format!("~/{dir_name}"), true));
         }
-        for (name, tilde_home) in claude_candidates {
+        for (name, tilde_home, is_extra) in claude_candidates {
             let key = next_key();
+            let (shell_command, env) = if is_extra {
+                resolve_extra_profile_command(
+                    &name,
+                    "claude",
+                    "CLAUDE_CONFIG_DIR",
+                    &tilde_home,
+                    command_exists(&name),
+                )
+            } else {
+                (name.clone(), BTreeMap::new())
+            };
             profiles.push(ProfileConfig {
                 key,
                 group: "CLAUDE".into(),
-                shell_command: name.clone(),
-                spawn_args: make_spawn(&name),
+                spawn_args: make_spawn(&shell_command),
+                shell_command,
                 name,
                 provider: "claude".into(),
                 home: Some(tilde_home),
-                env: BTreeMap::new(),
+                env,
             });
         }
 
@@ -361,6 +355,44 @@ impl T0Config {
     }
 }
 
+fn collect_extra_profile_dirs(home: &Path, dot_prefix: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(home) else {
+        return Vec::new();
+    };
+    let mut extras: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with(dot_prefix) && e.path().is_dir() {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    extras.sort();
+    extras
+}
+
+fn resolve_extra_profile_command(
+    cli_name: &str,
+    base_cmd: &str,
+    env_key: &str,
+    tilde_home: &str,
+    has_cli: bool,
+) -> (String, BTreeMap<String, String>) {
+    let mut env = BTreeMap::new();
+    if has_cli {
+        (cli_name.to_string(), env)
+    } else {
+        env.insert(
+            env_key.to_string(),
+            expand_tilde(tilde_home).to_string_lossy().to_string(),
+        );
+        (base_cmd.to_string(), env)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,5 +411,44 @@ mod tests {
         assert_eq!(LaunchMode::Work.next(), LaunchMode::Split);
         assert_eq!(LaunchMode::Split.next(), LaunchMode::Tab);
         assert_eq!(LaunchMode::Tab.next(), LaunchMode::Work);
+    }
+
+    #[test]
+    fn extra_profile_falls_back_to_env_when_wrapper_missing() {
+        let (cmd, env) = resolve_extra_profile_command(
+            "codex-personal",
+            "codex",
+            "CODEX_HOME",
+            "~/.codex_personal",
+            false,
+        );
+        assert_eq!(cmd, "codex");
+        assert_eq!(
+            env.get("CODEX_HOME").map(String::as_str),
+            Some(expand_tilde("~/.codex_personal").to_string_lossy().as_ref())
+        );
+
+        let (cmd_wrapper, env_wrapper) = resolve_extra_profile_command(
+            "codex-personal",
+            "codex",
+            "CODEX_HOME",
+            "~/.codex_personal",
+            true,
+        );
+        assert_eq!(cmd_wrapper, "codex-personal");
+        assert!(env_wrapper.is_empty());
+
+        let (claude_cmd, claude_env) = resolve_extra_profile_command(
+            "claude-work",
+            "claude",
+            "CLAUDE_CONFIG_DIR",
+            "~/.claude_work",
+            false,
+        );
+        assert_eq!(claude_cmd, "claude");
+        assert_eq!(
+            claude_env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some(expand_tilde("~/.claude_work").to_string_lossy().as_ref())
+        );
     }
 }

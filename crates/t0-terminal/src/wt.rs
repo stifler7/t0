@@ -24,7 +24,7 @@ impl Default for WtBackend {
     }
 }
 
-fn validate_wt_arg(value: &str, label: &str) -> Result<()> {
+pub(crate) fn validate_wt_arg(value: &str, label: &str) -> Result<()> {
     if value.contains(';') || value.chars().any(char::is_control) {
         bail!("wt.exe {label} contains disallowed delimiter or control character");
     }
