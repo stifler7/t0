@@ -4,7 +4,7 @@
 
 # t0 — Terminal Zero
 
-**The zero-harness Rust control plane for the terminal you already use.**
+**t0 = Terminal Zero · Harness Zero · Electron Zero.** The all-Rust control plane for the terminal you already use.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-18181b?style=flat-square&labelColor=0c0c0e)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-18181b?style=flat-square&labelColor=0c0c0e)](Cargo.toml)

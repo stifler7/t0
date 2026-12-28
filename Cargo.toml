@@ -17,7 +17,7 @@ version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/STiFLeR7/t0"
-description = "Terminal Zero (t0) — zero-harness Rust control plane for terminal AI agents"
+description = "t0 = Terminal Zero, Harness Zero, Electron Zero — all-Rust control plane for terminal AI agents"
 
 [workspace.dependencies]
 anyhow = "1"
