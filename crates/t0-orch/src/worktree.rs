@@ -10,18 +10,17 @@ const WORKTREES_DIR: &str = ".t0-worktrees";
 fn is_symlink_or_reparse_point(path: &Path) -> Result<bool> {
     let meta = fs::symlink_metadata(path)
         .with_context(|| format!("reading symlink metadata for {}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Ok(true);
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Ok(true);
-        }
+        Ok(meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
     }
-    Ok(false)
+    #[cfg(not(windows))]
+    {
+        Ok(meta.file_type().is_symlink())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
