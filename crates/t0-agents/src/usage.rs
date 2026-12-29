@@ -151,8 +151,10 @@ fn normalize_path_lexical(path: &Path) -> PathBuf {
 
 fn canonical_or_normalized_home(raw_home: &str) -> String {
     let expanded = expand_tilde(raw_home);
-    let resolved =
-        fs::canonicalize(&expanded).unwrap_or_else(|_| normalize_path_lexical(&expanded));
+    let resolved = fs::canonicalize(&expanded).unwrap_or_else(|_| {
+        let lexical = normalize_path_lexical(&expanded);
+        fs::canonicalize(&lexical).unwrap_or(lexical)
+    });
     let s = resolved.to_string_lossy();
     #[cfg(windows)]
     {
