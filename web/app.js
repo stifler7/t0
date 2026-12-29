@@ -29,6 +29,7 @@
       runs: [],
     },
     diffDispatchId: null,
+    modalStack: [],
     ws: null,
     wsRetryMs: 1000,
     termTimer: null,
@@ -62,12 +63,57 @@
 
   const $ = (id) => document.getElementById(id);
 
-  function showToast(msg) {
+  function showToast(msg, durationMs = 2400, isError = false) {
     const el = $('toast');
     el.textContent = msg;
+    el.classList.toggle('error', Boolean(isError));
     el.classList.add('visible');
     clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => el.classList.remove('visible'), 2400);
+    showToast._t = setTimeout(() => el.classList.remove('visible'), durationMs);
+  }
+
+  function showApiErrorToast(prefix, err) {
+    const message = (err && err.message) ? String(err.message) : 'Request failed';
+    if (err && err.status === 429) {
+      showToast(message, 5000, true);
+      return;
+    }
+    showToast(`${prefix}: ${message}`, 2800, false);
+  }
+
+  function pushModal(id) {
+    state.modalStack = state.modalStack.filter((item) => item !== id);
+    state.modalStack.push(id);
+  }
+
+  function removeModal(id) {
+    state.modalStack = state.modalStack.filter((item) => item !== id);
+  }
+
+  function closeTopModal() {
+    const authEl = $('auth-modal');
+    if (authEl && authEl.classList.contains('open')) {
+      return false;
+    }
+    for (let i = state.modalStack.length - 1; i >= 0; i -= 1) {
+      const id = state.modalStack[i];
+      const el = $(id);
+      if (el && el.classList.contains('open')) {
+        if (id === 'auth-modal') {
+          return false;
+        }
+        if (id === 'review-loop-modal') closeReviewLoopModal();
+        else if (id === 'diff-modal') closeDiffModal();
+        else if (id === 'spawn-modal') closeSpawnModal();
+        else if (id === 'guide-modal') closeGuideModal();
+        else {
+          el.classList.remove('open');
+          removeModal(id);
+        }
+        return true;
+      }
+    }
+    return false;
   }
 
   function escapeHtml(value) {
@@ -320,7 +366,13 @@
       p.classList.toggle('active', p.id === `panel-${tab}`);
     });
     document.querySelectorAll('.tab-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.tab === tab);
+      const active = b.dataset.tab === tab;
+      b.classList.toggle('active', active);
+      if (active) {
+        b.setAttribute('aria-current', 'page');
+      } else {
+        b.removeAttribute('aria-current');
+      }
     });
 
     if (state.termTimer) {
@@ -923,12 +975,18 @@
       const runCards = runs.map((run) => {
         const runTasks = tasks.filter((t) => String(t.run_id) === String(run.id));
         const runStatus = String(run.status || 'active');
+        const isRunActive = !['done', 'completed', 'failed', 'cancelled', 'archived'].includes(
+          runStatus.toLowerCase()
+        );
         return `
           <div class="card orch-run-card">
             <div class="orch-run-head">
               <div class="orch-run-title-row">
                 <span class="orch-run-name">${escapeHtml(run.name || run.id)}</span>
-                <span class="orch-badge ${badgeClassForStatus(runStatus)}">${escapeHtml(runStatus)}</span>
+                <span class="orch-run-head-actions">
+                  ${isRunActive ? `<button class="btn btn-sm" type="button" data-action="orch-review-loop" data-run-id="${escapeHtml(run.id)}" data-run-name="${escapeHtml(run.name || run.id)}">+ Review Loop</button>` : ''}
+                  <span class="orch-badge ${badgeClassForStatus(runStatus)}">${escapeHtml(runStatus)}</span>
+                </span>
               </div>
               <div class="orch-run-obj">${escapeHtml(run.objective || '')}</div>
               <div class="count-label mono">run: ${escapeHtml(run.id)}</div>
@@ -1131,7 +1189,7 @@
       refreshOrch();
       refreshPanes();
     } catch (err) {
-      showToast(`Spawn failed: ${err.message}`);
+      showApiErrorToast('Spawn failed', err);
     }
   }
 
@@ -1162,7 +1220,7 @@
       refreshOrch();
       refreshPanes();
     } catch (err) {
-      showToast(`Fan-out failed: ${err.message}`);
+      showApiErrorToast('Fan-out failed', err);
     }
   }
 
@@ -1181,27 +1239,125 @@
     }
   }
 
+  function stripGitDiffPath(rawPath) {
+    let p = String(rawPath || '').trim();
+    if ((p.startsWith('"') && p.endsWith('"')) || (p.startsWith("'") && p.endsWith("'"))) {
+      p = p.slice(1, -1);
+    }
+    if (p.startsWith('a/') || p.startsWith('b/')) {
+      return p.slice(2);
+    }
+    return p;
+  }
+
   function renderColoredDiff(diffText) {
     const raw = String(diffText || '');
     if (!raw.trim()) {
-      return '<span class="count-label">No diff changes in worktree.</span>';
+      return '<div class="diff-line diff-ctx">No diff changes in worktree.</div>';
     }
-    return raw
-      .split('\n')
+
+    const lines = raw.replace(/\r\n/g, '\n').split('\n');
+    let inHunk = false;
+    let oldRem = 0;
+    let newRem = 0;
+    let newLine = 0;
+    let currentFile = '';
+    let pendingOldFile = '';
+
+    return lines
       .map((line) => {
         const escaped = escapeHtml(line);
-        if (line.startsWith('+') && !line.startsWith('+++')) {
-          return `<span class="diff-add">${escaped}</span>`;
+        if (line.startsWith('diff --git ')) {
+          inHunk = false;
+          oldRem = 0;
+          newRem = 0;
+          currentFile = '';
+          pendingOldFile = '';
+          const m = line.match(
+            /^diff --git (?:"(a\/(?:[^"\\]|\\.)+)"|(a\/.+?)|"((?:[^"\\]|\\.)+)"|(\S+)) (?:"(b\/(?:[^"\\]|\\.)+)"|(b\/.+)|"((?:[^"\\]|\\.)+)"|(\S+))$/
+          );
+          if (m) {
+            const oldRaw = m[1] || m[2] || m[3] || m[4] || '';
+            const newRaw = m[5] || m[6] || m[7] || m[8] || '';
+            const candidate = (newRaw && newRaw !== '/dev/null') ? newRaw : oldRaw;
+            currentFile = stripGitDiffPath(candidate);
+          }
+          return `<div class="diff-line diff-file">${escaped}</div>`;
         }
-        if (line.startsWith('-') && !line.startsWith('---')) {
-          return `<span class="diff-del">${escaped}</span>`;
+
+        if (line.startsWith('@@')) {
+          const m = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+          if (m) {
+            oldRem = m[2] !== undefined ? Number(m[2]) : 1;
+            newLine = Number(m[3]);
+            newRem = m[4] !== undefined ? Number(m[4]) : 1;
+            inHunk = true;
+          } else {
+            inHunk = true;
+            oldRem = 0;
+            newRem = 0;
+          }
+          return `<div class="diff-line diff-hunk">${escaped}</div>`;
         }
-        if (line.startsWith('@@') || line.startsWith('diff --git')) {
-          return `<span class="diff-hunk">${escaped}</span>`;
+
+        if (!inHunk && (line.startsWith('--- ') || line.startsWith('+++ '))) {
+          if (line.startsWith('--- ')) {
+            currentFile = '';
+            pendingOldFile = '';
+            const p = line.slice(4).split('\t')[0].trim();
+            if (p && p !== '/dev/null') {
+              pendingOldFile = stripGitDiffPath(p);
+            }
+          } else {
+            const p = line.slice(4).split('\t')[0].trim();
+            if (p && p !== '/dev/null') {
+              currentFile = stripGitDiffPath(p);
+            } else {
+              currentFile = pendingOldFile;
+            }
+          }
+          return `<div class="diff-line diff-hunk">${escaped}</div>`;
         }
-        return escaped;
+
+        if (inHunk) {
+          if (line.startsWith('+')) {
+            const lineNum = newLine;
+            newLine += 1;
+            newRem = Math.max(0, newRem - 1);
+            if (oldRem === 0 && newRem === 0) inHunk = false;
+            return `<div class="diff-line diff-add diff-selectable" data-diff-line="1" data-file="${escapeHtml(currentFile)}" data-line="${escapeHtml(lineNum)}" role="button" tabindex="0">${escaped}</div>`;
+          }
+          if (line.startsWith('-')) {
+            oldRem = Math.max(0, oldRem - 1);
+            if (oldRem === 0 && newRem === 0) inHunk = false;
+            return `<div class="diff-line diff-del diff-selectable" data-diff-line="1" data-file="${escapeHtml(currentFile)}" data-line="" role="button" tabindex="0">${escaped}</div>`;
+          }
+          if (line.startsWith('\\')) {
+            return `<div class="diff-line diff-ctx">${escaped}</div>`;
+          }
+          const lineNum = newLine;
+          newLine += 1;
+          oldRem = Math.max(0, oldRem - 1);
+          newRem = Math.max(0, newRem - 1);
+          if (oldRem === 0 && newRem === 0) inHunk = false;
+          return `<div class="diff-line diff-ctx diff-selectable" data-diff-line="1" data-file="${escapeHtml(currentFile)}" data-line="${escapeHtml(lineNum)}" role="button" tabindex="0">${escaped}</div>`;
+        }
+
+        return `<div class="diff-line diff-ctx">${escaped}</div>`;
       })
-      .join('\n');
+      .join('');
+  }
+
+  function selectDiffLine(lineEl) {
+    if (!lineEl) return;
+    $('diff-view').querySelectorAll('.diff-line.is-selected').forEach((el) => {
+      el.classList.remove('is-selected');
+    });
+    lineEl.classList.add('is-selected');
+    const filePath = lineEl.dataset.file || '';
+    const lineNum = lineEl.dataset.line || '';
+    $('diff-comment-file').value = filePath;
+    $('diff-comment-line').value = lineNum;
   }
 
   async function openDiffModal(dispatchId) {
@@ -1210,8 +1366,12 @@
     $('diff-dispatch-label').textContent = `dispatch: ${dispatchId}`;
     $('diff-status').textContent = '';
     $('diff-truncation-note').hidden = true;
+    $('diff-comment-file').value = '';
+    $('diff-comment-line').value = '';
+    $('diff-comment-body').value = '';
     $('diff-view').textContent = 'Loading diff…';
     $('diff-modal').classList.add('open');
+    pushModal('diff-modal');
 
     try {
       const data = await apiFetch(`/api/orch/diff/${encodeURIComponent(dispatchId)}`);
@@ -1227,7 +1387,64 @@
 
   function closeDiffModal() {
     $('diff-modal').classList.remove('open');
+    removeModal('diff-modal');
     state.diffDispatchId = null;
+  }
+
+  function syncReviewLoopTaskCount() {
+    const roundsEl = $('review-loop-rounds');
+    const badgeEl = $('review-loop-task-count');
+    if (!roundsEl || !badgeEl) return;
+    const rounds = Math.max(1, Math.min(3, Number(roundsEl.value) || 1));
+    const taskCount = rounds * 2 + 1;
+    badgeEl.textContent = `${taskCount} tasks`;
+  }
+
+  function openReviewLoopModal(runId, runName) {
+    if (!runId) return;
+    $('review-loop-run-id').value = String(runId);
+    $('review-loop-run-label').textContent =
+      runName && runName !== runId ? `${runName} (${runId})` : `run: ${runId}`;
+    syncReviewLoopTaskCount();
+    $('review-loop-modal').classList.add('open');
+    pushModal('review-loop-modal');
+    $('review-loop-name').focus();
+  }
+
+  function closeReviewLoopModal() {
+    $('review-loop-modal').classList.remove('open');
+    removeModal('review-loop-modal');
+  }
+
+  async function submitReviewLoop(ev) {
+    ev.preventDefault();
+    const runId = $('review-loop-run-id').value.trim();
+    const name = $('review-loop-name').value.trim();
+    const spec = $('review-loop-spec').value.trim();
+    const rounds = Math.max(1, Math.min(3, Number($('review-loop-rounds').value) || 1));
+    if (!runId || !name || !spec) return;
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,54}$/.test(name)) {
+      showToast('Name must be 1–55 ASCII chars: letters, digits, ., _, or - (start with letter/digit).', 3200, true);
+      $('review-loop-name').focus();
+      return;
+    }
+
+    try {
+      const res = await apiFetch('/api/orch/review-loop', {
+        method: 'POST',
+        body: JSON.stringify({ run_id: runId, name, spec, rounds }),
+      });
+      closeReviewLoopModal();
+      $('review-loop-name').value = '';
+      $('review-loop-spec').value = '';
+      $('review-loop-rounds').value = '1';
+      syncReviewLoopTaskCount();
+      const totalTasks = res && Array.isArray(res.tasks) ? res.tasks.length : rounds * 2 + 1;
+      showToast(`Created review loop "${(res && res.name) || name}" (${totalTasks} tasks)`);
+      refreshOrch();
+    } catch (err) {
+      showApiErrorToast('Review loop failed', err);
+    }
   }
 
   async function submitDiffComment(ev) {
@@ -1358,7 +1575,7 @@
       refreshBots();
       refreshPanes();
     } catch (err) {
-      showToast(`Bot run failed: ${err.message}`);
+      showApiErrorToast('Bot run failed', err);
     }
   }
 
@@ -1412,13 +1629,169 @@
     }
   }
 
+  function formatRatioPct(ratio) {
+    if (ratio == null) return '—';
+    const n = Number(ratio);
+    if (!Number.isFinite(n)) return '—';
+    return `${(n * 100).toFixed(1)}%`;
+  }
+
+  function renderSparklineSvg(days, dailyTokens) {
+    const values = Array.isArray(dailyTokens) ? dailyTokens : [];
+    const labels = Array.isArray(days) ? days : [];
+    const count = values.length;
+    if (count === 0) {
+      return '<div class="empty-state">No 14-day history yet.</div>';
+    }
+    const svgWidth = 280;
+    const svgHeight = 56;
+    const padX = 2;
+    const padY = 4;
+    const gap = 4;
+    const barWidth = Math.max(4, (svgWidth - padX * 2 - gap * Math.max(0, count - 1)) / count);
+    const maxVal = values.reduce((acc, v) => Math.max(acc, Number(v) || 0), 0);
+
+    const rects = values
+      .map((rawVal, idx) => {
+        const val = Math.max(0, Number(rawVal) || 0);
+        const dayLabel = labels[idx] ? String(labels[idx]) : `Day ${idx + 1}`;
+        const barH = maxVal > 0 && val > 0
+          ? Math.max(3, Math.round((val / maxVal) * (svgHeight - padY * 2)))
+          : 2;
+        const x = (padX + idx * (barWidth + gap)).toFixed(1);
+        const y = (svgHeight - padY - barH).toFixed(1);
+        const cls = val === 0
+          ? 'spark-bar-zero'
+          : (idx === count - 1 ? 'spark-bar-today' : 'spark-bar');
+        return `<rect class="${cls}" x="${x}" y="${y}" width="${barWidth.toFixed(1)}" height="${barH}" rx="2"><title>${escapeHtml(dayLabel)}: ${escapeHtml(val.toLocaleString())} fresh tokens</title></rect>`;
+      })
+      .join('');
+
+    const firstDay = labels[0] ? String(labels[0]) : '';
+    const lastDay = labels[labels.length - 1] ? String(labels[labels.length - 1]) : '';
+    return `
+      <div class="sparkline-wrap">
+        <svg class="usage-sparkline" viewBox="0 0 ${svgWidth} ${svgHeight}" role="img" aria-label="14-day fresh token sparkline">
+          ${rects}
+        </svg>
+        ${firstDay || lastDay ? `
+          <div class="sparkline-dates mono">
+            <span>${escapeHtml(firstDay)}</span>
+            <span>${escapeHtml(lastDay)}</span>
+          </div>
+        ` : ''}
+      </div>
+    `;
+  }
+
+  function renderUsageAnalytics(analytics) {
+    const container = $('usage-analytics');
+    const asOfEl = $('usage-analytics-asof');
+    if (!container) return;
+
+    if (!analytics || typeof analytics !== 'object') {
+      if (asOfEl) asOfEl.textContent = '14d · fresh I+O+W';
+      container.innerHTML = '<div class="empty-state">Analytics unavailable.</div>';
+      return;
+    }
+
+    if (asOfEl) {
+      asOfEl.textContent = analytics.as_of_utc
+        ? `as of ${String(analytics.as_of_utc)}`
+        : '14d · fresh I+O+W';
+    }
+
+    const todayTokens = Number(analytics.today_tokens || 0);
+    const cacheRatio = formatRatioPct(analytics.cache_hit_ratio);
+    const sparkHtml = renderSparklineSvg(analytics.days, analytics.daily_tokens);
+    const profiles = Array.isArray(analytics.profiles) ? analytics.profiles : [];
+
+    const profilesHtml = profiles.length === 0
+      ? ''
+      : `
+        <div class="analytics-profiles">
+          ${profiles.map((p) => {
+            const profileName = String(p.profile || 'profile');
+            const billingMode = String(p.billing_mode || 'auto');
+            const pToday = Number(p.today_tokens || 0);
+            const budget = p.daily_token_budget != null ? Number(p.daily_token_budget) : null;
+            const hasBudget = budget != null && Number.isFinite(budget) && budget > 0;
+            const rawPct = p.budget_used_pct != null
+              ? Number(p.budget_used_pct)
+              : (hasBudget ? (pToday / budget) * 100 : 0);
+            const pct = Number.isFinite(rawPct) ? Math.max(0, rawPct) : 0;
+            const clampedPct = Math.min(100, pct);
+            const decision = p.guardrail && p.guardrail.decision
+              ? String(p.guardrail.decision).toLowerCase()
+              : 'allow';
+            const reason = p.guardrail && p.guardrail.reason
+              ? String(p.guardrail.reason)
+              : '';
+            const level = decision === 'pause' || (hasBudget && pct >= 95)
+              ? 'pause'
+              : (decision === 'warn' || (hasBudget && pct >= 80) ? 'warn' : 'ok');
+
+            const guardrailBadge = decision === 'pause'
+              ? `<span class="orch-badge badge-coral" title="${escapeHtml(reason)}">pause</span>`
+              : decision === 'warn'
+                ? `<span class="orch-badge badge-warn" title="${escapeHtml(reason)}">warn</span>`
+                : '';
+
+            return `
+              <div class="analytics-profile-item">
+                <div class="analytics-profile-head">
+                  <span class="quota-name">${escapeHtml(profileName)}</span>
+                  <span class="analytics-profile-meta">
+                    <span class="orch-badge badge-muted">${escapeHtml(billingMode)}</span>
+                    ${guardrailBadge}
+                  </span>
+                </div>
+                ${hasBudget ? `
+                  <div class="analytics-budget-sub mono tabular">
+                    <span>${escapeHtml(pToday.toLocaleString())} / ${escapeHtml(budget.toLocaleString())}</span>
+                    <span>${escapeHtml(pct.toFixed(1))}%</span>
+                  </div>
+                  <progress class="quota-track ${escapeHtml(level)}" max="100" value="${escapeHtml(clampedPct.toFixed(1))}"></progress>
+                ` : `
+                  <div class="analytics-budget-sub mono tabular">
+                    <span>Today: ${escapeHtml(pToday.toLocaleString())} fresh</span>
+                    <span>Cache: ${escapeHtml(formatRatioPct(p.cache_hit_ratio))}</span>
+                  </div>
+                `}
+                ${(decision === 'warn' || decision === 'pause') && reason ? `
+                  <div class="count-label">${escapeHtml(reason)}</div>
+                ` : ''}
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `;
+
+    container.innerHTML = `
+      <div class="analytics-summary">
+        <div class="analytics-metric">
+          <span class="analytics-label">Today's fresh tokens</span>
+          <span class="analytics-value mono tabular">${escapeHtml(todayTokens.toLocaleString())}</span>
+        </div>
+        <div class="analytics-metric">
+          <span class="analytics-label">Cache Hit Ratio</span>
+          <span class="analytics-value mono tabular">${escapeHtml(cacheRatio)}</span>
+        </div>
+      </div>
+      ${sparkHtml}
+      ${profilesHtml}
+    `;
+  }
+
   async function refreshUsage() {
+    const analyticsEl = $('usage-analytics');
     const quotasEl = $('usage-quotas');
     const tableBody = $('usage-daily-body');
     if (!state.token) return;
 
     try {
       const data = await apiFetch('/api/usage');
+      renderUsageAnalytics(data && data.analytics);
       const profiles = Array.isArray(data.profiles) ? data.profiles : [];
       const daily = Array.isArray(data.daily) ? data.daily : [];
 
@@ -1471,6 +1844,9 @@
       }
     } catch (err) {
       if (err.message !== 'Unauthorized') {
+        if (analyticsEl) {
+          analyticsEl.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
+        }
         quotasEl.innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
       }
     }
@@ -1538,6 +1914,7 @@
     }
     syncSpawnAccessCaution();
     $('spawn-modal').classList.add('open');
+    pushModal('spawn-modal');
     renderSpawnProfileChips();
     await loadProfiles();
     if (!$('spawn-workdir').value.trim() && state.defaultWorkdir) {
@@ -1548,14 +1925,17 @@
 
   function closeSpawnModal() {
     $('spawn-modal').classList.remove('open');
+    removeModal('spawn-modal');
   }
 
   function openGuideModal() {
     $('guide-modal').classList.add('open');
+    pushModal('guide-modal');
   }
 
   function closeGuideModal() {
     $('guide-modal').classList.remove('open');
+    removeModal('guide-modal');
   }
 
   async function submitSpawn(ev) {
@@ -1587,18 +1967,20 @@
       }
       refreshPanes();
     } catch (err) {
-      showToast(`Could not start ${profile}: ${err.message}`);
+      showApiErrorToast(`Could not start ${profile}`, err);
     }
   }
 
   function openAuthModal(note) {
     if (note) $('auth-note').textContent = note;
     $('auth-modal').classList.add('open');
+    pushModal('auth-modal');
     $('auth-token-input').focus();
   }
 
   function closeAuthModal() {
     $('auth-modal').classList.remove('open');
+    removeModal('auth-modal');
   }
 
   function submitAuth(ev) {
@@ -1647,7 +2029,26 @@
     $('diff-modal').addEventListener('click', (ev) => {
       if (ev.target === $('diff-modal')) closeDiffModal();
     });
+    $('diff-view').addEventListener('click', (ev) => {
+      const lineEl = ev.target.closest('.diff-line[data-diff-line="1"]');
+      if (lineEl) selectDiffLine(lineEl);
+    });
+    $('diff-view').addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Enter' && ev.key !== ' ') return;
+      const lineEl = ev.target.closest('.diff-line[data-diff-line="1"]');
+      if (!lineEl) return;
+      ev.preventDefault();
+      selectDiffLine(lineEl);
+    });
     $('diff-comment-form').addEventListener('submit', submitDiffComment);
+
+    $('btn-review-loop-close').addEventListener('click', closeReviewLoopModal);
+    $('btn-review-loop-cancel').addEventListener('click', closeReviewLoopModal);
+    $('review-loop-modal').addEventListener('click', (ev) => {
+      if (ev.target === $('review-loop-modal')) closeReviewLoopModal();
+    });
+    $('review-loop-rounds').addEventListener('change', syncReviewLoopTaskCount);
+    $('review-loop-form').addEventListener('submit', submitReviewLoop);
 
     $('btn-bots-refresh').addEventListener('click', refreshBots);
     $('panel-bots').addEventListener('click', (ev) => {
@@ -1761,6 +2162,8 @@
         fanoutOrchRun(runId, profile, repo, worktree, accessMode);
       } else if (action === 'orch-diff') {
         openDiffModal(btn.dataset.dispatchId);
+      } else if (action === 'orch-review-loop') {
+        openReviewLoopModal(btn.dataset.runId, btn.dataset.runName);
       } else if (action === 'orch-stop') {
         stopOrchWorker(btn.dataset.dispatchId);
       } else if (action === 'orch-reply-option') {
@@ -1840,9 +2243,7 @@
 
     document.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
-        closeGuideModal();
-        closeSpawnModal();
-        closeDiffModal();
+        closeTopModal();
       }
     });
 

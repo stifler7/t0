@@ -1959,7 +1959,7 @@ dependencies = [
 
 [[package]]
 name = "t0-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1978,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "t0-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -2015,6 +2015,7 @@ dependencies = [
  "serde_json",
  "subtle",
  "t0-core",
+ "t0-orch",
  "t0-terminal",
  "tokio",
  "tower",
@@ -2033,7 +2034,7 @@ dependencies = [
 
 [[package]]
 name = "t0-terminal"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -2043,7 +2044,7 @@ dependencies = [
 
 [[package]]
 name = "t0-tui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "crossterm",

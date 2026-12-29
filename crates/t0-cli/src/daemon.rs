@@ -7,8 +7,10 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use t0_agents::{
-    HookEnvelope, fetch_live_quotas, normalize_hook_event, read_recent_transcript,
-    read_transcript_file_confined, recommend_next_profile, scan_all_profiles,
+    GuardrailDecision, HookEnvelope, QuotaStatus, compute_usage_analytics,
+    evaluate_profile_guardrail_for_config, evaluate_quota_guardrail, fetch_live_quotas,
+    normalize_hook_event, read_recent_transcript, read_transcript_file_confined,
+    recommend_next_profile_guarded, scan_all_profiles,
 };
 use t0_bots::{
     BotPersona, TelegramBridge, TelegramCommand, TelegramConfig, authorize_sender,
@@ -65,6 +67,21 @@ impl FullDaemonBridge {
             .ok_or_else(|| anyhow!("unknown profile '{profile}'"))
     }
 
+    pub(crate) fn check_profile_guardrail(
+        &self,
+        profile: &ProfileConfig,
+        is_automated_bot: bool,
+        ignore_quota: bool,
+    ) -> Result<Option<String>> {
+        enforce_profile_guardrail(
+            &self.config,
+            &self.store,
+            profile,
+            is_automated_bot,
+            ignore_quota,
+        )
+    }
+
     pub fn execute_bot(
         &self,
         name: &str,
@@ -73,6 +90,25 @@ impl FullDaemonBridge {
         trigger_message: Option<&str>,
     ) -> Result<Value> {
         self.execute_bot_capped(name, trigger, slot_key, trigger_message, None)
+    }
+
+    pub fn execute_bot_with_quota(
+        &self,
+        name: &str,
+        trigger: &str,
+        slot_key: Option<&str>,
+        trigger_message: Option<&str>,
+        ignore_quota: bool,
+    ) -> Result<Value> {
+        self.execute_bot_in_dir_capped_opts(
+            &default_bots_dir(),
+            name,
+            trigger,
+            slot_key,
+            trigger_message,
+            None,
+            ignore_quota,
+        )
     }
 
     pub fn execute_bot_capped(
@@ -114,6 +150,28 @@ impl FullDaemonBridge {
         trigger_message: Option<&str>,
         ceiling: Option<AccessMode>,
     ) -> Result<Value> {
+        self.execute_bot_in_dir_capped_opts(
+            bots_dir,
+            name,
+            trigger,
+            slot_key,
+            trigger_message,
+            ceiling,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_bot_in_dir_capped_opts(
+        &self,
+        bots_dir: &Path,
+        name: &str,
+        trigger: &str,
+        slot_key: Option<&str>,
+        trigger_message: Option<&str>,
+        ceiling: Option<AccessMode>,
+        ignore_quota: bool,
+    ) -> Result<Value> {
         validate_bot_name(name)?;
         let bots = discover_bots(bots_dir)?;
         let bot = bots
@@ -154,6 +212,31 @@ impl FullDaemonBridge {
         } else {
             base_mode
         };
+
+        if let Ok(prof) = self.resolve_profile(&bot.config.profile)
+            && let Err(err) = self.check_profile_guardrail(&prof, true, ignore_quota)
+        {
+            if trigger == "cron" {
+                let reason = truncate_utf8_owned(&err.to_string(), 1024);
+                let Some(run_id) = self.store.claim_bot_run(name, trigger, slot_key)? else {
+                    return Ok(json!({
+                        "skipped": true,
+                        "bot": name,
+                        "reason": "slot already claimed"
+                    }));
+                };
+                self.store
+                    .finish_bot_run(run_id, "skipped", None, Some(&reason))?;
+                return Ok(json!({
+                    "bot_run_id": run_id,
+                    "bot": name,
+                    "status": "skipped",
+                    "skipped": true,
+                    "reason": reason,
+                }));
+            }
+            return Err(err);
+        }
 
         let Some(run_id) = self.store.claim_bot_run(name, trigger, slot_key)? else {
             return Ok(json!({
@@ -419,6 +502,133 @@ fn resolve_safe_dir(raw_opt: Option<&str>, label: &str) -> Result<PathBuf> {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct GuardrailPauseError(pub String);
+
+impl std::fmt::Display for GuardrailPauseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "guardrail pause: {}", self.0)
+    }
+}
+
+impl std::error::Error for GuardrailPauseError {}
+
+pub(crate) fn is_guardrail_pause_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<GuardrailPauseError>())
+}
+
+/// Refreshes local incremental usage logs, fails closed on scan/version/rebuild errors, and
+/// evaluates shared-home-aware quota + daily-token guardrails before automated or CLI launches.
+pub(crate) fn enforce_profile_guardrail(
+    cfg: &T0Config,
+    store: &Store,
+    profile: &ProfileConfig,
+    is_automated_bot: bool,
+    ignore_quota: bool,
+) -> Result<Option<String>> {
+    if profile.daily_token_budget.is_some()
+        && profile
+            .home
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        eprintln!(
+            "t0 guardrail warning [{}]: daily_token_budget is set without a configured home directory; scanned usage will not accumulate for this profile",
+            profile.name
+        );
+    }
+
+    if let Err(err) = scan_all_profiles(cfg, store) {
+        let msg = err.to_string();
+        let is_version_refusal =
+            msg.contains("usage_accounting_version") || msg.contains("usage accounting downgrade");
+        if is_version_refusal
+            || (cfg.general.enforce_quota_guardrails && profile.daily_token_budget.is_some())
+        {
+            return Err(anyhow!(
+                "guardrail check failed: incremental usage scan failed: {err}"
+            ));
+        }
+        eprintln!(
+            "t0 guardrail warning [{}]: incremental usage scan failed: {err}",
+            profile.name
+        );
+    }
+
+    match store.get_meta("usage_rebuild_complete") {
+        Ok(Some(val)) if val.trim() == "0" => {
+            return Err(anyhow!(
+                "guardrail check failed: usage accounting rebuild is incomplete"
+            ));
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return Err(anyhow!(
+                "guardrail check failed: failed to read usage_rebuild_complete metadata: {err}"
+            ));
+        }
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    let quotas: Vec<QuotaStatus> = store
+        .latest_quotas()?
+        .into_iter()
+        .map(|r| QuotaStatus {
+            profile: r.profile,
+            provider: r.provider,
+            window_name: r.window_name,
+            used_percent: r.used_percent,
+            reset_at: r.reset_at,
+            source: r.source,
+            guardrail: evaluate_quota_guardrail(r.used_percent),
+            stale: now.saturating_sub(r.recorded_at) > 15 * 60,
+        })
+        .collect();
+
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let daily = store.list_usage_daily(14)?;
+    let mut today_tokens_by_profile: HashMap<&str, u64> = HashMap::new();
+    for rec in &daily {
+        if rec.day == today {
+            let input = rec.input_tokens.max(0) as u64;
+            let output = rec.output_tokens.max(0) as u64;
+            let cache_write = rec.cache_write_tokens.max(0) as u64;
+            let fresh = input.saturating_add(output).saturating_add(cache_write);
+            let entry = today_tokens_by_profile
+                .entry(rec.profile.as_str())
+                .or_insert(0);
+            *entry = entry.saturating_add(fresh);
+        }
+    }
+
+    match evaluate_profile_guardrail_for_config(
+        cfg,
+        profile,
+        &quotas,
+        &today_tokens_by_profile,
+        is_automated_bot,
+    ) {
+        GuardrailDecision::Allow => Ok(None),
+        GuardrailDecision::Warn(reason) => {
+            eprintln!("t0 guardrail warning [{}]: {reason}", profile.name);
+            Ok(Some(reason))
+        }
+        GuardrailDecision::Pause(reason) => {
+            if ignore_quota {
+                eprintln!(
+                    "t0 guardrail warning (ignored via --ignore-quota) [{}]: {reason}",
+                    profile.name
+                );
+                Ok(Some(reason))
+            } else {
+                Err(anyhow::Error::new(GuardrailPauseError(reason)))
+            }
+        }
+    }
+}
+
 impl DaemonBridge for FullDaemonBridge {
     fn list_panes(&self) -> Result<Vec<Value>> {
         let panes = self.backend.list_panes().unwrap_or_default();
@@ -651,11 +861,17 @@ impl DaemonBridge for FullDaemonBridge {
         let summary = scan_all_profiles(&self.config, &self.store)?;
         let quotas = fetch_live_quotas(&self.config, &self.store);
         let daily = self.store.list_usage_daily(14)?;
+        let analytics = compute_usage_analytics(&self.config, &daily, &quotas);
         let recommended_by_provider: serde_json::Map<String, Value> = ["codex", "claude", "agy"]
             .iter()
             .filter_map(|prov| {
-                recommend_next_profile(prov, &self.config.profiles, &quotas)
-                    .map(|p| ((*prov).to_string(), json!(p.name)))
+                recommend_next_profile_guarded(
+                    prov,
+                    &self.config.profiles,
+                    &quotas,
+                    &analytics.profiles,
+                )
+                .map(|p| ((*prov).to_string(), json!(p.name)))
             })
             .collect();
 
@@ -664,6 +880,7 @@ impl DaemonBridge for FullDaemonBridge {
             "profiles": quotas,
             "daily": daily,
             "recommended_profiles": recommended_by_provider,
+            "analytics": analytics,
         }))
     }
 
@@ -717,6 +934,7 @@ impl DaemonBridge for FullDaemonBridge {
         effort: Option<&str>,
     ) -> Result<Value> {
         let prof = self.resolve_profile(profile)?;
+        self.check_profile_guardrail(&prof, false, false)?;
         let repo_root = resolve_safe_dir(repo, "repo")?;
         let res = OrchEngine::new(&self.store, self.backend.as_ref()).spawn_worker(
             &t0_orch::SpawnWorkerRequest {
@@ -842,6 +1060,7 @@ impl DaemonBridge for FullDaemonBridge {
         access_mode: Option<AccessMode>,
     ) -> Result<Value> {
         let prof = self.resolve_profile(profile)?;
+        self.check_profile_guardrail(&prof, false, false)?;
         let repo_root = resolve_safe_dir(repo, "repo")?;
         let spawned = OrchEngine::new(&self.store, self.backend.as_ref()).fanout_ready(
             run_id,
@@ -914,6 +1133,24 @@ impl DaemonBridge for FullDaemonBridge {
 
     fn worker_read(&self, dispatch_id: &str, lines: Option<i32>) -> Result<String> {
         OrchEngine::new(&self.store, self.backend.as_ref()).worker_read(dispatch_id, lines)
+    }
+
+    fn create_review_loop(
+        &self,
+        run_id: &str,
+        name: &str,
+        spec: &str,
+        rounds: u32,
+    ) -> Result<Value> {
+        let tasks = OrchEngine::new(&self.store, self.backend.as_ref())
+            .create_review_loop(run_id, name, spec, None, None, rounds)?;
+        Ok(json!({
+            "run_id": run_id,
+            "name": name,
+            "rounds": rounds.clamp(1, 3),
+            "created": tasks.len(),
+            "tasks": tasks,
+        }))
     }
 
     fn list_hosts(&self) -> Result<Value> {
@@ -1636,6 +1873,8 @@ mod tests {
                 home: Some(home_dir.to_string_lossy().to_string()),
                 env,
                 access_mode: AccessMode::default(),
+                billing_mode: t0_core::BillingMode::Auto,
+                daily_token_budget: None,
             }],
             shells: Vec::new(),
         }
@@ -1834,6 +2073,8 @@ mod tests {
             home: Some(temp.to_string_lossy().to_string()),
             env: codex_env,
             access_mode: AccessMode::default(),
+            billing_mode: t0_core::BillingMode::Auto,
+            daily_token_budget: None,
         });
 
         let store = Arc::new(Store::open_in_memory().unwrap());
@@ -1991,6 +2232,8 @@ mod tests {
             home: Some(temp.to_string_lossy().to_string()),
             env: BTreeMap::new(),
             access_mode: AccessMode::FullAccess,
+            billing_mode: t0_core::BillingMode::Auto,
+            daily_token_budget: None,
         });
 
         let marker = temp.join("precheck-ran.txt");
@@ -2146,5 +2389,471 @@ mod tests {
                 "expected {expected} to be scrubbed, got {removed:?}"
             );
         }
+    }
+
+    #[test]
+    fn guardrail_pauses_bot_and_orch_spawn_on_exceeded_daily_budget() {
+        let temp = std::env::temp_dir().join(format!("t0-daemon-guardrail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let bots_dir = temp.join("bots");
+        let work_dir = temp.join("repo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let mut cfg = test_config(&temp);
+        cfg.general.enforce_quota_guardrails = true;
+        cfg.profiles[0].daily_token_budget = Some(1000);
+
+        let marker = temp.join("precheck-should-not-run.txt");
+        let bot_dir = t0_bots::init_sample_bot(&bots_dir, "budget-bot", "claude-work").unwrap();
+        let precheck_cmd = format!("echo ran > \"{}\" && echo dirty", marker.to_string_lossy());
+        let bot_toml = format!(
+            "name = \"budget-bot\"\nprofile = \"claude-work\"\ncwd = \"{}\"\nenabled = true\nprecheck_cmd = '{}'\n",
+            work_dir.to_string_lossy().replace('\\', "\\\\"),
+            precheck_cmd
+        );
+        std::fs::write(bot_dir.join("bot.toml"), bot_toml).unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store.set_meta("usage_accounting_version", "2").unwrap();
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        store
+            .add_usage_daily(&today, "claude-work", "claude", 700, 300, 5000, 0)
+            .unwrap();
+
+        let backend = Arc::new(MockBackend::default());
+        let bridge = FullDaemonBridge::new(backend.clone(), store.clone(), cfg);
+
+        let engine = t0_orch::OrchEngine::new(&store, backend.as_ref());
+        engine.create_run("r1", "Run 1", "Obj").unwrap();
+        engine.add_task("t1", "r1", "Task 1", "Spec", &[]).unwrap();
+
+        // 1. orch spawn_orch_worker_capped pauses BEFORE claiming lease or spawning
+        let spawn_err = bridge
+            .spawn_orch_worker_capped(
+                "t1",
+                "claude-work",
+                Some(&work_dir.to_string_lossy()),
+                false,
+                None,
+                None,
+                None,
+                AccessMode::Supervised,
+            )
+            .unwrap_err();
+        assert!(
+            spawn_err.to_string().contains("guardrail pause"),
+            "unexpected spawn_err: {spawn_err}"
+        );
+        let task = store.get_task("t1").unwrap().unwrap();
+        assert_eq!(task.status, "ready");
+        assert_eq!(task.owner_dispatch_id, None);
+        assert!(backend.spawned.lock().unwrap().is_empty());
+
+        // 2. fanout_orch pauses BEFORE claiming leases or spawning
+        let fanout_err = bridge
+            .fanout_orch(
+                "r1",
+                "claude-work",
+                Some(&work_dir.to_string_lossy()),
+                false,
+                2,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            fanout_err.to_string().contains("guardrail pause"),
+            "unexpected fanout_err: {fanout_err}"
+        );
+        assert!(backend.spawned.lock().unwrap().is_empty());
+
+        // 3. manual bot run returns guardrail pause error and does NOT run precheck or spawn
+        let bot_err = bridge
+            .execute_bot_in_dir_capped(&bots_dir, "budget-bot", "manual", None, None, None)
+            .unwrap_err();
+        assert!(
+            bot_err.to_string().contains("guardrail pause"),
+            "unexpected bot_err: {bot_err}"
+        );
+        assert!(!marker.exists());
+        assert!(backend.spawned.lock().unwrap().is_empty());
+
+        // 4. cron bot run records a "skipped" bot_runs row with reason instead of spawning
+        let cron_res = bridge
+            .execute_bot_in_dir_capped(
+                &bots_dir,
+                "budget-bot",
+                "cron",
+                Some("2026-12-29T04:00"),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(cron_res["skipped"], true);
+        assert_eq!(cron_res["status"], "skipped");
+        assert!(
+            cron_res["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("guardrail pause")
+        );
+        assert!(!marker.exists());
+        assert!(backend.spawned.lock().unwrap().is_empty());
+        let bot_runs = store.list_bot_runs(Some("budget-bot"), 10).unwrap();
+        assert_eq!(bot_runs.len(), 1);
+        assert_eq!(bot_runs[0].status, "skipped");
+        assert!(
+            bot_runs[0]
+                .summary
+                .as_deref()
+                .unwrap_or("")
+                .contains("guardrail pause")
+        );
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn daemon_get_usage_includes_analytics_14_days() {
+        let temp = std::env::temp_dir().join(format!("t0-daemon-usage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+
+        let mut cfg = test_config(&temp);
+        cfg.profiles[0].daily_token_budget = Some(10_000);
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store.set_meta("usage_accounting_version", "2").unwrap();
+        let today = chrono::Utc::now().date_naive();
+        let today_str = today.format("%Y-%m-%d").to_string();
+        let three_days_ago = (today - chrono::Duration::days(3))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        store
+            .add_usage_daily(
+                &three_days_ago,
+                "claude-work",
+                "claude",
+                1000,
+                200,
+                3000,
+                50,
+            )
+            .unwrap();
+        store
+            .add_usage_daily(&today_str, "claude-work", "claude", 500, 250, 1500, 100)
+            .unwrap();
+
+        let backend = Arc::new(MockBackend::default());
+        let bridge = FullDaemonBridge::new(backend, store, cfg);
+        let usage = bridge.get_usage().unwrap();
+
+        assert!(usage.get("summary").is_some());
+        assert!(usage.get("profiles").is_some());
+        assert!(usage.get("daily").is_some());
+        assert!(usage.get("recommended_profiles").is_some());
+
+        let analytics = usage.get("analytics").expect("analytics field must exist");
+        assert_eq!(analytics["days"].as_array().unwrap().len(), 14);
+        let daily_tokens = analytics["daily_tokens"].as_array().unwrap();
+        assert_eq!(daily_tokens.len(), 14);
+        // Today is index 13: 500 + 250 + 100 = 850 fresh tokens.
+        assert_eq!(daily_tokens[13].as_u64().unwrap(), 850);
+        // 3 days ago is index 10: 1000 + 200 + 50 = 1250 fresh tokens.
+        assert_eq!(daily_tokens[10].as_u64().unwrap(), 1250);
+        assert_eq!(analytics["today_tokens"].as_u64().unwrap(), 850);
+        assert!(analytics["cache_hit_ratio"].as_f64().is_some());
+
+        let profs = analytics["profiles"].as_array().unwrap();
+        assert_eq!(profs.len(), 1);
+        assert_eq!(profs[0]["profile"], "claude-work");
+        assert_eq!(profs[0]["today_tokens"].as_u64().unwrap(), 850);
+        assert_eq!(profs[0]["daily_token_budget"].as_u64().unwrap(), 10_000);
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn guardrail_scans_fresh_jsonl_and_pauses_without_prior_usage_call() {
+        let temp =
+            std::env::temp_dir().join(format!("t0-daemon-fresh-jsonl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let projects_dir = temp.join("projects").join("proj-a");
+        let bots_dir = temp.join("bots");
+        let work_dir = temp.join("repo");
+        std::fs::create_dir_all(&projects_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        // Write a fresh JSONL session log exceeding 95% of daily_token_budget (960 / 1000)
+        // with NO prior `t0 usage` or `add_usage_daily` call.
+        let now_rfc3339 = chrono::Utc::now().to_rfc3339();
+        let line = serde_json::json!({
+            "timestamp": now_rfc3339,
+            "message": {
+                "usage": {
+                    "input_tokens": 700,
+                    "output_tokens": 260,
+                    "cache_read_input_tokens": 4000,
+                    "cache_creation_input_tokens": 0
+                }
+            }
+        });
+        std::fs::write(projects_dir.join("session.jsonl"), format!("{line}\n")).unwrap();
+
+        let mut cfg = test_config(&temp);
+        cfg.general.enforce_quota_guardrails = true;
+        cfg.profiles[0].daily_token_budget = Some(1000);
+
+        let bot_dir = t0_bots::init_sample_bot(&bots_dir, "fresh-bot", "claude-work").unwrap();
+        let bot_toml = format!(
+            "name = \"fresh-bot\"\nprofile = \"claude-work\"\ncwd = \"{}\"\nenabled = true\n",
+            work_dir.to_string_lossy().replace('\\', "\\\\"),
+        );
+        std::fs::write(bot_dir.join("bot.toml"), bot_toml).unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let backend = Arc::new(MockBackend::default());
+        let bridge = FullDaemonBridge::new(backend.clone(), store.clone(), cfg);
+
+        let engine = t0_orch::OrchEngine::new(&store, backend.as_ref());
+        engine.create_run("r1", "Run 1", "Obj").unwrap();
+        engine.add_task("t1", "r1", "Task 1", "Spec", &[]).unwrap();
+
+        let spawn_err = bridge
+            .spawn_orch_worker_capped(
+                "t1",
+                "claude-work",
+                Some(&work_dir.to_string_lossy()),
+                false,
+                None,
+                None,
+                None,
+                AccessMode::Supervised,
+            )
+            .unwrap_err();
+        assert!(
+            is_guardrail_pause_error(&spawn_err),
+            "expected GuardrailPauseError, got: {spawn_err}"
+        );
+        assert_eq!(store.get_task("t1").unwrap().unwrap().status, "ready");
+        assert!(backend.spawned.lock().unwrap().is_empty());
+
+        let fanout_err = bridge
+            .fanout_orch(
+                "r1",
+                "claude-work",
+                Some(&work_dir.to_string_lossy()),
+                false,
+                2,
+                None,
+            )
+            .unwrap_err();
+        assert!(is_guardrail_pause_error(&fanout_err));
+
+        let bot_err = bridge
+            .execute_bot_in_dir_capped(&bots_dir, "fresh-bot", "manual", None, None, None)
+            .unwrap_err();
+        assert!(is_guardrail_pause_error(&bot_err));
+        assert!(backend.spawned.lock().unwrap().is_empty());
+        assert_eq!(
+            store.get_meta("usage_rebuild_complete").unwrap().as_deref(),
+            Some("1")
+        );
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn guardrail_fails_closed_on_future_version_and_allows_home_none_nonzero_budget() {
+        let temp =
+            std::env::temp_dir().join(format!("t0-daemon-fail-closed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+
+        let mut cfg = test_config(&temp);
+        cfg.general.enforce_quota_guardrails = true;
+        cfg.profiles[0].daily_token_budget = Some(1000);
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store.set_meta("usage_accounting_version", "99").unwrap();
+
+        let err =
+            enforce_profile_guardrail(&cfg, &store, &cfg.profiles[0], false, false).unwrap_err();
+        assert!(
+            !is_guardrail_pause_error(&err),
+            "future version refusal must not be treated as GuardrailPauseError: {err}"
+        );
+        assert!(err.to_string().contains("guardrail check failed"));
+
+        // --ignore-quota MUST NOT bypass future DB accounting version refusal.
+        let ignored_err =
+            enforce_profile_guardrail(&cfg, &store, &cfg.profiles[0], false, true).unwrap_err();
+        assert!(!is_guardrail_pause_error(&ignored_err));
+
+        // home == None with non-zero budget warns without blocking Allow; budget == Some(0) still pauses.
+        let store2 = Arc::new(Store::open_in_memory().unwrap());
+        let mut no_home_cfg = cfg.clone();
+        no_home_cfg.profiles[0].home = None;
+        no_home_cfg.profiles[0].daily_token_budget = Some(1000);
+        assert_eq!(
+            enforce_profile_guardrail(
+                &no_home_cfg,
+                &store2,
+                &no_home_cfg.profiles[0],
+                false,
+                false
+            )
+            .unwrap(),
+            None
+        );
+
+        no_home_cfg.profiles[0].daily_token_budget = Some(0);
+        let zero_err = enforce_profile_guardrail(
+            &no_home_cfg,
+            &store2,
+            &no_home_cfg.profiles[0],
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(is_guardrail_pause_error(&zero_err));
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn guardrail_aggregates_shared_canonical_home_across_peers() {
+        let temp =
+            std::env::temp_dir().join(format!("t0-daemon-shared-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let projects_dir = temp.join("projects").join("proj");
+        std::fs::create_dir_all(&projects_dir).unwrap();
+
+        let now_rfc3339 = chrono::Utc::now().to_rfc3339();
+        let line = serde_json::json!({
+            "timestamp": now_rfc3339,
+            "message": {
+                "usage": {
+                    "input_tokens": 500,
+                    "output_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0
+                }
+            }
+        });
+        let session_path = projects_dir.join("shared.jsonl");
+        std::fs::write(&session_path, format!("{line}\n")).unwrap();
+
+        let mut cfg = test_config(&temp);
+        cfg.general.enforce_quota_guardrails = true;
+        cfg.profiles[0].name = "claude-a".into();
+        cfg.profiles[0].daily_token_budget = Some(1000);
+        let mut peer = cfg.profiles[0].clone();
+        peer.key = "2".into();
+        peer.name = "claude-b".into();
+        cfg.profiles.push(peer);
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+
+        // At 500/1000, claude-b is warned with the shared canonical home advisory.
+        let warn = enforce_profile_guardrail(&cfg, &store, &cfg.profiles[1], false, false)
+            .unwrap()
+            .expect("expected shared-home warning");
+        assert!(
+            warn.contains("shared canonical home with [claude-a]"),
+            "unexpected warning: {warn}"
+        );
+
+        // Append another 460 tokens -> 960/1000 (>95%) credited to claude-a,
+        // and claude-b MUST pause via shared-home aggregation.
+        let line2 = serde_json::json!({
+            "timestamp": now_rfc3339,
+            "message": {
+                "usage": {
+                    "input_tokens": 460,
+                    "output_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0
+                }
+            }
+        });
+        let mut content = std::fs::read_to_string(&session_path).unwrap();
+        content.push_str(&format!("{line2}\n"));
+        std::fs::write(&session_path, content).unwrap();
+
+        let pause_err =
+            enforce_profile_guardrail(&cfg, &store, &cfg.profiles[1], false, false).unwrap_err();
+        assert!(
+            is_guardrail_pause_error(&pause_err),
+            "expected shared-home Pause on claude-b, got: {pause_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn daemon_get_usage_skips_budget_paused_profile_in_recommendation() {
+        let temp =
+            std::env::temp_dir().join(format!("t0-daemon-rec-guarded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let home_a = temp.join("home-a");
+        let home_b = temp.join("home-b");
+        std::fs::create_dir_all(&home_a).unwrap();
+        std::fs::create_dir_all(&home_b).unwrap();
+
+        let mut cfg = test_config(&home_a);
+        cfg.profiles = vec![
+            ProfileConfig {
+                key: "1".into(),
+                group: "CODEX".into(),
+                name: "codex-exhausted".into(),
+                provider: "codex".into(),
+                shell_command: "codex".into(),
+                spawn_args: vec!["codex".into()],
+                home: Some(home_a.to_string_lossy().to_string()),
+                env: BTreeMap::new(),
+                access_mode: AccessMode::default(),
+                billing_mode: t0_core::BillingMode::Auto,
+                daily_token_budget: Some(1000),
+            },
+            ProfileConfig {
+                key: "2".into(),
+                group: "CODEX".into(),
+                name: "codex-healthy".into(),
+                provider: "codex".into(),
+                shell_command: "codex".into(),
+                spawn_args: vec!["codex".into()],
+                home: Some(home_b.to_string_lossy().to_string()),
+                env: BTreeMap::new(),
+                access_mode: AccessMode::default(),
+                billing_mode: t0_core::BillingMode::Auto,
+                daily_token_budget: Some(10_000),
+            },
+        ];
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store.set_meta("usage_accounting_version", "2").unwrap();
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        store
+            .add_usage_daily(&today, "codex-exhausted", "codex", 1000, 0, 0, 0)
+            .unwrap();
+        store
+            .add_usage_daily(&today, "codex-healthy", "codex", 100, 0, 0, 0)
+            .unwrap();
+
+        let backend = Arc::new(MockBackend::default());
+        let bridge = FullDaemonBridge::new(backend, store.clone(), cfg);
+
+        let usage = bridge.get_usage().unwrap();
+        assert_eq!(usage["recommended_profiles"]["codex"], "codex-healthy");
+
+        // Once codex-healthy is also exhausted, codex has no recommended profile.
+        store
+            .add_usage_daily(&today, "codex-healthy", "codex", 9900, 0, 0, 0)
+            .unwrap();
+        let usage2 = bridge.get_usage().unwrap();
+        assert!(usage2["recommended_profiles"].get("codex").is_none());
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

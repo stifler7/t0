@@ -191,6 +191,7 @@ mod tests {
                 default_mode: LaunchMode::Work,
                 default_access_mode: AccessMode::Supervised,
                 db_path: "/nonexistent/t0-projects-test.db".into(),
+                enforce_quota_guardrails: true,
             },
             server: ServerConfig::default(),
             hooks: HooksConfig::default(),

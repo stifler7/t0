@@ -146,6 +146,11 @@ CREATE TABLE IF NOT EXISTS decision_gates (
     created_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_hook_events_created ON hook_events(created_at);
 CREATE INDEX IF NOT EXISTS idx_quota_lookup ON quota_readings(profile, provider, window_name, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_run_status ON tasks(run_id, status);
@@ -239,6 +244,19 @@ pub struct TaskRecord {
     #[serde(default)]
     pub verify_cmd: Option<String>,
     #[serde(default)]
+    pub spec_file: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewTaskInput {
+    pub id: String,
+    pub run_id: String,
+    pub name: String,
+    pub spec: String,
+    pub deps: Vec<String>,
+    pub parent_task_id: Option<String>,
+    pub role: Option<String>,
+    pub verify_cmd: Option<String>,
     pub spec_file: Option<String>,
 }
 
@@ -393,6 +411,32 @@ impl Store {
         self.conn
             .lock()
             .map_err(|_| anyhow!("t0-store sqlite mutex poisoned"))
+    }
+
+    // ---------------------------------------------------------------------
+    // Metadata key-value store
+    // ---------------------------------------------------------------------
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .with_context(|| format!("reading meta key '{key}'"))
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+        .with_context(|| format!("setting meta key '{key}'"))?;
+        Ok(())
     }
 
     // ---------------------------------------------------------------------
@@ -762,6 +806,71 @@ impl Store {
         Ok(())
     }
 
+    /// Atomically inspects `meta.usage_accounting_version` inside a `BEGIN IMMEDIATE` transaction
+    /// and migrates to `target_version` when missing or older:
+    /// - Missing / empty / `< target_version`: clears `usage_checkpoints` and `usage_daily`,
+    ///   records `usage_accounting_version = target_version` and `usage_rebuild_complete = "0"`,
+    ///   commits, and returns `Ok(true)`.
+    /// - `== target_version`: returns `Ok(false)`.
+    /// - `> target_version` or non-empty unparseable string: returns `Err(...)` to refuse downgrade.
+    pub fn migrate_usage_accounting_version(&self, target_version: u32) -> Result<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting usage_accounting_version migration transaction")?;
+
+        let existing_raw: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'usage_accounting_version'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("reading usage_accounting_version")?;
+
+        let needs_migration = match existing_raw.as_deref().map(str::trim) {
+            None | Some("") => true,
+            Some(raw) => {
+                let parsed: u32 = raw.parse().map_err(|_| {
+                    anyhow!(
+                        "refusing usage accounting migration: unparseable usage_accounting_version '{raw}'"
+                    )
+                })?;
+                if parsed > target_version {
+                    bail!(
+                        "refusing destructive usage accounting downgrade: existing version {parsed} > target version {target_version}"
+                    );
+                }
+                parsed < target_version
+            }
+        };
+
+        if !needs_migration {
+            return Ok(false);
+        }
+
+        tx.execute("DELETE FROM usage_checkpoints", [])
+            .context("clearing usage_checkpoints during migration")?;
+        tx.execute("DELETE FROM usage_daily", [])
+            .context("clearing usage_daily during migration")?;
+        let target_str = target_version.to_string();
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('usage_accounting_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![target_str],
+        )
+        .context("recording usage_accounting_version")?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('usage_rebuild_complete', '0')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .context("recording usage_rebuild_complete")?;
+        tx.commit()
+            .context("committing usage_accounting_version migration")?;
+        Ok(true)
+    }
+
     // ---------------------------------------------------------------------
     // Quota readings
     // ---------------------------------------------------------------------
@@ -775,28 +884,101 @@ impl Store {
         reset_at: Option<&str>,
         source: &str,
     ) -> Result<i64> {
-        let now = now_secs();
-        let conn = self.lock()?;
-        conn.execute(
+        self.record_quota_at(
+            profile,
+            provider,
+            window_name,
+            used_percent,
+            reset_at,
+            source,
+            None,
+        )
+    }
+
+    /// Records a quota reading with an optional explicit observation timestamp (`observed_at`).
+    /// Never overwrites a newer `recorded_at` observation and skips duplicate identical rows at the
+    /// same timestamp so re-scanning an old event cannot refresh its freshness.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_quota_at(
+        &self,
+        profile: &str,
+        provider: &str,
+        window_name: &str,
+        used_percent: f64,
+        reset_at: Option<&str>,
+        source: &str,
+        observed_at: Option<i64>,
+    ) -> Result<i64> {
+        let effective_ts = observed_at.unwrap_or_else(now_secs);
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting record_quota_at transaction")?;
+
+        let latest: Option<(i64, f64, Option<String>, String, i64)> = tx
+            .query_row(
+                "SELECT id, used_percent, reset_at, source, recorded_at
+                 FROM quota_readings
+                 WHERE profile = ?1 AND provider = ?2 AND window_name = ?3
+                 ORDER BY recorded_at DESC, id DESC
+                 LIMIT 1",
+                params![profile, provider, window_name],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .context("checking latest quota reading")?;
+
+        if let Some((existing_id, existing_used, existing_reset, existing_src, existing_ts)) =
+            latest
+        {
+            if existing_ts > effective_ts {
+                return Ok(existing_id);
+            }
+            if existing_ts == effective_ts
+                && (existing_used - used_percent).abs() < 1e-9
+                && existing_reset.as_deref() == reset_at
+                && existing_src == source
+            {
+                return Ok(existing_id);
+            }
+        }
+
+        tx.execute(
             "INSERT INTO quota_readings (profile, provider, window_name, used_percent, reset_at, source, recorded_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![profile, provider, window_name, used_percent, reset_at, source, now],
+            params![profile, provider, window_name, used_percent, reset_at, source, effective_ts],
         )
         .context("recording quota reading")?;
-        Ok(conn.last_insert_rowid())
+        let row_id = tx.last_insert_rowid();
+        tx.commit().context("committing record_quota_at")?;
+        Ok(row_id)
     }
 
     pub fn latest_quotas(&self) -> Result<Vec<QuotaReading>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, profile, provider, window_name, used_percent, reset_at, source, recorded_at
-             FROM quota_readings
-             WHERE id IN (
-                SELECT MAX(id)
-                FROM quota_readings
-                GROUP BY profile, provider, window_name
+            "SELECT q.id, q.profile, q.provider, q.window_name, q.used_percent, q.reset_at, q.source, q.recorded_at
+             FROM quota_readings q
+             WHERE NOT EXISTS (
+                 SELECT 1
+                 FROM quota_readings q2
+                 WHERE q2.profile = q.profile
+                   AND q2.provider = q.provider
+                   AND q2.window_name = q.window_name
+                   AND (
+                       q2.recorded_at > q.recorded_at
+                       OR (q2.recorded_at = q.recorded_at AND q2.id > q.id)
+                   )
              )
-             ORDER BY provider ASC, profile ASC, window_name ASC",
+             ORDER BY q.provider ASC, q.profile ASC, q.window_name ASC",
         )?;
         let rows = stmt
             .query_map([], |row| {
@@ -855,6 +1037,20 @@ impl Store {
         )
         .optional()
         .context("fetching run")
+    }
+
+    pub fn update_run_status(&self, id: &str, status: &str) -> Result<bool> {
+        if !matches!(status, "active" | "completed" | "cancelled" | "paused") {
+            bail!("invalid run status '{status}'");
+        }
+        let conn = self.lock()?;
+        let affected = conn
+            .execute(
+                "UPDATE runs SET status = ?2 WHERE id = ?1",
+                params![id, status],
+            )
+            .with_context(|| format!("updating run '{id}' status"))?;
+        Ok(affected > 0)
     }
 
     pub fn list_runs(&self) -> Result<Vec<RunRecord>> {
@@ -994,6 +1190,161 @@ impl Store {
             verify_cmd: verify_cmd.map(str::to_string),
             spec_file: spec_file.map(str::to_string),
         })
+    }
+
+    /// Inserts all tasks inside a single `Immediate` transaction, validating IDs/names,
+    /// run existence/active state, parent/dependency existence (already in DB or earlier in the
+    /// same batch in the same run), and rolling back the entire batch on any error.
+    pub fn create_tasks_batch_atomic(&self, tasks: &[NewTaskInput]) -> Result<Vec<TaskRecord>> {
+        self.create_tasks_batch_atomic_checked(tasks, true)
+    }
+
+    /// Inserts all tasks inside a single `Immediate` transaction with optional active-run check.
+    pub fn create_tasks_batch_atomic_checked(
+        &self,
+        tasks: &[NewTaskInput],
+        require_active_run: bool,
+    ) -> Result<Vec<TaskRecord>> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = now_secs();
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting create_tasks_batch_atomic transaction")?;
+
+        let mut created = Vec::with_capacity(tasks.len());
+        let mut verified_runs = HashSet::new();
+
+        for task in tasks {
+            validate_store_identifier("task id", &task.id)?;
+            validate_store_identifier("run_id", &task.run_id)?;
+            let trimmed_name = task.name.trim();
+            if trimmed_name.is_empty() {
+                bail!("invalid task name for '{}': must not be empty", task.id);
+            }
+
+            if verified_runs.insert(task.run_id.clone()) {
+                let run_status: Option<String> = tx
+                    .query_row(
+                        "SELECT status FROM runs WHERE id = ?1",
+                        params![&task.run_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .with_context(|| format!("checking run '{}'", task.run_id))?;
+                let Some(run_status) = run_status else {
+                    bail!("run '{}' not found", task.run_id);
+                };
+                if require_active_run && run_status != "active" {
+                    bail!(
+                        "conflicting run state: run '{}' is not active (status '{}')",
+                        task.run_id,
+                        run_status
+                    );
+                }
+            }
+
+            if let Some(ref parent_id) = task.parent_task_id {
+                validate_store_identifier("parent_task_id", parent_id)?;
+                if parent_id == &task.id {
+                    bail!("task '{}' cannot be its own parent", task.id);
+                }
+                let parent_run_id: Option<String> = tx
+                    .query_row(
+                        "SELECT run_id FROM tasks WHERE id = ?1",
+                        params![parent_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .with_context(|| format!("checking parent task '{parent_id}'"))?;
+                let Some(parent_run_id) = parent_run_id else {
+                    bail!("parent task '{parent_id}' not found");
+                };
+                if parent_run_id != task.run_id {
+                    bail!(
+                        "parent task '{parent_id}' belongs to run '{parent_run_id}', not '{}'",
+                        task.run_id
+                    );
+                }
+            }
+
+            let mut all_deps_completed = true;
+            for dep in &task.deps {
+                validate_store_identifier("dependency id", dep)?;
+                if dep == &task.id {
+                    bail!("task '{}' cannot depend on itself", task.id);
+                }
+                let dep_row: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT run_id, status FROM tasks WHERE id = ?1",
+                        params![dep],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .with_context(|| format!("checking dependency '{dep}'"))?;
+                let Some((dep_run_id, dep_status)) = dep_row else {
+                    bail!("dependency task '{dep}' not found");
+                };
+                if dep_run_id != task.run_id {
+                    bail!(
+                        "dependency task '{dep}' belongs to run '{dep_run_id}', not '{}'",
+                        task.run_id
+                    );
+                }
+                if dep_status != "completed" {
+                    all_deps_completed = false;
+                }
+            }
+
+            let status = if task.deps.is_empty() || all_deps_completed {
+                "ready"
+            } else {
+                "pending"
+            };
+            let deps_json = serde_json::to_string(&task.deps).context("serializing task deps")?;
+
+            tx.execute(
+                "INSERT INTO tasks (id, run_id, name, spec, deps_json, status, owner_dispatch_id, lease_expires_at, summary, updated_at, parent_task_id, role, verify_cmd, spec_file)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    &task.id,
+                    &task.run_id,
+                    trimmed_name,
+                    &task.spec,
+                    &deps_json,
+                    status,
+                    now,
+                    task.parent_task_id.as_deref(),
+                    task.role.as_deref(),
+                    task.verify_cmd.as_deref(),
+                    task.spec_file.as_deref()
+                ],
+            )
+            .with_context(|| format!("creating task '{}' in run '{}'", task.id, task.run_id))?;
+
+            created.push(TaskRecord {
+                id: task.id.clone(),
+                run_id: task.run_id.clone(),
+                name: trimmed_name.to_string(),
+                spec: task.spec.clone(),
+                deps: task.deps.clone(),
+                status: status.to_string(),
+                owner_dispatch_id: None,
+                lease_expires_at: None,
+                summary: None,
+                updated_at: now,
+                parent_task_id: task.parent_task_id.clone(),
+                role: task.role.clone(),
+                verify_cmd: task.verify_cmd.clone(),
+                spec_file: task.spec_file.clone(),
+            });
+        }
+
+        tx.commit()
+            .context("committing create_tasks_batch_atomic")?;
+        Ok(created)
     }
 
     pub fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>> {
@@ -1768,6 +2119,29 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
+}
+
+fn validate_store_identifier(label: &str, name: &str) -> Result<()> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        bail!(
+            "invalid {label} '{name}': must be 1..=64 ASCII characters (got len {})",
+            bytes.len()
+        );
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        bail!("invalid {label} '{name}': must start with an ASCII letter or digit");
+    }
+    if name.contains("..") {
+        bail!("invalid {label} '{name}': must not contain '..'");
+    }
+    for &b in bytes {
+        let ok = b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-';
+        if !ok {
+            bail!("invalid {label} '{name}': contains disallowed character");
+        }
+    }
+    Ok(())
 }
 
 fn row_to_bot_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRunRecord> {
@@ -2638,5 +3012,320 @@ mod tests {
         assert_eq!(comments, vec![c1, c2]);
         assert_eq!(comments[0].line_num, Some(42));
         assert_eq!(comments[1].line_num, None);
+    }
+
+    #[test]
+    fn test_meta_get_set_roundtrip() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.get_meta("usage_accounting_version").unwrap(), None);
+
+        store.set_meta("usage_accounting_version", "1").unwrap();
+        assert_eq!(
+            store
+                .get_meta("usage_accounting_version")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+
+        store.set_meta("usage_accounting_version", "2").unwrap();
+        assert_eq!(
+            store
+                .get_meta("usage_accounting_version")
+                .unwrap()
+                .as_deref(),
+            Some("2")
+        );
+    }
+
+    #[test]
+    fn test_create_tasks_batch_atomic_rolls_back_on_error() {
+        let store = Store::open_in_memory().unwrap();
+        store.create_run("r-batch", "Batch", "Atomic DAG").unwrap();
+        store.create_run("r-other", "Other", "Cross run").unwrap();
+        store
+            .create_task("t-other", "r-other", "OtherTask", "spec", &[])
+            .unwrap();
+
+        // Valid batch with intra-batch dependency and parent_task_id succeeds.
+        let valid = vec![
+            NewTaskInput {
+                id: "t-1".into(),
+                run_id: "r-batch".into(),
+                name: "First".into(),
+                spec: "spec 1".into(),
+                deps: vec![],
+                parent_task_id: None,
+                role: Some("planner".into()),
+                verify_cmd: None,
+                spec_file: None,
+            },
+            NewTaskInput {
+                id: "t-2".into(),
+                run_id: "r-batch".into(),
+                name: "Second".into(),
+                spec: "spec 2".into(),
+                deps: vec!["t-1".into()],
+                parent_task_id: Some("t-1".into()),
+                role: Some("worker".into()),
+                verify_cmd: Some("cargo test".into()),
+                spec_file: None,
+            },
+        ];
+        let created = store.create_tasks_batch_atomic(&valid).unwrap();
+        assert_eq!(created.len(), 2);
+        assert_eq!(created[0].status, "ready");
+        assert_eq!(created[1].status, "pending");
+
+        // Invalid batch (3rd task has missing dep) MUST roll back 1st and 2nd tasks completely.
+        let failing_missing_dep = vec![
+            NewTaskInput {
+                id: "t-rollback-1".into(),
+                run_id: "r-batch".into(),
+                name: "RB1".into(),
+                spec: "s".into(),
+                deps: vec!["t-1".into()],
+                parent_task_id: None,
+                role: None,
+                verify_cmd: None,
+                spec_file: None,
+            },
+            NewTaskInput {
+                id: "t-rollback-2".into(),
+                run_id: "r-batch".into(),
+                name: "RB2".into(),
+                spec: "s".into(),
+                deps: vec!["t-rollback-1".into()],
+                parent_task_id: None,
+                role: None,
+                verify_cmd: None,
+                spec_file: None,
+            },
+            NewTaskInput {
+                id: "t-rollback-3".into(),
+                run_id: "r-batch".into(),
+                name: "RB3".into(),
+                spec: "s".into(),
+                deps: vec!["does-not-exist".into()],
+                parent_task_id: None,
+                role: None,
+                verify_cmd: None,
+                spec_file: None,
+            },
+        ];
+        assert!(
+            store
+                .create_tasks_batch_atomic(&failing_missing_dep)
+                .is_err()
+        );
+        assert_eq!(store.list_tasks("r-batch").unwrap().len(), 2);
+        assert!(store.get_task("t-rollback-1").unwrap().is_none());
+        assert!(store.get_task("t-rollback-2").unwrap().is_none());
+
+        // Self-dep, cross-run dep, missing run_id, and duplicate id also roll back cleanly.
+        let failing_self_dep = vec![
+            NewTaskInput {
+                id: "t-rb-a".into(),
+                run_id: "r-batch".into(),
+                name: "A".into(),
+                spec: "s".into(),
+                deps: vec![],
+                parent_task_id: None,
+                role: None,
+                verify_cmd: None,
+                spec_file: None,
+            },
+            NewTaskInput {
+                id: "t-rb-self".into(),
+                run_id: "r-batch".into(),
+                name: "Self".into(),
+                spec: "s".into(),
+                deps: vec!["t-rb-self".into()],
+                parent_task_id: None,
+                role: None,
+                verify_cmd: None,
+                spec_file: None,
+            },
+        ];
+        assert!(store.create_tasks_batch_atomic(&failing_self_dep).is_err());
+        assert!(store.get_task("t-rb-a").unwrap().is_none());
+
+        let failing_cross_run = vec![NewTaskInput {
+            id: "t-rb-b".into(),
+            run_id: "r-batch".into(),
+            name: "B".into(),
+            spec: "s".into(),
+            deps: vec!["t-other".into()],
+            parent_task_id: None,
+            role: None,
+            verify_cmd: None,
+            spec_file: None,
+        }];
+        assert!(store.create_tasks_batch_atomic(&failing_cross_run).is_err());
+        assert_eq!(store.list_tasks("r-batch").unwrap().len(), 2);
+
+        let failing_bad_run = vec![NewTaskInput {
+            id: "t-bad-run".into(),
+            run_id: "no-such-run".into(),
+            name: "BadRun".into(),
+            spec: "s".into(),
+            deps: vec![],
+            parent_task_id: None,
+            role: None,
+            verify_cmd: None,
+            spec_file: None,
+        }];
+        assert!(store.create_tasks_batch_atomic(&failing_bad_run).is_err());
+
+        // Inactive run and invalid batch IDs / blank names must be rejected inside BEGIN IMMEDIATE.
+        store.create_run("r-done", "Done", "Inactive").unwrap();
+        assert!(store.update_run_status("r-done", "completed").unwrap());
+        let failing_inactive = vec![NewTaskInput {
+            id: "t-inactive".into(),
+            run_id: "r-done".into(),
+            name: "ShouldFail".into(),
+            spec: "s".into(),
+            deps: vec![],
+            parent_task_id: None,
+            role: None,
+            verify_cmd: None,
+            spec_file: None,
+        }];
+        let err_inactive = store
+            .create_tasks_batch_atomic(&failing_inactive)
+            .unwrap_err();
+        assert!(err_inactive.to_string().contains("conflicting run state"));
+        assert!(store.list_tasks("r-done").unwrap().is_empty());
+
+        let failing_bad_id = vec![NewTaskInput {
+            id: "bad:id".into(),
+            run_id: "r-batch".into(),
+            name: "ValidName".into(),
+            spec: "s".into(),
+            deps: vec![],
+            parent_task_id: None,
+            role: None,
+            verify_cmd: None,
+            spec_file: None,
+        }];
+        assert!(store.create_tasks_batch_atomic(&failing_bad_id).is_err());
+
+        let failing_blank_name = vec![NewTaskInput {
+            id: "t-blank-name".into(),
+            run_id: "r-batch".into(),
+            name: "   \t ".into(),
+            spec: "s".into(),
+            deps: vec![],
+            parent_task_id: None,
+            role: None,
+            verify_cmd: None,
+            spec_file: None,
+        }];
+        assert!(
+            store
+                .create_tasks_batch_atomic(&failing_blank_name)
+                .is_err()
+        );
+        assert!(store.get_task("t-blank-name").unwrap().is_none());
+    }
+
+    #[test]
+    fn test_migrate_usage_accounting_version_atomic_and_rejects_future_version() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .add_usage_daily("2026-12-29", "codex", "codex", 100, 50, 0, 0)
+            .unwrap();
+        store.set_meta("usage_accounting_version", "1").unwrap();
+
+        // Missing/older version migrates atomically and clears stale usage data.
+        assert!(store.migrate_usage_accounting_version(2).unwrap());
+        assert_eq!(
+            store
+                .get_meta("usage_accounting_version")
+                .unwrap()
+                .as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            store.get_meta("usage_rebuild_complete").unwrap().as_deref(),
+            Some("0")
+        );
+        assert!(store.list_usage_daily(30).unwrap().is_empty());
+
+        // Same version is idempotent and leaves new usage rows intact.
+        store
+            .add_usage_daily("2026-12-29", "codex", "codex", 42, 10, 0, 0)
+            .unwrap();
+        assert!(!store.migrate_usage_accounting_version(2).unwrap());
+        assert_eq!(store.list_usage_daily(30).unwrap().len(), 1);
+
+        // Future version refuses downgrade and preserves existing usage rows.
+        store.set_meta("usage_accounting_version", "3").unwrap();
+        let err = store.migrate_usage_accounting_version(2).unwrap_err();
+        assert!(err.to_string().contains("downgrade"));
+        assert_eq!(store.list_usage_daily(30).unwrap().len(), 1);
+
+        // Unparseable non-empty version also refuses migration cleanly.
+        store.set_meta("usage_accounting_version", "vNext").unwrap();
+        let bad_err = store.migrate_usage_accounting_version(2).unwrap_err();
+        assert!(bad_err.to_string().contains("unparseable"));
+        assert_eq!(store.list_usage_daily(30).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_record_quota_at_preserves_observed_at_and_skips_stale_or_duplicate() {
+        let store = Store::open_in_memory().unwrap();
+        let id1 = store
+            .record_quota_at(
+                "codex",
+                "codex",
+                "5h",
+                40.0,
+                None,
+                "codex_jsonl",
+                Some(1_000),
+            )
+            .unwrap();
+        // Identical observation at the same timestamp must not insert a duplicate row.
+        let id_dup = store
+            .record_quota_at(
+                "codex",
+                "codex",
+                "5h",
+                40.0,
+                None,
+                "codex_jsonl",
+                Some(1_000),
+            )
+            .unwrap();
+        assert_eq!(id_dup, id1);
+
+        // Older observation must not overwrite newer observation.
+        let id_older = store
+            .record_quota_at("codex", "codex", "5h", 10.0, None, "codex_jsonl", Some(900))
+            .unwrap();
+        assert_eq!(id_older, id1);
+
+        let rows = store.latest_quotas().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].recorded_at, 1_000);
+        assert!((rows[0].used_percent - 40.0).abs() < f64::EPSILON);
+
+        // Newer observation advances recorded_at.
+        let id2 = store
+            .record_quota_at(
+                "codex",
+                "codex",
+                "5h",
+                65.0,
+                None,
+                "codex_jsonl",
+                Some(1_500),
+            )
+            .unwrap();
+        assert_ne!(id2, id1);
+        let rows2 = store.latest_quotas().unwrap();
+        assert_eq!(rows2[0].recorded_at, 1_500);
+        assert!((rows2[0].used_percent - 65.0).abs() < f64::EPSILON);
     }
 }

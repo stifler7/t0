@@ -35,6 +35,26 @@ pub fn work_panes_in_current_tab(backend: &dyn TerminalBackend, all: &[PaneInfo]
         .collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchOutcome {
+    pub status: String,
+    pub pane_id: Option<String>,
+}
+
+fn same_work_dir(a: &Path, b: &Path) -> bool {
+    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    #[cfg(windows)]
+    {
+        ca.to_string_lossy()
+            .eq_ignore_ascii_case(&cb.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        ca == cb
+    }
+}
+
 pub fn launch_in_work_area(
     backend: &dyn TerminalBackend,
     work_dir: &Path,
@@ -44,6 +64,27 @@ pub fn launch_in_work_area(
     spawn_args: &[String],
     layout: ForceLayout,
 ) -> Result<String> {
+    launch_in_work_area_structured(
+        backend,
+        work_dir,
+        workdir_changed,
+        label,
+        shell_command,
+        spawn_args,
+        layout,
+    )
+    .map(|o| o.status)
+}
+
+pub fn launch_in_work_area_structured(
+    backend: &dyn TerminalBackend,
+    work_dir: &Path,
+    workdir_changed: &mut bool,
+    label: &str,
+    shell_command: &str,
+    spawn_args: &[String],
+    layout: ForceLayout,
+) -> Result<LaunchOutcome> {
     let caps = backend.capabilities();
     let all_panes = if caps.can_list {
         backend.list_panes().unwrap_or_default()
@@ -56,8 +97,16 @@ pub fn launch_in_work_area(
         layout,
         ForceLayout::Tab | ForceLayout::UseMode(LaunchMode::Tab)
     ) {
-        backend.spawn_tab(work_dir, spawn_args)?;
-        return Ok(format!("Tab: {label}"));
+        let new_id = backend.spawn_tab(work_dir, spawn_args)?;
+        let status = if let Some(ref pid) = new_id {
+            format!("Tab #{pid}: {label}")
+        } else {
+            format!("Tab: {label}")
+        };
+        return Ok(LaunchOutcome {
+            status,
+            pane_id: new_id,
+        });
     }
 
     // In Work mode, reuse the largest idle shell pane so we don't multiply panes unnecessarily.
@@ -71,11 +120,21 @@ pub fn launch_in_work_area(
             .collect();
         idle.sort_by_key(|p| std::cmp::Reverse(p.cols * p.rows));
         if let Some(target) = idle.first() {
-            let line = format_shell_command(label, shell_command, work_dir, *workdir_changed);
+            let needs_cd = *workdir_changed
+                || target
+                    .cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|c| !same_work_dir(Path::new(c), work_dir));
+            let line = format_shell_command(label, shell_command, work_dir, needs_cd);
             *workdir_changed = false;
             backend.send_text(&target.pane_id, &line)?;
             let _ = backend.focus_pane(&target.pane_id);
-            return Ok(format!("Opened in pane #{}: {label}", target.pane_id));
+            return Ok(LaunchOutcome {
+                status: format!("Opened in pane #{}: {label}", target.pane_id),
+                pane_id: Some(target.pane_id.clone()),
+            });
         }
     }
 
@@ -104,12 +163,16 @@ pub fn launch_in_work_area(
     };
 
     let new_id = backend.split_pane(resolved_target, dir, percent, work_dir, spawn_args)?;
-    if let Some(ref pid) = new_id {
+    let status = if let Some(ref pid) = new_id {
         let _ = backend.focus_pane(pid);
-        Ok(format!("Split pane #{pid}: {label}"))
+        format!("Split pane #{pid}: {label}")
     } else {
-        Ok(format!("Split: {label}"))
-    }
+        format!("Split: {label}")
+    };
+    Ok(LaunchOutcome {
+        status,
+        pane_id: new_id,
+    })
 }
 
 #[cfg(any(windows, test))]
@@ -460,13 +523,14 @@ fn format_shell_command(
     #[cfg(windows)]
     {
         let safe_label = escape_ps_single_quoted(label);
-        let prefix = if cd_first {
+        if cd_first {
             let safe_dir = escape_ps_single_quoted(&work_dir.to_string_lossy());
-            format!("Set-Location -LiteralPath '{safe_dir}'; ")
+            format!(
+                "Set-Location -LiteralPath '{safe_dir}' -ErrorAction Stop; if ($?) {{ $Host.UI.RawUI.WindowTitle = '{safe_label}'; {shell_command} }}\r"
+            )
         } else {
-            String::new()
-        };
-        format!("{prefix}$Host.UI.RawUI.WindowTitle = '{safe_label}'; {shell_command}\r")
+            format!("$Host.UI.RawUI.WindowTitle = '{safe_label}'; {shell_command}\r")
+        }
     }
     #[cfg(not(windows))]
     {
@@ -507,6 +571,8 @@ mod tests {
             home: Some("~/.codex_p".into()),
             env,
             access_mode: AccessMode::default(),
+            billing_mode: t0_core::BillingMode::Auto,
+            daily_token_budget: None,
         }
     }
 
@@ -678,6 +744,8 @@ mod tests {
             home: None,
             env: BTreeMap::new(),
             access_mode: AccessMode::Supervised,
+            billing_mode: t0_core::BillingMode::Auto,
+            daily_token_budget: None,
         }
     }
 
@@ -809,5 +877,19 @@ mod tests {
         assert!(!safe_cmd.contains("--model"));
         assert!(!safe_cmd.contains("--effort"));
         assert!(safe_cmd.ends_with("& 'claude'"));
+    }
+
+    #[test]
+    fn test_format_shell_command_enforces_checked_directory_change() {
+        let cmd = format_shell_command("codex", "codex", Path::new("C:\\repo\\alpha"), true);
+        #[cfg(windows)]
+        {
+            assert!(cmd.contains("Set-Location -LiteralPath 'C:\\repo\\alpha' -ErrorAction Stop;"));
+            assert!(cmd.contains("if ($?) {"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(cmd.starts_with("cd 'C:\\repo\\alpha' && "));
+        }
     }
 }

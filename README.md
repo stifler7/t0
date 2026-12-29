@@ -42,9 +42,16 @@ t0
   - `[U]` **Usage** — `[R]` refresh live quotas
   - `[C]` **CLI Output**
 - **Right rail**: Quick Launch (`[1]`–`[6]`, `[a]`, shells `[7]` plus Windows-specific `[8]` `git bash` / `[9]` `wsl ubuntu`, `[g]` `lazygit` when installed, layout `[d]`/`[e]`/`[t]`) + live Quotas mini-meter
-- **Global keys**: `[p]` Project Picker, `[c]` add/change project dir (saved to `config.toml`), `[:]` Command Palette (`t0 <subcmd>` or `!<shell>`), `[m]` Access Mode, `[s]` Launch Mode, `[?]` 5-page Guide, `[q]` Quit
+- **Global keys**: `[p]` Project Picker, `[c]` add/change project dir (saved to `config.toml`), `Ctrl+K` / `/` Fuzzy Palette (`:` Command Palette), `[z]` Zoom Mode, `[n]` New Agent, `[W]` New Review Loop, `[Q]` QR Pairing, `[m]` Access Mode, `[s]` Launch Mode, `[?]` Guide, `[q]` Quit
 
-See the full walkthrough in [`docs/getting-started.md`](docs/getting-started.md).
+See the full walkthrough in [`docs/getting-started.md`](docs/getting-started.md) and usage/budget rules in [`docs/usage-terms.md`](docs/usage-terms.md).
+
+## What's new in v0.4
+
+- **Mouse + Keyboard Cockpit**: Clickable rails, tabs, and modals alongside full keyboard navigation, `[z]` **Zoom Mode** for full-width Center stage focus, and a **non-blocking background spinner** during refreshes and spawns.
+- **Fuzzy Palette & Quick Actions**: Press `Ctrl+K` or `/` for the **Fuzzy Palette**, `[n]` for **NewAgent**, `[W]` for **NewReviewLoop** (`1`–`3` rounds in Cockpit or Mobile PWA `+ Review Loop`), and `[Q]` for **QrPairing**.
+- **Colorized Diffs & Inline Review**: Inspect colorized unified diffs in the Cockpit (`[v]`) and Mobile PWA, tap/select source lines (`[r]` inline review in Cockpit, tap-to-prefill in PWA), and post comments directly to worker panes.
+- **14-Day Sparkline, Cache Hit Ratio & Daily Budget Guardrails**: Canonical v2 token accounting (`I+O+W` fresh tokens, `R / (I+R)` Cache Hit Ratio), 14-day SVG sparkline, `daily_token_budget` with `80% warn / 95% pause`, and HTTP `429` guardrail enforcement (see [`docs/usage-terms.md`](docs/usage-terms.md)).
 
 ## What's new in v0.3
 
@@ -98,6 +105,7 @@ See the full walkthrough in [`docs/getting-started.md`](docs/getting-started.md)
 ## Documentation
 
 - [Getting Started](docs/getting-started.md)
+- [Usage Terms, Token Accounting & Guardrails](docs/usage-terms.md)
 - [Architecture](docs/architecture.md)
 - [When to use t0](docs/comparison.md)
 - [Hooks](docs/hooks.md)

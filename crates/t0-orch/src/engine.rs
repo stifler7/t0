@@ -9,10 +9,11 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use t0_core::{AccessMode, ProfileConfig};
 use t0_store::{
-    DecisionGateRecord, DispatchRecord, ReviewCommentRecord, RunRecord, Store, TaskRecord,
+    DecisionGateRecord, DispatchRecord, NewTaskInput, ReviewCommentRecord, RunRecord, Store,
+    TaskRecord,
 };
 use t0_terminal::launch::{LaunchOptions, build_profile_spawn_args_with_options};
-use t0_terminal::{SplitDirection, TerminalBackend};
+use t0_terminal::{PaneKind, SplitDirection, TerminalBackend};
 
 #[derive(Debug, Clone)]
 pub struct SpawnWorkerRequest {
@@ -476,59 +477,72 @@ impl<'a> OrchEngine<'a> {
     ) -> Result<Vec<TaskRecord>> {
         validate_safe_identifier(run_id)?;
         validate_safe_identifier(base_name)?;
+        if base_name.len() > 55 {
+            bail!(
+                "invalid review loop base_name '{base_name}': length {} exceeds maximum 55 characters",
+                base_name.len()
+            );
+        }
+        let Some(run) = self.store.get_run(run_id)? else {
+            bail!("run '{run_id}' not found");
+        };
+        if run.status != "active" {
+            bail!(
+                "conflicting run state: run '{run_id}' is not active (status '{}')",
+                run.status
+            );
+        }
         let rounds = rounds.clamp(1, 3);
 
-        let mut created = Vec::with_capacity(1 + (rounds as usize) * 2);
+        let mut inputs = Vec::with_capacity(1 + (rounds as usize) * 2);
         let build_id = format!("{base_name}-build");
-        let build_task = self.add_task_extended(
-            &build_id,
-            run_id,
-            &format!("{base_name} build"),
-            spec,
-            &[],
-            None,
-            Some("builder"),
-            verify_cmd,
-            spec_file,
-        )?;
-        created.push(build_task);
+        validate_safe_identifier(&build_id)?;
+        inputs.push(NewTaskInput {
+            id: build_id.clone(),
+            run_id: run_id.to_string(),
+            name: format!("{base_name} build"),
+            spec: spec.to_string(),
+            deps: Vec::new(),
+            parent_task_id: None,
+            role: Some("builder".to_string()),
+            verify_cmd: verify_cmd.map(str::to_string),
+            spec_file: spec_file.map(str::to_string),
+        });
 
         let mut prev_id = build_id;
         for r in 1..=rounds {
             let review_id = format!("{base_name}-review-{r}");
-            let review_spec = format!("Review round {r} for {base_name}: {spec}");
-            let review_task = self.add_task_extended(
-                &review_id,
-                run_id,
-                &format!("{base_name} review {r}"),
-                &review_spec,
-                std::slice::from_ref(&prev_id),
-                Some(&prev_id),
-                Some("reviewer"),
-                None,
-                spec_file,
-            )?;
-            created.push(review_task);
+            validate_safe_identifier(&review_id)?;
+            inputs.push(NewTaskInput {
+                id: review_id.clone(),
+                run_id: run_id.to_string(),
+                name: format!("{base_name} review {r}"),
+                spec: format!("Review round {r} for {base_name}: {spec}"),
+                deps: vec![prev_id.clone()],
+                parent_task_id: Some(prev_id),
+                role: Some("reviewer".to_string()),
+                verify_cmd: None,
+                spec_file: spec_file.map(str::to_string),
+            });
 
             let fix_id = format!("{base_name}-fix-{r}");
-            let fix_spec = format!("Fix round {r} findings for {base_name}: {spec}");
-            let fix_task = self.add_task_extended(
-                &fix_id,
-                run_id,
-                &format!("{base_name} fix {r}"),
-                &fix_spec,
-                std::slice::from_ref(&review_id),
-                Some(&review_id),
-                Some("builder"),
-                verify_cmd,
-                spec_file,
-            )?;
-            created.push(fix_task);
+            validate_safe_identifier(&fix_id)?;
+            inputs.push(NewTaskInput {
+                id: fix_id.clone(),
+                run_id: run_id.to_string(),
+                name: format!("{base_name} fix {r}"),
+                spec: format!("Fix round {r} findings for {base_name}: {spec}"),
+                deps: vec![review_id.clone()],
+                parent_task_id: Some(review_id),
+                role: Some("builder".to_string()),
+                verify_cmd: verify_cmd.map(str::to_string),
+                spec_file: spec_file.map(str::to_string),
+            });
 
             prev_id = fix_id;
         }
 
-        Ok(created)
+        self.store.create_tasks_batch_atomic_checked(&inputs, true)
     }
 
     pub fn verify_task(&self, task_id: &str, work_dir: &Path) -> Result<(bool, String)> {
@@ -652,18 +666,31 @@ impl<'a> OrchEngine<'a> {
             && self.terminal.capabilities().can_send
             && let Some(ref pane_id) = dispatch.pane_id
         {
-            let clean_file = sanitize_single_line(file_trimmed);
-            let loc = match line_num {
-                Some(line) => format!("{clean_file}:{line}"),
-                None => clean_file,
+            let target_is_agent = if self.terminal.capabilities().can_list {
+                match self.terminal.list_panes() {
+                    Ok(panes) => panes
+                        .iter()
+                        .any(|p| p.pane_id == *pane_id && matches!(p.kind, PaneKind::Agent(_))),
+                    Err(_) => false,
+                }
+            } else {
+                // Fail closed when the terminal backend cannot verify pane identity.
+                false
             };
-            let msg = format!(
-                "[t0 review {norm_sev} {loc}] {}{}",
-                sanitize_single_line(body_trimmed),
-                line_ending()
-            );
-            if self.terminal.send_text(pane_id, &msg).is_ok() {
-                delivered = true;
+            if target_is_agent {
+                let clean_file = sanitize_single_line(file_trimmed);
+                let loc = match line_num {
+                    Some(line) => format!("{clean_file}:{line}"),
+                    None => clean_file,
+                };
+                let msg = format!(
+                    "[t0 review {norm_sev} {loc}] {}{}",
+                    sanitize_single_line(body_trimmed),
+                    line_ending()
+                );
+                if self.terminal.send_text(pane_id, &msg).is_ok() {
+                    delivered = true;
+                }
             }
         }
         Ok((record, delivered))
@@ -784,6 +811,7 @@ mod tests {
         spawn_calls: Mutex<Vec<Vec<String>>>,
         sent_texts: Mutex<Vec<(String, String)>>,
         killed_panes: Mutex<Vec<String>>,
+        panes: Mutex<Vec<PaneInfo>>,
     }
 
     impl MockTerminal {
@@ -796,7 +824,22 @@ mod tests {
                 spawn_calls: Mutex::new(Vec::new()),
                 sent_texts: Mutex::new(Vec::new()),
                 killed_panes: Mutex::new(Vec::new()),
+                panes: Mutex::new(Vec::new()),
             }
+        }
+
+        fn register_pane(&self, pane_id: &str, kind: PaneKind) {
+            self.panes.lock().unwrap().push(PaneInfo {
+                pane_id: pane_id.to_string(),
+                tab_id: "1".to_string(),
+                window_id: "1".to_string(),
+                title: "mock".to_string(),
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                is_active: true,
+                kind,
+            });
         }
     }
 
@@ -821,7 +864,7 @@ mod tests {
         }
 
         fn list_panes(&self) -> Result<Vec<PaneInfo>> {
-            Ok(Vec::new())
+            Ok(self.panes.lock().unwrap().clone())
         }
 
         fn get_text(
@@ -846,8 +889,9 @@ mod tests {
             if self.fail_spawn {
                 bail!("spawn failed");
             }
-            let pid = self.next_pane.fetch_add(1, Ordering::Relaxed);
-            Ok(Some(pid.to_string()))
+            let pid = self.next_pane.fetch_add(1, Ordering::Relaxed).to_string();
+            self.register_pane(&pid, PaneKind::Agent("codex".into()));
+            Ok(Some(pid))
         }
 
         fn split_pane(
@@ -862,6 +906,7 @@ mod tests {
             if self.fail_spawn {
                 bail!("spawn failed");
             }
+            self.register_pane("88", PaneKind::Agent("codex".into()));
             Ok(Some("88".to_string()))
         }
 
@@ -891,6 +936,8 @@ mod tests {
             home: Some("/tmp/codex-plus".into()),
             env,
             access_mode: AccessMode::Supervised,
+            billing_mode: t0_core::BillingMode::Auto,
+            daily_token_budget: None,
         }
     }
 
@@ -1306,5 +1353,238 @@ mod tests {
             .unwrap();
         assert!(!delivered2);
         assert_eq!(term.sent_texts.lock().unwrap().len(), sent_count_before);
+    }
+
+    #[test]
+    fn create_review_loop_rejects_overlong_base_name_and_is_atomic() {
+        let store = Store::open_in_memory().unwrap();
+        let term = MockTerminal::new(false);
+        let engine = OrchEngine::new(&store, &term);
+        engine.create_run("run1", "Run 1", "Test").unwrap();
+
+        // 56 chars > 55 char max (since "-review-1" is 9 chars and max ID is 64).
+        let overlong = "a".repeat(56);
+        let err = engine
+            .create_review_loop("run1", &overlong, "Spec", None, None, 1)
+            .unwrap_err();
+        assert!(err.to_string().contains("55"));
+        assert!(store.list_tasks("run1").unwrap().is_empty());
+
+        // Missing run must fail cleanly.
+        let missing_err = engine
+            .create_review_loop("missing-run", "auth", "Spec", None, None, 1)
+            .unwrap_err();
+        assert!(missing_err.to_string().contains("not found"));
+
+        // Pre-existing conflicting task ID ("dup-review-1") must roll back the entire DAG,
+        // including "dup-build".
+        engine
+            .add_task("dup-review-1", "run1", "Existing", "Pre-existing", &[])
+            .unwrap();
+        let conflict_err = engine
+            .create_review_loop("run1", "dup", "Spec", None, None, 1)
+            .unwrap_err();
+        assert!(
+            conflict_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("unique constraint")
+                || conflict_err.to_string().contains("creating task"),
+            "unexpected conflict error: {conflict_err}"
+        );
+        let tasks_after = store.list_tasks("run1").unwrap();
+        assert_eq!(tasks_after.len(), 1);
+        assert_eq!(tasks_after[0].id, "dup-review-1");
+        assert!(store.get_task("dup-build").unwrap().is_none());
+    }
+
+    #[test]
+    fn comment_dispatch_refuses_delivery_to_idle_shell_but_saves_comment() {
+        let store = Store::open_in_memory().unwrap();
+        let term = MockTerminal::new(false);
+        let engine = OrchEngine::new(&store, &term);
+        engine.create_run("run1", "Run 1", "Test").unwrap();
+        engine
+            .add_task("t1", "run1", "Task 1", "Do work", &[])
+            .unwrap();
+        let spawned = engine
+            .spawn_worker(&SpawnWorkerRequest {
+                task_id: "t1".into(),
+                profile: codex_profile(),
+                repo_root: PathBuf::from("."),
+                use_worktree: false,
+                lease_secs: 60,
+                split_dir: None,
+                access_mode: None,
+                model: None,
+                effort: None,
+                parent_dispatch_id: None,
+            })
+            .unwrap();
+        let pane_id = spawned.pane_id.clone().unwrap();
+        let sent_before = term.sent_texts.lock().unwrap().len();
+
+        for bad_kind in [PaneKind::IdleShell, PaneKind::BusyShell, PaneKind::Sidebar] {
+            {
+                let mut panes = term.panes.lock().unwrap();
+                panes.clear();
+                panes.push(PaneInfo {
+                    pane_id: pane_id.clone(),
+                    tab_id: "1".into(),
+                    window_id: "1".into(),
+                    title: "shell".into(),
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    is_active: true,
+                    kind: bad_kind.clone(),
+                });
+            }
+            let (rec, delivered) = engine
+                .comment_dispatch_with_delivery(
+                    &spawned.dispatch_id,
+                    "src/main.rs",
+                    Some(10),
+                    "minor",
+                    &format!("do not inject into {bad_kind:?}"),
+                    true,
+                )
+                .unwrap();
+            assert!(!delivered, "must refuse delivery for {bad_kind:?}");
+            assert_eq!(rec.file_path, "src/main.rs");
+            assert_eq!(term.sent_texts.lock().unwrap().len(), sent_before);
+        }
+
+        // Missing pane must also refuse delivery while saving the comment.
+        term.panes.lock().unwrap().clear();
+        let (_rec_missing, delivered_missing) = engine
+            .comment_dispatch_with_delivery(
+                &spawned.dispatch_id,
+                "src/main.rs",
+                None,
+                "note",
+                "pane disappeared",
+                true,
+            )
+            .unwrap();
+        assert!(!delivered_missing);
+        assert_eq!(term.sent_texts.lock().unwrap().len(), sent_before);
+
+        let saved = store.list_review_comments(&spawned.dispatch_id).unwrap();
+        assert_eq!(saved.len(), 4);
+    }
+
+    #[test]
+    fn comment_dispatch_fails_closed_when_backend_cannot_list_panes() {
+        struct UnlistableTerminal {
+            sent: Mutex<Vec<(String, String)>>,
+        }
+        impl TerminalBackend for UnlistableTerminal {
+            fn name(&self) -> &'static str {
+                "unlistable"
+            }
+            fn capabilities(&self) -> Capabilities {
+                Capabilities {
+                    can_list: false,
+                    can_spawn: true,
+                    can_read: false,
+                    can_send: true,
+                    can_focus: false,
+                    can_kill: false,
+                }
+            }
+            fn self_pane_id(&self) -> Option<String> {
+                None
+            }
+            fn list_panes(&self) -> Result<Vec<PaneInfo>> {
+                bail!("list not supported")
+            }
+            fn get_text(&self, _: &str, _: Option<i32>, _: bool) -> Result<String> {
+                bail!("read not supported")
+            }
+            fn send_text(&self, pane_id: &str, text: &str) -> Result<()> {
+                self.sent
+                    .lock()
+                    .unwrap()
+                    .push((pane_id.to_string(), text.to_string()));
+                Ok(())
+            }
+            fn spawn_tab(&self, _: &Path, _: &[String]) -> Result<Option<String>> {
+                Ok(Some("77".to_string()))
+            }
+            fn split_pane(
+                &self,
+                _: Option<&str>,
+                _: SplitDirection,
+                _: u8,
+                _: &Path,
+                _: &[String],
+            ) -> Result<Option<String>> {
+                Ok(Some("77".to_string()))
+            }
+            fn focus_pane(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+            fn kill_pane(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let store = Store::open_in_memory().unwrap();
+        let term = UnlistableTerminal {
+            sent: Mutex::new(Vec::new()),
+        };
+        let engine = OrchEngine::new(&store, &term);
+        engine.create_run("run1", "Run 1", "Test").unwrap();
+        engine
+            .add_task("t1", "run1", "Task 1", "Do work", &[])
+            .unwrap();
+        let spawned = engine
+            .spawn_worker(&SpawnWorkerRequest {
+                task_id: "t1".into(),
+                profile: codex_profile(),
+                repo_root: PathBuf::from("."),
+                use_worktree: false,
+                lease_secs: 60,
+                split_dir: None,
+                access_mode: None,
+                model: None,
+                effort: None,
+                parent_dispatch_id: None,
+            })
+            .unwrap();
+
+        let sent_before = term.sent.lock().unwrap().len();
+
+        let (rec, delivered) = engine
+            .comment_dispatch_with_delivery(
+                &spawned.dispatch_id,
+                "src/lib.rs",
+                Some(12),
+                "critical",
+                "do not inject blind",
+                true,
+            )
+            .unwrap();
+        assert!(!delivered, "must fail closed when !caps.can_list");
+        assert_eq!(term.sent.lock().unwrap().len(), sent_before);
+        let comments = store.list_review_comments(&spawned.dispatch_id).unwrap();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].id, rec.id);
+    }
+
+    #[test]
+    fn create_review_loop_rejects_inactive_run_atomically() {
+        let store = Store::open_in_memory().unwrap();
+        let term = MockTerminal::new(false);
+        let engine = OrchEngine::new(&store, &term);
+        engine.create_run("run1", "Run 1", "Test").unwrap();
+        assert!(store.update_run_status("run1", "completed").unwrap());
+
+        let err = engine
+            .create_review_loop("run1", "auth", "Spec", None, None, 1)
+            .unwrap_err();
+        assert!(err.to_string().contains("conflicting run state"));
+        assert!(store.list_tasks("run1").unwrap().is_empty());
     }
 }

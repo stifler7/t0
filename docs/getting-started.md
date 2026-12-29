@@ -12,7 +12,7 @@ Open any terminal and type `t0`:
 t0
 ```
 
-You enter the **full-screen 3-column Main Cockpit** immediately — zero prerequisite `t0 init` required. On first run, `t0` auto-discovers local agent profiles (`~/.codex*`, `~/.claude*`, `~/.gemini/antigravity-cli`), your host terminal adapter, and your Tailscale address, writes `~/.config/t0/config.toml`, and initializes the SQLite WAL database (`~/.local/share/t0/t0.db` or platform equivalent).
+You enter the **full-screen 3-column Main Cockpit** immediately (supporting both **Mouse + Keyboard** interaction and a non-blocking background spinner) — zero prerequisite `t0 init` required. On first run, `t0` auto-discovers local agent profiles (`~/.codex*`, `~/.claude*`, `~/.gemini/antigravity-cli`), your host terminal adapter, and your Tailscale address, writes `~/.config/t0/config.toml`, and initializes the SQLite WAL database (`~/.local/share/t0/t0.db` or platform equivalent). See [`docs/usage-terms.md`](usage-terms.md) for credential handling, canonical v2 token accounting, and daily budget guardrails.
 
 - **Automatic compact fallback:** Minimum Cockpit size is `84x20`; when `width < 84` or `height < 20`, `t0` automatically switches to the compact split-pane sidebar layout. Run `t0 ui --sidebar` at any size to force the compact sidebar.
 - **Optional explicit setup:** When `config.toml` already exists, run `t0 init --force` to re-run discovery, or `t0 info` to inspect detected profiles, terminal, and Tailscale address.
@@ -26,19 +26,24 @@ You enter the **full-screen 3-column Main Cockpit** immediately — zero prerequ
 Run `t0` (or `t0 ui`) to open the 3-column Main Cockpit, or `t0 ui --sidebar` to force the compact split-pane sidebar layout:
 
 - **Left rail (`PROJECTS` + `PANES`)**: Browse registered projects and active terminal panes grouped by project.
-- **Center stage**: Switch between 5 views:
+- **Center stage**: Switch between 5 views (`z` toggles **Zoom Mode** for full-width Center stage focus):
   - `[P]` **Agents** — `[v]` live Terminal/Chat preview toggle, `[i]` reply, `[y]` approve, `[N]` deny, `[x]` kill
-  - `[O]` **Orch & A2A** — `[F]` fan-out, `[G]` resolve gate, `[i]` reply & wake, `[v]` diff viewer
+  - `[O]` **Orch & A2A** — `[F]` fan-out, `[G]` resolve gate, `[i]` reply & wake, `[v]` colorized diff viewer (`[r]` inline review)
   - `[B]` **Bots** — `j`/`k` navigate + `Enter` run
-  - `[U]` **Usage** — 14-day SQLite history & quotas (`[R]` refresh live quotas)
+  - `[U]` **Usage** — 14-day SQLite history, Sparkline, Cache Hit Ratio & Daily Budget guardrails (`[R]` refresh live quotas)
   - `[C]` **CLI Output** — output from `:` Command Palette runs, displayed when the command completes (bounded timeout)
 - **Right rail**: Quick Launch (`[1]`–`[6]`, `[a]`, shells `[7]` plus Windows-specific `[8]` `git bash` / `[9]` `wsl ubuntu`, `[g]` `lazygit` when installed, layout `[d]`/`[e]`/`[t]`) + live Quotas mini-meter.
 
-Global keybindings in the Cockpit:
+Global keybindings in the Cockpit (plus full mouse click support across rails, tabs, and modals):
 
 | Key | Action |
 | --- | --- |
 | `P` / `O` / `B` / `U` / `C` | Switch Center stage view (`Agents`, `Orch & A2A`, `Bots`, `Usage`, `CLI Output`) |
+| `Ctrl+K` / `/` | Open **Fuzzy Palette** across actions, panes, profiles, and projects |
+| `z` | Toggle **Zoom Mode** on the Center stage |
+| `n` | Open **NewAgent** modal |
+| `W` | Open **NewReviewLoop** modal (`1`–`3` rounds) |
+| `Q` | Open **QrPairing** modal |
 | `1`–`6`, `a` | Quick Launch mapped agent profiles in the active project directory |
 | `7`–`9`, `g` | Quick Launch shells (`7`, plus Windows-specific `8` `git bash` / `9` `wsl ubuntu`) and `[g]` (`lazygit`, shown when installed) in the Right rail |
 | `d` / `e` / `t` | Right rail layout actions |
@@ -47,7 +52,7 @@ Global keybindings in the Cockpit:
 | `:` | Open Command Palette (`t0 <subcmd>` or `!<shell>`) |
 | `m` | Cycle Access Mode (`Read-Only`, `Supervised`, `Full Access`) |
 | `s` | Cycle Launch Mode (`Work`, `Split`, `Tab`) |
-| `?` | Open the built-in 5-page Guide |
+| `?` | Open the built-in Guide |
 | `q` | Quit |
 
 ### Access Modes (`[m]`)
@@ -67,17 +72,18 @@ t0 chat codex-plus --limit 30
 
 ---
 
-## 3. Usage & Live Quotas
+## 3. Usage, Analytics & Guardrails
 
-Scan session JSONL logs incrementally (using canonical path deduplication and atomic SQLite checkpoints) and fetch live provider quota readings:
+Scan session JSONL logs incrementally (using canonical v2 accounting, path deduplication, and atomic SQLite checkpoints) and fetch live provider quota readings:
 
 ```sh
 t0 usage --quotas
 ```
 
-- Quota guardrails mark profiles at **`80%` warn** and **`95%` pause**, and recommend the next available profile per provider.
-- Open the `[U]` **Usage** view in `t0` (`[R]` to refresh live quotas), check the Right rail live Quotas mini-meter, or open the **Usage** tab in the Mobile PWA to view 14-day daily totals.
-- Run `t0 usage --reset` if you ever need to rebuild checkpoints and daily totals from scratch.
+- Quota and daily budget guardrails (`daily_token_budget` over fresh `I + O + W` tokens) mark profiles at **`80%` warn** and **`95%` pause**, returning HTTP `429` on automated daemon API spawns when paused (bypass explicitly on CLI with `--ignore-quota`).
+- Open the `[U]` **Usage** view in `t0` (`[R]` to refresh live quotas), check the Right rail live Quotas mini-meter, or open the **Usage** tab in the Mobile PWA to view today's fresh tokens, **Cache Hit Ratio** (`R / (I + R)`), the **14-day Sparkline**, and per-profile budget bars.
+- Run `t0 usage --reset` if you ever need to rebuild checkpoints and canonical v2 daily totals from scratch.
+- See [`docs/usage-terms.md`](usage-terms.md) for credential policy, Anthropic OAuth vs `ANTHROPIC_API_KEY` automation guidance, and example `config.toml` guardrail settings.
 
 ---
 
@@ -194,10 +200,10 @@ Scan the QR code on your phone to open the 6-tab Mobile PWA (`http://<tailscale-
 
 1. **Agents** — Filter panes by project, tap `+ Launch in <project>` to pre-fill the directory, pick profile chips, set Access Mode (`Supervised` / `Read-Only` / `Full Access`) + optional model override, or one-tap `Approve`.
 2. **Chat** — Project-grouped pane selector, live JSONL transcript, `Approve` / `Deny`, and reply bar.
-3. **Orch** — Monitor the orchestrator run, builder/reviewer child tasks, fan-out ready tasks in a batch (default 4, max 8), inspect worktree **Diff** modals with inline review comments, **Stop** workers, jump to a sub-agent's Chat/Terminal, reply inline to A2A `ask` messages, and resolve decision gates.
+3. **Orch** — Monitor the orchestrator run, launch **+ Review Loop** (`1`–`3` rounds) on active runs, inspect builder/reviewer child tasks, fan-out ready tasks in a batch (default 4, max 8), open colorized **Diff** modals (tap any source diff line to pre-fill an inline review comment), **Stop** workers, jump to a sub-agent's Chat/Terminal, reply inline to A2A `ask` messages, and resolve decision gates.
 4. **Bots** — View configured bots (`name`, `profile`, `schedule`, `next_run`), trigger bots live with **Run**, and inspect recent bot run history.
 5. **Term** — Live terminal screen mirror and soft keys (`Esc`, `Tab`, `^C`, `y`, `n`, `Enter`).
-6. **Usage** — Live quota meters (`80% warn / 95% pause`) and 14-day daily token table.
+6. **Usage** — Analytics card (Today's fresh tokens, Cache Hit Ratio, 14-day Sparkline, per-profile `billing_mode` & `daily_token_budget` guardrails), live quota meters (`80% warn / 95% pause`), and 14-day daily token table.
 
 Tap the `?` button in the PWA topbar at any time to open the built-in quick guide.
 

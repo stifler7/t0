@@ -895,6 +895,8 @@ mod tests {
                     home: Some(claude_home.to_string_lossy().to_string()),
                     env: BTreeMap::new(),
                     access_mode: Default::default(),
+                    billing_mode: Default::default(),
+                    daily_token_budget: None,
                 },
                 ProfileConfig {
                     key: "2".into(),
@@ -906,6 +908,8 @@ mod tests {
                     home: Some(codex_home.to_string_lossy().to_string()),
                     env: BTreeMap::new(),
                     access_mode: Default::default(),
+                    billing_mode: Default::default(),
+                    daily_token_budget: None,
                 },
             ],
             shells: Vec::new(),

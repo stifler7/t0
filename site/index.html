@@ -26,7 +26,7 @@
     "alternateName": "Terminal Zero",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Windows, Linux, macOS",
-    "softwareVersion": "0.3.0",
+    "softwareVersion": "0.4.0",
     "license": "https://opensource.org/licenses/MIT",
     "url": "https://stifler7.github.io/t0/",
     "codeRepository": "https://github.com/STiFLeR7/t0",
@@ -756,6 +756,7 @@
         <a href="#onboarding">Guide</a>
         <a href="#terminals" class="hide-sm">Terminals</a>
         <a href="https://github.com/STiFLeR7/t0/blob/master/docs/getting-started.md" class="hide-sm">Docs</a>
+        <a href="https://github.com/STiFLeR7/t0/blob/master/docs/usage-terms.md" class="hide-sm">Usage Terms</a>
         <a href="https://github.com/STiFLeR7/t0" rel="noopener">GitHub ↗</a>
       </nav>
     </div>
@@ -798,7 +799,7 @@
     <section class="sec" id="ui">
       <div class="wrap">
         <h2>Inside <span>the control plane.</span></h2>
-        <p class="sec-lead">Full-screen 3-column Main Cockpit (left rail: PROJECTS + PANES, center stage, right rail: Quick Launch + Quotas) and 6-tab Mobile PWA.</p>
+        <p class="sec-lead">Full-screen Mouse + Keyboard 3-column Main Cockpit (left rail: PROJECTS + PANES, center stage with <code>z</code> Zoom Mode &amp; non-blocking background spinner, right rail: Quick Launch + Quotas) and 6-tab Mobile PWA.</p>
 
         <div class="ui-tabs" role="tablist" aria-label="t0 interface showcase">
           <button class="ui-tab" type="button" role="tab" id="tab-agents" aria-selected="true" aria-controls="panel-ui-agents" tabindex="0">
@@ -882,16 +883,16 @@
                     <span class="ui-badge">actions</span>
                   </div>
                   <div class="ui-row">
-                    <span><span class="ui-key">O</span>Orch &amp; A2A · [F] fan-out · [G] gate · [v] diff</span>
+                    <span><span class="ui-key">O</span>Orch &amp; A2A · [F] fan-out · [G] gate · [v] colorized diff + [r] review</span>
                     <span class="ui-badge">A2A</span>
                   </div>
                   <div class="ui-row">
-                    <span><span class="ui-key">B</span>Bots (j/k + Enter run) · <span class="ui-key">U</span>Usage ([R]) · <span class="ui-key">C</span>CLI Output</span>
+                    <span><span class="ui-key">B</span>Bots (j/k + Enter) · <span class="ui-key">U</span>Usage (14d sparkline) · <span class="ui-key">C</span>CLI Output</span>
                     <span class="ui-badge">views</span>
                   </div>
                 </div>
                 <div class="ui-note">
-                  Global keys: <code>[p]</code> Project Picker · <code>[c]</code> add/change dir (saved to <code>config.toml</code>) · <code>[:]</code> Command Palette (<code>t0 &lt;subcmd&gt;</code> or <code>!&lt;shell&gt;</code>) · <code>[m]</code> Access Mode · <code>[s]</code> Launch Mode · <code>[?]</code> 5-page Guide · <code>[q]</code> Quit.
+                  Global keys &amp; mouse: <code>[Ctrl+K]</code> / <code>[/]</code> Fuzzy Palette · <code>[z]</code> Zoom Mode · <code>[n]</code> NewAgent · <code>[W]</code> NewReviewLoop · <code>[Q]</code> QrPairing · <code>[p]</code>/<code>[c]</code> Projects · <code>[:]</code> Command Palette · <code>[m]</code>/<code>[s]</code> Modes · <code>[?]</code> Guide · <code>[q]</code> Quit.
                 </div>
               </div>
 
@@ -986,7 +987,7 @@
                   <div class="bar-track"><div class="bar-fill pause w-96"></div></div>
                 </div>
                 <div class="ui-note">
-                  Press <code>[R]</code> in <code>[U]</code> Usage to refresh live quotas, or watch the Right rail live Quotas mini-meter.
+                  14-day Sparkline, Cache Hit Ratio (<code>R / (I + R)</code>), and per-profile <code>daily_token_budget</code> guardrails (<code>80% warn / 95% pause</code>). Press <code>[R]</code> in <code>[U]</code> Usage to refresh live quotas; see <a class="link-plain" href="https://github.com/STiFLeR7/t0/blob/master/docs/usage-terms.md">Usage Terms</a>.
                 </div>
               </div>
 
@@ -1035,7 +1036,7 @@
               <div class="ui-card">
                 <div class="ui-card-head">
                   <strong>[O] Orch &amp; A2A · Fan-out &amp; Diff</strong>
-                  <span class="mono">[F] fan-out · [v] diff</span>
+                  <span class="mono">[F] fan-out · [W] loop · [v] diff</span>
                 </div>
                 <div class="orch-node">
                   <div class="orch-node-head">
@@ -1049,10 +1050,10 @@
                     <strong>↳ reviewer · jwt-review</strong>
                     <span class="ui-badge">ready</span>
                   </div>
-                  <div class="orch-node-meta">t0 orch review-loop · [v] diff viewer &amp; comment</div>
+                  <div class="orch-node-meta">[W] NewReviewLoop · [v] colorized diff &amp; [r] inline review</div>
                 </div>
                 <div class="ui-note">
-                  In <code>[O]</code> Orch &amp; A2A: press <code>[F]</code> for fan-out (spawns up to <code>4</code> ready tasks in parallel worktrees; <code>t0 orch fanout --max-workers</code> supports up to <code>8</code> on CLI/API), <code>[G]</code> to resolve a gate, <code>[i]</code> to reply &amp; wake, and <code>[v]</code> to open the diff viewer.
+                  In <code>[O]</code> Orch &amp; A2A: press <code>[F]</code> for fan-out (spawns up to <code>4</code> ready tasks in parallel worktrees; <code>t0 orch fanout --max-workers</code> supports up to <code>8</code> on CLI/API), <code>[W]</code> for NewReviewLoop, <code>[G]</code> to resolve a gate, <code>[i]</code> to reply &amp; wake, and <code>[v]</code> + <code>[r]</code> for colorized diffs and inline review.
                 </div>
               </div>
 
@@ -1123,7 +1124,7 @@
               <div class="ui-card">
                 <div class="ui-card-head">
                   <strong>Access Modes, MCP &amp; Tools</strong>
-                  <span class="mono">v0.3</span>
+                  <span class="mono">v0.4</span>
                 </div>
                 <div class="ui-list">
                   <div class="ui-row">
@@ -1161,27 +1162,27 @@
           <div class="step-card">
             <span class="step-num">01</span>
             <h3>Type t0 immediately</h3>
-            <p>Enters the full-screen 3-column Main Cockpit right away—auto-creates <code>config.toml</code> &amp; SQLite DB on first run (falls back to compact sidebar at <code>width &lt; 84</code> or <code>height &lt; 20</code> — minimum <code>84x20</code> — or with <code>t0 ui --sidebar</code>).</p>
+            <p>Enters the full-screen Mouse + Keyboard 3-column Main Cockpit with a non-blocking background spinner—auto-creates <code>config.toml</code> &amp; SQLite DB on first run (compact sidebar at <code>width &lt; 84</code> or <code>height &lt; 20</code>, minimum <code>84x20</code>).</p>
             <pre class="step-cmd">t0</pre>
           </div>
           <div class="step-card">
             <span class="step-num">02</span>
-            <h3>Cockpit &amp; Quick Launch</h3>
-            <p>Use Left rail <code>PROJECTS + PANES</code> (<code>[p]</code>/<code>[c]</code>), Right rail Quick Launch (<code>[1]</code>–<code>[6]</code>, <code>[a]</code>, shells <code>[7]</code> plus Windows-specific <code>[8]</code> <code>git bash</code> / <code>[9]</code> <code>wsl ubuntu</code>, <code>[g]</code> <code>lazygit</code> when installed, layout <code>[d]</code>/<code>[e]</code>/<code>[t]</code>), <code>[:]</code> Palette, <code>[m]</code>/<code>[s]</code>, or <code>[?]</code> Guide.</p>
+            <h3>Palette, Zoom &amp; Quick Modals</h3>
+            <p>Open <code>Ctrl+K</code> / <code>/</code> Fuzzy Palette, toggle <code>[z]</code> Zoom Mode, or launch modals directly: <code>[n]</code> NewAgent, <code>[W]</code> NewReviewLoop, <code>[Q]</code> QrPairing, plus Right rail <code>[1]</code>–<code>[9]</code>, <code>[a]</code>, <code>[g]</code>.</p>
             <pre class="step-cmd">t0 ui --sidebar</pre>
           </div>
           <div class="step-card">
             <span class="step-num">03</span>
-            <h3>Agents, Usage &amp; Bots</h3>
-            <p>In <code>[P]</code> Agents toggle <code>[v]</code> preview or <code>[i]</code>/<code>[y]</code>/<code>[N]</code>/<code>[x]</code>. Refresh <code>[U]</code> Usage with <code>[R]</code>, run <code>[B]</code> Bots with <code>j</code>/<code>k</code> + <code>Enter</code>, or view <code>[C]</code> CLI Output.</p>
+            <h3>Sparkline, Cache &amp; Budgets</h3>
+            <p>In <code>[U]</code> Usage view the 14-day Sparkline, Cache Hit Ratio, and <code>daily_token_budget</code> guardrails (<code>80% warn / 95% pause</code>). Refresh with <code>[R]</code> or run <code>[B]</code> Bots.</p>
             <pre class="step-cmd">t0 usage --quotas
 t0 bot run triage
 t0 mcp</pre>
           </div>
           <div class="step-card">
             <span class="step-num">04</span>
-            <h3>[O] Orch &amp; A2A</h3>
-            <p>Press <code>[F]</code> for fan-out (spawns up to <code>4</code> ready tasks; <code>t0 orch fanout --max-workers</code> supports up to <code>8</code> on CLI/API), <code>[G]</code> to resolve gates, <code>[i]</code> to reply &amp; wake, and <code>[v]</code> for the diff viewer.</p>
+            <h3>[O] Orch, Diffs &amp; Review</h3>
+            <p>Press <code>[F]</code> for fan-out, <code>[W]</code> for NewReviewLoop (<code>1</code>–<code>3</code> rounds), <code>[G]</code> to resolve gates, <code>[i]</code> to reply &amp; wake, and <code>[v]</code> + <code>[r]</code> for colorized diffs and inline review.</p>
             <pre class="step-cmd">t0 orch fanout ...
 t0 orch review-loop ...
 t0 orch diff ...</pre>
@@ -1189,7 +1190,7 @@ t0 orch diff ...</pre>
           <div class="step-card">
             <span class="step-num">05</span>
             <h3>6-Tab PWA &amp; Federation</h3>
-            <p>Start daemon QR for the 6-tab PWA (<code>Agents/Chat/Orch/Bots/Term/Usage</code>), federate via <code>--host</code>, or run <code>t0 browser inspect &lt;url&gt;</code>.</p>
+            <p>Press <code>[Q]</code> or run <code>t0 daemon --qr</code> for the 6-tab PWA (with Analytics Sparkline, <code>+ Review Loop</code>, and tap-to-comment diffs), or federate via <code>--host</code>.</p>
             <pre class="step-cmd">t0 daemon --qr
 t0 host list</pre>
           </div>
@@ -1264,8 +1265,8 @@ t0 host list</pre>
             <p>Hooks are optional via <code>t0 hooks install</code>. Existing configs are backed up to <code>.t0.bak</code>, only entries marked <code>_t0_managed</code> are removed on uninstall, and hook execution writes nothing to stdout.</p>
           </details>
           <details>
-            <summary>How are usage quotas tracked?</summary>
-            <p><code>t0 usage</code> scans session JSONL files incrementally with canonical path deduplication and atomic SQLite checkpoints. Quota thresholds mark profiles at 80% warn and 95% pause.</p>
+            <summary>How are usage quotas and daily budgets tracked?</summary>
+            <p><code>t0 usage</code> scans session JSONL files incrementally with canonical v2 normalization, path deduplication, and atomic SQLite checkpoints. Quota windows and per-profile <code>daily_token_budget</code> (<code>I + O + W</code> fresh tokens) mark profiles at 80% warn and 95% pause, returning HTTP <code>429</code> on automated daemon spawns when paused. See <a class="link-plain" href="https://github.com/STiFLeR7/t0/blob/master/docs/usage-terms.md" rel="noopener">docs/usage-terms.md</a>.</p>
           </details>
         </div>
       </div>
@@ -1278,6 +1279,7 @@ t0 host list</pre>
       <div class="foot-links">
         <a href="https://github.com/STiFLeR7/t0" rel="noopener">Source</a>
         <a href="https://github.com/STiFLeR7/t0/blob/master/docs/getting-started.md" rel="noopener">Getting started</a>
+        <a href="https://github.com/STiFLeR7/t0/blob/master/docs/usage-terms.md" rel="noopener">Usage Terms</a>
         <a href="https://github.com/STiFLeR7/t0/blob/master/docs/architecture.md" rel="noopener">Architecture</a>
         <a href="https://github.com/STiFLeR7/t0/blob/master/docs/hooks.md" rel="noopener">Hooks</a>
         <a href="https://github.com/STiFLeR7/t0/blob/master/docs/security.md" rel="noopener">Security</a>

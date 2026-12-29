@@ -164,6 +164,16 @@ pub trait DaemonBridge: Send + Sync {
         Err(anyhow!("unsupported: orchestration worker read not wired"))
     }
 
+    fn create_review_loop(
+        &self,
+        _run_id: &str,
+        _name: &str,
+        _spec: &str,
+        _rounds: u32,
+    ) -> Result<Value> {
+        Err(anyhow!("unsupported: review loop creation not wired"))
+    }
+
     fn list_hosts(&self) -> Result<Value> {
         Ok(json!({ "hosts": [] }))
     }

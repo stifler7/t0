@@ -702,6 +702,14 @@ code {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  flex-wrap: wrap;
+}
+
+.orch-run-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .orch-run-name {
@@ -843,6 +851,12 @@ code {
   border-color: rgba(248, 113, 113, 0.35);
   background: rgba(248, 113, 113, 0.1);
   color: var(--error);
+}
+
+.orch-badge.badge-warn {
+  border-color: rgba(255, 255, 255, 0.36);
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--ink);
 }
 
 .orch-msg-card, .orch-gate-card {
@@ -1241,13 +1255,39 @@ progress.quota-track.pause::-moz-progress-bar {
   background: var(--canvas);
   border: 1px solid var(--hairline);
   border-radius: var(--radius-control);
-  padding: 10px 12px;
+  padding: 8px 6px;
   font-size: 12px;
   line-height: 1.48;
   color: var(--ink);
-  max-height: 240px;
+  max-height: 260px;
   overflow: auto;
+}
+
+.diff-line {
+  display: block;
+  min-width: max-content;
   white-space: pre;
+  padding: 1px 8px;
+  min-height: 1.48em;
+  border-radius: 3px;
+}
+
+.diff-line.diff-selectable {
+  cursor: pointer;
+}
+
+.diff-line.diff-selectable:hover {
+  background: var(--surface);
+}
+
+.diff-line.is-selected {
+  background: var(--selected);
+  outline: 1px solid var(--rim);
+}
+
+.diff-file {
+  color: var(--ink);
+  font-weight: 700;
 }
 
 .diff-add {
@@ -1259,8 +1299,109 @@ progress.quota-track.pause::-moz-progress-bar {
 }
 
 .diff-hunk {
+  color: var(--ink-secondary);
+}
+
+.diff-ctx {
   color: var(--ink);
+}
+
+.analytics-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.analytics-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--hairline);
+  background: var(--canvas-raised);
+}
+
+.analytics-label {
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.analytics-value {
+  font-size: 20px;
   font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.sparkline-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.usage-sparkline {
+  width: 100%;
+  height: 56px;
+  display: block;
+  overflow: visible;
+}
+
+.spark-bar {
+  fill: var(--accent-strong);
+  opacity: 0.78;
+}
+
+.spark-bar-today {
+  fill: var(--accent);
+}
+
+.spark-bar-zero {
+  fill: var(--surface-raised);
+}
+
+.sparkline-dates {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+.analytics-profiles {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+
+.analytics-profile-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.analytics-profile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.analytics-profile-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.analytics-budget-sub {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-secondary);
 }
 
 .diff-comment-form {
@@ -1345,6 +1486,12 @@ progress.quota-track.pause::-moz-progress-bar {
   color: var(--ink);
 }
 
+.guide-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .auth-note {
   font-size: 13px;
   color: var(--ink-secondary);
@@ -1362,9 +1509,16 @@ progress.quota-track.pause::-moz-progress-bar {
   color: var(--ink);
   font-size: 13px;
   font-weight: 500;
+  max-width: calc(100vw - 32px);
+  text-align: center;
   opacity: 0;
   pointer-events: none;
   z-index: 60;
+}
+
+.toast.error {
+  border-color: rgba(248, 113, 113, 0.55);
+  color: var(--error);
 }
 
 .toast.visible {

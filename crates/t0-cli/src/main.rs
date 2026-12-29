@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use t0_agents::{
-    GuardrailLevel, fetch_live_quotas, handle_hook_stdin, install_hooks, read_recent_transcript,
-    recommend_next_profile, scan_all_profiles, uninstall_hooks,
+    GuardrailLevel, compute_usage_analytics, fetch_live_quotas, handle_hook_stdin, install_hooks,
+    read_recent_transcript, recommend_next_profile_guarded, scan_all_profiles, uninstall_hooks,
 };
 use t0_bots::{default_bots_dir, discover_bots, init_sample_bot};
 use t0_core::{AccessMode, T0Config, expand_tilde, tailscale_ip};
@@ -235,6 +235,8 @@ enum OrchAction {
         effort: Option<String>,
         #[arg(long)]
         parent_dispatch: Option<String>,
+        #[arg(long)]
+        ignore_quota: bool,
     },
     Ask {
         #[arg(long)]
@@ -307,6 +309,8 @@ enum OrchAction {
         effort: Option<String>,
         #[arg(long, default_value_t = 1800)]
         lease_secs: i64,
+        #[arg(long)]
+        ignore_quota: bool,
     },
     ReviewLoop {
         #[arg(long)]
@@ -427,6 +431,8 @@ enum BotAction {
         name: String,
         #[arg(long)]
         message: Option<String>,
+        #[arg(long)]
+        ignore_quota: bool,
     },
     Runs {
         #[arg(long)]
@@ -547,7 +553,19 @@ fn cmd_ui(config_override: Option<&Path>, workdir: Option<PathBuf>, sidebar: boo
     let dir = workdir
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| expand_tilde("~"));
-    let _final_dir = t0_tui::run_cockpit(cfg, Some(&path), backend, &dir, sidebar)?;
+    let cfg_for_pair = cfg.clone();
+    let pairing_provider: t0_tui::PairingProvider = Arc::new(move || {
+        let (qr, addr) = build_pairing_display(&cfg_for_pair, None)?;
+        Ok((qr, format!("http://{addr}/")))
+    });
+    let _final_dir = t0_tui::run_cockpit_with_services(
+        cfg,
+        Some(&path),
+        backend,
+        &dir,
+        sidebar,
+        Some(pairing_provider),
+    )?;
     Ok(())
 }
 
@@ -564,8 +582,10 @@ fn cmd_daemon(
     daemon::run_daemon(cfg, backend, store, bind.as_deref(), port, qr)
 }
 
-fn cmd_pair(config_override: Option<&Path>, port_override: Option<u16>) -> Result<()> {
-    let (cfg, _) = T0Config::load_or_discover(config_override)?;
+pub fn build_pairing_display(
+    cfg: &T0Config,
+    port_override: Option<u16>,
+) -> Result<(String, std::net::SocketAddr)> {
     let port = port_override.unwrap_or(cfg.server.port);
     let addr = t0_server::resolve_bind_addr(&cfg.server.bind, port)?;
     if addr.ip().is_loopback() {
@@ -576,6 +596,12 @@ fn cmd_pair(config_override: Option<&Path>, port_override: Option<u16>) -> Resul
     let token = load_or_create_token(&daemon::token_path())?;
     let url = pairing_url(addr, &token);
     let qr = render_pairing_qr(&url)?;
+    Ok((qr, addr))
+}
+
+fn cmd_pair(config_override: Option<&Path>, port_override: Option<u16>) -> Result<()> {
+    let (cfg, _) = T0Config::load_or_discover(config_override)?;
+    let (qr, addr) = build_pairing_display(&cfg, port_override)?;
     println!("Scan on your phone (Tailscale connected):\n");
     println!("{qr}");
     println!("URL  : http://{addr}/  (token embedded in QR)");
@@ -632,6 +658,13 @@ fn cmd_usage(
             let in_tok = val["summary"]["input_tokens"].as_u64().unwrap_or(0);
             let out_tok = val["summary"]["output_tokens"].as_u64().unwrap_or(0);
             println!("Host '{remote}' usage: files={files} in={in_tok} out={out_tok}");
+            if let Some(today_tok) = val["analytics"]["today_tokens"].as_u64() {
+                let cache_hit = val["analytics"]["cache_hit_ratio"]
+                    .as_f64()
+                    .map(|r| format!("{:.1}%", r * 100.0))
+                    .unwrap_or_else(|| "n/a".to_string());
+                println!("Today's fresh tokens: {today_tok} | 14d Cache Hit: {cache_hit}");
+            }
             if let Some(profiles) = val["profiles"].as_array() {
                 for q in profiles {
                     println!(
@@ -647,7 +680,7 @@ fn cmd_usage(
     }
     let store = open_store(&cfg)?;
     if reset {
-        store.reset_usage()?;
+        prepare_usage_reset(&store)?;
         if json_out {
             eprintln!("Reset usage checkpoints and daily totals.");
         } else {
@@ -661,12 +694,13 @@ fn cmd_usage(
     } else {
         Vec::new()
     };
+    let analytics = compute_usage_analytics(&cfg, &daily, &quotas);
 
     if json_out {
         let recommended: serde_json::Map<String, serde_json::Value> = ["codex", "claude", "agy"]
             .iter()
             .filter_map(|prov| {
-                recommend_next_profile(prov, &cfg.profiles, &quotas)
+                recommend_next_profile_guarded(prov, &cfg.profiles, &quotas, &analytics.profiles)
                     .map(|p| ((*prov).to_string(), serde_json::json!(p.name)))
             })
             .collect();
@@ -677,11 +711,16 @@ fn cmd_usage(
                 "daily": daily,
                 "quotas": quotas,
                 "recommended_profiles": recommended,
+                "analytics": analytics,
             }))?
         );
         return Ok(());
     }
 
+    let cache_hit_str = analytics
+        .cache_hit_ratio
+        .map(|r| format!("{:.1}%", r * 100.0))
+        .unwrap_or_else(|| "n/a".to_string());
     println!(
         "Scanned {} file(s) ({} new lines) | Total new tokens: in={} out={} cache_r={}",
         summary.files_scanned,
@@ -689,6 +728,10 @@ fn cmd_usage(
         summary.input_tokens,
         summary.output_tokens,
         summary.cache_read_tokens
+    );
+    println!(
+        "Today's fresh tokens: {} | Cache Hit: {}",
+        analytics.today_tokens, cache_hit_str
     );
     if !daily.is_empty() {
         println!("\n14-Day Daily Usage (SQLite WAL):");
@@ -717,7 +760,12 @@ fn cmd_usage(
                 );
             }
             for prov in ["codex", "claude", "agy"] {
-                if let Some(rec) = recommend_next_profile(prov, &cfg.profiles, &quotas) {
+                if let Some(rec) = recommend_next_profile_guarded(
+                    prov,
+                    &cfg.profiles,
+                    &quotas,
+                    &analytics.profiles,
+                ) {
                     println!("Recommended {prov} profile: {}", rec.name);
                 }
             }
@@ -876,6 +924,7 @@ fn cmd_orch(
             model,
             effort,
             parent_dispatch,
+            ignore_quota,
         } => {
             let prof = cfg
                 .profiles
@@ -883,6 +932,8 @@ fn cmd_orch(
                 .find(|p| p.name.eq_ignore_ascii_case(&profile))
                 .ok_or_else(|| anyhow!("unknown profile '{profile}'"))?
                 .clone();
+            daemon::enforce_profile_guardrail(&cfg, &store, &prof, false, ignore_quota)
+                .map_err(|e| with_ignore_quota_hint(e, ignore_quota))?;
             let access_mode = access.as_deref().map(AccessMode::from_str).transpose()?;
             let repo_root = repo
                 .or_else(|| std::env::current_dir().ok())
@@ -980,12 +1031,15 @@ fn cmd_orch(
             model,
             effort,
             lease_secs,
+            ignore_quota,
         } => {
             let prof = cfg
                 .profiles
                 .iter()
                 .find(|p| p.name.eq_ignore_ascii_case(&profile))
                 .ok_or_else(|| anyhow!("unknown profile '{profile}'"))?;
+            daemon::enforce_profile_guardrail(&cfg, &store, prof, false, ignore_quota)
+                .map_err(|e| with_ignore_quota_hint(e, ignore_quota))?;
             let access_mode = access.as_deref().map(AccessMode::from_str).transpose()?;
             let repo_root = repo
                 .or_else(|| std::env::current_dir().ok())
@@ -1243,13 +1297,19 @@ fn cmd_bot(config_override: Option<&Path>, action: BotAction) -> Result<()> {
             println!("Created bot '{}' at {}", name, created.display());
             println!("Edit SOUL.md, MEMORY.md, and bot.toml inside that folder.");
         }
-        BotAction::Run { name, message } => {
+        BotAction::Run {
+            name,
+            message,
+            ignore_quota,
+        } => {
             let (cfg, _) = T0Config::load_or_discover(config_override)?;
             let store = Arc::new(open_store(&cfg)?);
             let backend: Arc<dyn t0_terminal::TerminalBackend> =
                 Arc::from(detect_backend(&cfg.general.terminal));
             let bridge = daemon::FullDaemonBridge::new(backend, store, cfg);
-            let res = bridge.execute_bot(&name, "manual", None, message.as_deref())?;
+            let res = bridge
+                .execute_bot_with_quota(&name, "manual", None, message.as_deref(), ignore_quota)
+                .map_err(|e| with_ignore_quota_hint(e, ignore_quota))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         BotAction::Runs { bot, limit, json } => {
@@ -1463,6 +1523,24 @@ fn cmd_browser(config_override: Option<&Path>, action: BrowserAction) -> Result<
     }
 }
 
+fn prepare_usage_reset(store: &Store) -> Result<()> {
+    // Validate accounting version before wiping data so a newer DB schema is never cleared.
+    store
+        .migrate_usage_accounting_version(2)
+        .map_err(|e| anyhow!("cannot reset usage: {e}"))?;
+    store.reset_usage()?;
+    store.set_meta("usage_rebuild_complete", "0")?;
+    Ok(())
+}
+
+fn with_ignore_quota_hint(err: anyhow::Error, ignore_quota: bool) -> anyhow::Error {
+    if !ignore_quota && daemon::is_guardrail_pause_error(&err) {
+        anyhow!("{err} (re-run with --ignore-quota to override)")
+    } else {
+        err
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1523,5 +1601,77 @@ mod tests {
         assert_eq!(panes[2].kind, PaneKind::Agent("codex-plus".into()));
         assert_eq!(panes[3].kind, PaneKind::IdleShell);
         assert_eq!(panes[4].kind, PaneKind::Agent("codex".into()));
+    }
+
+    #[test]
+    fn prepare_usage_reset_refuses_future_version_without_wiping() {
+        let store = Store::open_in_memory().unwrap();
+        store.set_meta("usage_accounting_version", "99").unwrap();
+        store
+            .add_usage_daily("2026-12-29", "claude-work", "claude", 500, 100, 0, 0)
+            .unwrap();
+        store
+            .upsert_checkpoint(&t0_store::UsageCheckpoint {
+                file_path: "/tmp/session.jsonl".into(),
+                profile: "claude-work".into(),
+                provider: "claude".into(),
+                byte_offset: 123,
+                mtime_secs: 456,
+            })
+            .unwrap();
+
+        let err = prepare_usage_reset(&store).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot reset usage"),
+            "unexpected error: {err}"
+        );
+        // Existing usage_daily and usage_checkpoints MUST remain intact on downgrade refusal.
+        assert_eq!(store.list_usage_daily(14).unwrap().len(), 1);
+        assert!(
+            store
+                .get_checkpoint("/tmp/session.jsonl")
+                .unwrap()
+                .is_some()
+        );
+
+        // On version 2, prepare_usage_reset clears usage and marks rebuild incomplete until scan finishes.
+        store.set_meta("usage_accounting_version", "2").unwrap();
+        prepare_usage_reset(&store).unwrap();
+        assert!(store.list_usage_daily(14).unwrap().is_empty());
+        assert!(
+            store
+                .get_checkpoint("/tmp/session.jsonl")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.get_meta("usage_rebuild_complete").unwrap().as_deref(),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn ignore_quota_hint_only_on_guardrail_pause() {
+        let pause_err = anyhow::Error::new(daemon::GuardrailPauseError("budget exhausted".into()));
+        let hinted = with_ignore_quota_hint(pause_err, false);
+        assert!(hinted.to_string().contains("--ignore-quota"));
+
+        let pause_err2 = anyhow::Error::new(daemon::GuardrailPauseError("budget exhausted".into()));
+        let already_ignored = with_ignore_quota_hint(pause_err2, true);
+        assert!(!already_ignored.to_string().contains("--ignore-quota"));
+
+        let db_err = anyhow!("guardrail check failed: SQLite disk I/O error");
+        assert!(
+            !with_ignore_quota_hint(db_err, false)
+                .to_string()
+                .contains("--ignore-quota")
+        );
+
+        let version_err = anyhow!("refusing destructive usage accounting downgrade");
+        assert!(
+            !with_ignore_quota_hint(version_err, false)
+                .to_string()
+                .contains("--ignore-quota")
+        );
     }
 }

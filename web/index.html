@@ -156,6 +156,13 @@ t0 orch spawn --task jwt --profile claude-work --worktree</pre>
 
       <section id="panel-usage" class="panel" aria-label="Usage">
         <div class="section-header">
+          <h2 class="section-title">Analytics</h2>
+          <span id="usage-analytics-asof" class="meta-label mono">14d · fresh I+O+W</span>
+        </div>
+        <div id="usage-analytics" class="card list-stack">
+          <div class="empty-state">Loading analytics…</div>
+        </div>
+        <div class="section-header">
           <h2 class="section-title">Quotas</h2>
           <span class="meta-label mono">80% warn · 95% pause</span>
         </div>
@@ -184,7 +191,7 @@ t0 orch spawn --task jwt --profile claude-work --worktree</pre>
     </main>
 
     <nav class="tabbar" aria-label="Primary navigation">
-      <button class="tab-btn active" type="button" data-tab="agents">
+      <button class="tab-btn active" type="button" data-tab="agents" aria-current="page">
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <rect x="3" y="4" width="18" height="6" rx="1.5"></rect>
           <rect x="3" y="14" width="18" height="6" rx="1.5"></rect>
@@ -292,7 +299,7 @@ t0 orch spawn --task jwt --profile claude-work --worktree</pre>
       </div>
       <pre id="diff-status" class="diff-status mono"></pre>
       <div id="diff-truncation-note" class="field-note" hidden>Diff output truncated for mobile view.</div>
-      <pre id="diff-view" class="diff-view mono">Loading diff…</pre>
+      <div id="diff-view" class="diff-view mono" role="region" aria-label="Unified diff">Loading diff…</div>
       <form id="diff-comment-form" class="diff-comment-form">
         <span class="field-label">Add review comment</span>
         <div class="diff-comment-row">
@@ -344,8 +351,49 @@ t0 orch spawn --task jwt --profile claude-work --worktree</pre>
           <strong class="guide-heading">Live Quotas &amp; Tailscale Pairing</strong>
           <p class="guide-text">Tracks incremental JSONL tokens at <span class="mono">80% warn</span> and <span class="mono">95% pause</span>. Pair via <code>t0 daemon --qr</code> (or <code>t0 pair</code>).</p>
         </div>
+        <div class="guide-item">
+          <strong class="guide-heading">Usage Terms &amp; Budgets</strong>
+          <p class="guide-text">Guardrails mark profiles at <span class="mono">80% warn / 95% pause</span> across quota windows and per-profile <code>daily_token_budget</code> (<span class="mono">I+O+W</span> fresh tokens). Consumer Anthropic OAuth is for interactive CLI use; use <code>ANTHROPIC_API_KEY</code>, Console, Bedrock, or Vertex for unattended automated loops. See <a class="guide-link" href="https://github.com/STiFLeR7/t0/blob/master/docs/usage-terms.md" target="_blank" rel="noopener noreferrer">docs/usage-terms.md</a>.</p>
+        </div>
       </div>
     </div>
+  </div>
+
+  <div id="review-loop-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="review-loop-title">
+    <form id="review-loop-form" class="modal">
+      <div class="modal-header modal-header-row">
+        <div>
+          <span id="review-loop-title" class="modal-title">New Review Loop</span>
+          <div id="review-loop-run-label" class="count-label mono"></div>
+        </div>
+        <button id="btn-review-loop-close" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+      <input id="review-loop-run-id" type="hidden">
+      <div class="field">
+        <label for="review-loop-name">Name</label>
+        <input id="review-loop-name" class="input mono" type="text" maxlength="55" pattern="[A-Za-z0-9][A-Za-z0-9._-]*" title="Up to 55 ASCII characters: letters, digits, dots, underscores, or hyphens (must start with a letter or digit)." placeholder="auth-review" required autocomplete="off">
+        <div class="count-label">Letters, digits, <code>.</code>, <code>_</code>, <code>-</code> only (max 55 chars, no spaces).</div>
+      </div>
+      <div class="field">
+        <label for="review-loop-spec">Spec</label>
+        <textarea id="review-loop-spec" class="textarea" placeholder="Task specification for builder and reviewer rounds…" required></textarea>
+      </div>
+      <div class="field">
+        <div class="modal-header-row">
+          <label for="review-loop-rounds">Rounds</label>
+          <span id="review-loop-task-count" class="orch-badge badge-mint">3 tasks</span>
+        </div>
+        <select id="review-loop-rounds" class="select">
+          <option value="1" selected>1 round (3 tasks)</option>
+          <option value="2">2 rounds (5 tasks)</option>
+          <option value="3">3 rounds (7 tasks)</option>
+        </select>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-review-loop-cancel" class="btn btn-ghost" type="button">Cancel</button>
+        <button id="btn-review-loop-submit" class="btn btn-primary" type="submit">Create loop</button>
+      </div>
+    </form>
   </div>
 
   <div id="auth-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="auth-title">

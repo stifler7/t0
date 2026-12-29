@@ -105,7 +105,73 @@ pub fn classify_title(title: &str, is_self: bool) -> PaneKind {
     if is_self {
         return PaneKind::Sidebar;
     }
-    let lower = title.to_ascii_lowercase();
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return PaneKind::BusyShell;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    // Prompts, filesystem paths, and exited banners must not be misclassified as live agents
+    // even if a directory or command name contains an agent token (e.g. `C:\Users\me\claude-work>`).
+    if lower.starts_with("ps ")
+        || lower.ends_with('>')
+        || lower.ends_with('$')
+        || lower.ends_with('%')
+        || lower.ends_with('#')
+        || lower.contains('/')
+        || lower.contains('\\')
+        || lower.contains("exited")
+        || lower.contains("terminated")
+        || lower.contains("finished")
+    {
+        return PaneKind::BusyShell;
+    }
+
+    let tokens: Vec<&str> = lower
+        .split_whitespace()
+        .map(|tok| {
+            tok.trim_matches(|c: char| {
+                !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '_'
+            })
+        })
+        .filter(|tok| !tok.is_empty())
+        .collect();
+
+    // Explicit shell titles (including `bash - claude`, `pwsh - codex`, `cmd.exe`, `Administrator: pwsh`)
+    // fall back to BusyShell so screen-text inspection verifies whether an agent is actually live.
+    let shell_names = [
+        "pwsh",
+        "pwsh.exe",
+        "powershell",
+        "powershell.exe",
+        "bash",
+        "zsh",
+        "fish",
+        "sh",
+        "cmd",
+        "cmd.exe",
+        "nu",
+        "nushell",
+    ];
+    let first_non_admin = tokens.first().copied().and_then(|first| {
+        if first == "administrator" {
+            tokens.get(1).copied()
+        } else {
+            Some(first)
+        }
+    });
+    if first_non_admin.is_some_and(|tok| shell_names.contains(&tok)) {
+        return PaneKind::BusyShell;
+    }
+
+    for tool in [
+        "lazygit", "nvim", "vim", "btop", "htop", "fzf", "python", "node", "cargo",
+    ] {
+        if tokens.contains(&tool) {
+            return PaneKind::Tool(tool.to_string());
+        }
+    }
+
     for agent in [
         "codex",
         "claude",
@@ -114,27 +180,16 @@ pub fn classify_title(title: &str, is_self: bool) -> PaneKind {
         "gemini",
         "opencode",
     ] {
-        if lower.contains(agent) {
+        let matched = tokens.iter().any(|&tok| {
+            tok == agent
+                || (agent == "codex" && tok == "codex-cli")
+                || (agent == "claude" && tok == "claude-code")
+        });
+        if matched {
             return PaneKind::Agent(agent.to_string());
         }
     }
-    for tool in [
-        "lazygit", "nvim", "vim", "btop", "htop", "fzf", "python", "node", "cargo",
-    ] {
-        if lower.contains(tool) {
-            return PaneKind::Tool(tool.to_string());
-        }
-    }
-    if lower.contains("pwsh")
-        || lower.contains("powershell")
-        || lower.contains("bash")
-        || lower.contains("zsh")
-        || lower.contains("fish")
-        || lower.contains("cmd")
-        || lower.is_empty()
-    {
-        return PaneKind::BusyShell;
-    }
+
     PaneKind::BusyShell
 }
 
@@ -211,7 +266,7 @@ pub fn classify_screen_text(text: &str) -> Option<PaneKind> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PaneKind, classify_screen_text, text_looks_like_idle_prompt};
+    use super::{PaneKind, classify_screen_text, classify_title, text_looks_like_idle_prompt};
 
     #[test]
     fn test_idle_prompt_rejects_empty_and_question_lines() {
@@ -263,6 +318,67 @@ mod tests {
         assert_eq!(
             classify_screen_text("Compiling t0-terminal v0.2.0\n   Building [===>  ] 4/9"),
             None
+        );
+    }
+
+    #[test]
+    fn test_classify_title_avoids_shell_and_path_false_positives() {
+        assert_eq!(classify_title("anything", true), PaneKind::Sidebar);
+
+        // Live agent titles still classify accurately.
+        assert_eq!(
+            classify_title("Claude Code", false),
+            PaneKind::Agent("claude".into())
+        );
+        assert_eq!(
+            classify_title("✳ Claude Code", false),
+            PaneKind::Agent("claude".into())
+        );
+        assert_eq!(
+            classify_title("OpenAI Codex", false),
+            PaneKind::Agent("codex".into())
+        );
+        assert_eq!(
+            classify_title("codex-cli", false),
+            PaneKind::Agent("codex".into())
+        );
+        assert_eq!(
+            classify_title("antigravity", false),
+            PaneKind::Agent("antigravity".into())
+        );
+
+        // Shell prompts, paths containing agent names, shell wrappers, exited banners, and editors
+        // MUST NOT classify as PaneKind::Agent.
+        for non_agent in [
+            r"C:\Users\me\claude-work>",
+            r"PS D:\repos\codex>",
+            "user@host:~/claude-work$",
+            "/home/me/gemini/src",
+            "pwsh",
+            "pwsh.exe",
+            "Administrator: pwsh",
+            "pwsh - codex",
+            "bash - claude",
+            "cmd.exe",
+            "zsh",
+            "fish",
+            "sh",
+            "claude exited",
+            "codex (terminated)",
+            "shaggy",
+            "claude-work",
+            "",
+        ] {
+            assert_eq!(
+                classify_title(non_agent, false),
+                PaneKind::BusyShell,
+                "title '{non_agent}' must not be classified as Agent"
+            );
+        }
+
+        assert_eq!(
+            classify_title("nvim claude.rs", false),
+            PaneKind::Tool("nvim".into())
         );
     }
 }

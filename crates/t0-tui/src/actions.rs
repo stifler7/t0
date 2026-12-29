@@ -2,6 +2,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,6 +11,7 @@ use t0_core::{AccessMode, ProfileConfig, T0Config, expand_tilde};
 use t0_orch::{OrchEngine, diff_worktree};
 use t0_store::Store;
 use t0_terminal::TerminalBackend;
+use t0_terminal::launch::{ForceLayout, launch_in_work_area_structured};
 
 const DEFAULT_CMD_MAX_BYTES: usize = 64 * 1024;
 
@@ -158,11 +160,26 @@ pub fn run_command_bounded(
     timeout_secs: u64,
     max_bytes: usize,
 ) -> Result<(bool, String)> {
+    run_command_bounded_with_cancel(program, args, cwd, timeout_secs, max_bytes, None)
+}
+
+/// Like `run_command_bounded`, but kills the child process promptly when `cancel` turns `true`.
+pub fn run_command_bounded_with_cancel(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    timeout_secs: u64,
+    max_bytes: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<(bool, String)> {
     if program.trim().is_empty() || program.contains('\0') {
         bail!("invalid program name");
     }
     if !cwd.is_dir() {
         bail!("working directory does not exist: {}", cwd.display());
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        bail!("cancelled");
     }
 
     let mut child = Command::new(program)
@@ -186,7 +203,14 @@ pub fn run_command_bounded(
 
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
     let mut timed_out = false;
+    let mut cancelled = false;
     let status = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            cancelled = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
         match child.try_wait()? {
             Some(st) => break Some(st),
             None => {
@@ -200,6 +224,10 @@ pub fn run_command_bounded(
             }
         }
     };
+
+    if cancelled {
+        bail!("cancelled");
+    }
 
     // Bound reader waits so a grandchild holding an inherited pipe handle cannot freeze the TUI.
     let reader_deadline = Instant::now()
@@ -308,9 +336,9 @@ pub(crate) fn validate_t0_subcommand_args(args: &[String]) -> Result<()> {
 
     if let Some(sub) = find_subcommand(args) {
         let lower = sub.to_ascii_lowercase();
-        if matches!(lower.as_str(), "ui" | "daemon" | "mcp") {
+        if matches!(lower.as_str(), "ui" | "daemon" | "mcp" | "pair") {
             bail!(
-                "refusing to run '{lower}' inside t0 TUI (interactive/blocking subcommand not allowed)"
+                "refusing to run '{lower}' inside t0 TUI (interactive/blocking or secret-bearing subcommand not allowed in generic CLI output)"
             );
         }
         return Ok(());
@@ -325,11 +353,20 @@ pub(crate) fn validate_t0_subcommand_args(args: &[String]) -> Result<()> {
 }
 
 /// Runs a non-interactive `t0` subcommand via `std::env::current_exe()`.
-/// Rejects `ui`, `daemon`, `mcp`, and flags-only invocations that would default to `ui`.
+/// Rejects `ui`, `daemon`, `mcp`, `pair`, and flags-only invocations that would default to `ui`.
 pub fn run_t0_subcommand(
     args: &[String],
     cwd: &Path,
     config_path: Option<&Path>,
+) -> Result<(bool, String)> {
+    run_t0_subcommand_with_cancel(args, cwd, config_path, None)
+}
+
+pub fn run_t0_subcommand_with_cancel(
+    args: &[String],
+    cwd: &Path,
+    config_path: Option<&Path>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(bool, String)> {
     validate_t0_subcommand_args(args)?;
 
@@ -343,17 +380,26 @@ pub fn run_t0_subcommand(
     full_args.extend(args.iter().cloned());
 
     let exe = std::env::current_exe().context("locating current t0 executable")?;
-    run_command_bounded(
+    run_command_bounded_with_cancel(
         &exe.to_string_lossy(),
         &full_args,
         cwd,
         25,
         DEFAULT_CMD_MAX_BYTES,
+        cancel,
     )
 }
 
 /// Runs a user-initiated `!<cmd>` via the OS shell with a 20s timeout and 64 KiB cap.
 pub fn run_shell_command(cmd: &str, cwd: &Path) -> Result<(bool, String)> {
+    run_shell_command_with_cancel(cmd, cwd, None)
+}
+
+pub fn run_shell_command_with_cancel(
+    cmd: &str,
+    cwd: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<(bool, String)> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         bail!("empty shell command");
@@ -369,16 +415,56 @@ pub fn run_shell_command(cmd: &str, cwd: &Path) -> Result<(bool, String)> {
             "-Command".to_string(),
             trimmed.to_string(),
         ];
-        match run_command_bounded("pwsh", &args, cwd, 20, DEFAULT_CMD_MAX_BYTES) {
+        match run_command_bounded_with_cancel("pwsh", &args, cwd, 20, DEFAULT_CMD_MAX_BYTES, cancel)
+        {
             Ok(res) => Ok(res),
-            Err(_) => run_command_bounded("powershell", &args, cwd, 20, DEFAULT_CMD_MAX_BYTES),
+            Err(e) if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) => Err(e),
+            Err(_) => run_command_bounded_with_cancel(
+                "powershell",
+                &args,
+                cwd,
+                20,
+                DEFAULT_CMD_MAX_BYTES,
+                cancel,
+            ),
         }
     }
     #[cfg(not(windows))]
     {
         let args = vec!["-lc".to_string(), trimmed.to_string()];
-        run_command_bounded("sh", &args, cwd, 20, DEFAULT_CMD_MAX_BYTES)
+        run_command_bounded_with_cancel("sh", &args, cwd, 20, DEFAULT_CMD_MAX_BYTES, cancel)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchProfileResult {
+    pub status: String,
+    pub pane_id: Option<String>,
+}
+
+/// Launches a profile or shell into the terminal work area, returning structured status and pane ID.
+pub fn launch_profile_structured(
+    backend: &dyn TerminalBackend,
+    work_dir: &Path,
+    workdir_changed: &mut bool,
+    label: &str,
+    shell_command: &str,
+    spawn_args: &[String],
+    layout: ForceLayout,
+) -> Result<LaunchProfileResult> {
+    let outcome = launch_in_work_area_structured(
+        backend,
+        work_dir,
+        workdir_changed,
+        label,
+        shell_command,
+        spawn_args,
+        layout,
+    )?;
+    Ok(LaunchProfileResult {
+        status: outcome.status,
+        pane_id: outcome.pane_id,
+    })
 }
 
 fn format_transcript_entries(entries: Vec<TranscriptEntry>) -> Vec<String> {
@@ -470,8 +556,16 @@ pub fn load_pane_chat(store: Option<&Store>, cfg: &T0Config, pane_id: &str) -> V
     }
 }
 
-/// Loads git status + diff for a dispatch's worktree (capped at 32 KiB).
-pub fn load_dispatch_diff(store: Option<&Store>, dispatch_id: &str) -> Result<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffPayload {
+    pub status_short: String,
+    pub diff: String,
+    pub truncated: bool,
+}
+
+/// Loads structured git status + diff for a dispatch's worktree (capped at 32 KiB)
+/// without mixing truncation banners into the raw unified diff text.
+pub fn load_dispatch_diff_payload(store: Option<&Store>, dispatch_id: &str) -> Result<DiffPayload> {
     let store = store.ok_or_else(|| anyhow!("store is unavailable"))?;
     let dispatch = store
         .get_dispatch(dispatch_id)?
@@ -484,17 +578,27 @@ pub fn load_dispatch_diff(store: Option<&Store>, dispatch_id: &str) -> Result<St
         .ok_or_else(|| anyhow!("dispatch '{dispatch_id}' has no worktree"))?;
 
     let diff = diff_worktree(Path::new(wt), 32 * 1024)?;
+    Ok(DiffPayload {
+        status_short: diff.status_short,
+        diff: diff.diff,
+        truncated: diff.truncated,
+    })
+}
+
+/// Loads git status + diff for a dispatch's worktree (capped at 32 KiB).
+pub fn load_dispatch_diff(store: Option<&Store>, dispatch_id: &str) -> Result<String> {
+    let payload = load_dispatch_diff_payload(store, dispatch_id)?;
     let mut out = String::new();
-    if !diff.status_short.trim().is_empty() {
-        out.push_str(&diff.status_short);
+    if !payload.status_short.trim().is_empty() {
+        out.push_str(&payload.status_short);
         out.push_str("\n\n");
     }
-    if !diff.diff.trim().is_empty() {
-        out.push_str(&diff.diff);
+    if !payload.diff.trim().is_empty() {
+        out.push_str(&payload.diff);
     } else if out.is_empty() {
         out.push_str("(clean worktree — no uncommitted diff)");
     }
-    if diff.truncated {
+    if payload.truncated {
         out.push_str("\n... [diff truncated at 32 KiB]");
     }
     Ok(out)
@@ -609,7 +713,7 @@ mod tests {
     #[test]
     fn run_t0_subcommand_refuses_interactive_and_flags_only_invocations() {
         let cwd = std::env::temp_dir();
-        for blocked in ["ui", "daemon", "mcp", "UI"] {
+        for blocked in ["ui", "daemon", "mcp", "pair", "UI", "PAIR"] {
             let err = run_t0_subcommand(&[blocked.to_string()], &cwd, None).unwrap_err();
             assert!(
                 err.to_string().contains("refusing to run"),
@@ -725,6 +829,24 @@ mod tests {
             t_out.starts_with("Command"),
             "expected truncated timeout msg: {t_out}"
         );
+
+        // 3. Cancellation flag kills a long-running subprocess promptly.
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_trigger = std::sync::Arc::clone(&cancel);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+        let cancel_start = Instant::now();
+        let cancel_err =
+            run_command_bounded_with_cancel(t_prog, &t_args, &cwd, 30, 128, Some(&cancel))
+                .unwrap_err();
+        assert!(cancel_err.to_string().contains("cancelled"));
+        assert!(
+            cancel_start.elapsed() < Duration::from_secs(3),
+            "cancellation took too long: {:?}",
+            cancel_start.elapsed()
+        );
     }
 
     #[test]
@@ -758,12 +880,13 @@ mod tests {
                 default_mode: LaunchMode::Work,
                 default_access_mode: AccessMode::Supervised,
                 db_path: ":memory:".into(),
+                enforce_quota_guardrails: true,
             },
             server: ServerConfig::default(),
             hooks: HooksConfig::default(),
             telegram: Default::default(),
             hosts: BTreeMap::new(),
-            profiles: vec![ProfileConfig {
+            profiles: Vec::from([ProfileConfig {
                 key: "1".into(),
                 group: "CLAUDE".into(),
                 name: "claude-work".into(),
@@ -773,7 +896,9 @@ mod tests {
                 home: Some(claude_home.to_string_lossy().to_string()),
                 env: BTreeMap::new(),
                 access_mode: AccessMode::Supervised,
-            }],
+                billing_mode: t0_core::BillingMode::Auto,
+                daily_token_budget: None,
+            }]),
             shells: Vec::new(),
             projects: Vec::new(),
         };

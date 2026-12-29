@@ -108,6 +108,10 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             "/orch/spawn",
             post(api_orch_spawn).layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route(
+            "/orch/review-loop",
+            post(api_orch_review_loop).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/bots", get(api_get_bots))
         .route("/bots/{name}/run", post(api_trigger_bot))
         .route("/hosts", get(api_list_hosts))
@@ -205,25 +209,48 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
+fn validate_orch_identifier(id: &str) -> anyhow::Result<()> {
+    t0_orch::validate_safe_identifier(id)?;
+    if id.bytes().all(|b| b.is_ascii_digit()) {
+        anyhow::bail!("identifier '{id}' must not be numeric-only");
+    }
+    Ok(())
+}
+
 fn map_bridge_error(err: anyhow::Error) -> Response {
     let msg = err.to_string();
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("unsupported") || lower.contains("not supported") {
-        json_error(StatusCode::NOT_IMPLEMENTED, msg)
-    } else if lower.contains("invalid ")
-        || lower.contains("must not be empty")
-        || lower.contains("not one of the declared options")
+    let chain_lower = format!("{err:#}").to_ascii_lowercase();
+    let msg_lower = msg.to_ascii_lowercase();
+    if chain_lower.contains("quota paused")
+        || chain_lower.contains("budget paused")
+        || chain_lower.contains("guardrail pause")
+        || chain_lower.contains("too many requests")
     {
-        json_error(StatusCode::BAD_REQUEST, msg)
-    } else if lower.contains("already resolved")
-        || lower.contains("conflicting")
-        || lower.contains("could not be leased")
+        json_error(StatusCode::TOO_MANY_REQUESTS, msg)
+    } else if chain_lower.contains("already resolved")
+        || chain_lower.contains("conflicting")
+        || chain_lower.contains("could not be leased")
+        || chain_lower.contains("unique constraint")
+        || chain_lower.contains("already exists")
     {
         json_error(StatusCode::CONFLICT, msg)
-    } else if lower.contains("unknown") || lower.contains("not found") {
+    } else if chain_lower.contains("invalid ")
+        || chain_lower.contains("identifier ")
+        || chain_lower.contains("must not be empty")
+        || chain_lower.contains("not one of the declared options")
+    {
+        json_error(StatusCode::BAD_REQUEST, msg)
+    } else if chain_lower.contains("unknown") || chain_lower.contains("not found") {
         json_error(StatusCode::NOT_FOUND, msg)
+    } else if chain_lower.starts_with("unsupported:")
+        || chain_lower.contains(": unsupported:")
+        || msg_lower.starts_with("unsupported")
+        || chain_lower.contains("not supported")
+        || chain_lower.contains("does not support")
+    {
+        json_error(StatusCode::NOT_IMPLEMENTED, msg)
     } else {
-        eprintln!("t0-server bridge error: {msg}");
+        eprintln!("t0-server bridge error: {err:#}");
         json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
     }
 }
@@ -668,6 +695,63 @@ async fn api_orch_spawn(
     .await;
     match result {
         Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrchReviewLoopBody {
+    run_id: String,
+    name: String,
+    spec: String,
+    #[serde(default)]
+    rounds: Option<u32>,
+}
+
+async fn api_orch_review_loop(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<OrchReviewLoopBody>,
+) -> Response {
+    if let Err(err) = validate_orch_identifier(&body.run_id) {
+        return json_error(StatusCode::BAD_REQUEST, format!("invalid run_id: {err}"));
+    }
+    if let Err(err) = validate_orch_identifier(&body.name) {
+        return json_error(StatusCode::BAD_REQUEST, format!("invalid name: {err}"));
+    }
+    if body.name.len() > 55 {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "invalid name: length {} exceeds maximum 55 characters",
+                body.name.len()
+            ),
+        );
+    }
+    let spec = body.spec.trim().to_string();
+    if spec.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "spec must not be empty");
+    }
+    let rounds = body.rounds.unwrap_or(1);
+    if !(1..=3).contains(&rounds) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid rounds {rounds}: must be between 1 and 3"),
+        );
+    }
+    let bridge = state.bridge.clone();
+    let run_id = body.run_id;
+    let name = body.name;
+    match tokio::task::spawn_blocking(move || {
+        bridge.create_review_loop(&run_id, &name, &spec, rounds)
+    })
+    .await
+    {
+        Ok(Ok(val)) => {
+            let _ = state.events_tx.send(json!({ "type": "orch" }));
+            (StatusCode::CREATED, Json(val)).into_response()
+        }
         Ok(Err(err)) => map_bridge_error(err),
         Err(err) => map_bridge_error(anyhow::anyhow!("blocking task failed: {err}")),
     }
@@ -1196,6 +1280,9 @@ mod tests {
             repo: Option<&str>,
             worktree: bool,
         ) -> Result<Value> {
+            if profile == "paused-profile" {
+                anyhow::bail!("guardrail pause: daily token budget exhausted (1000/1000)");
+            }
             Ok(json!({
                 "dispatch_id": format!("d-{task_id}"),
                 "task_id": task_id,
@@ -1203,6 +1290,27 @@ mod tests {
                 "repo": repo,
                 "worktree": worktree,
                 "pane_id": "3"
+            }))
+        }
+
+        fn create_review_loop(
+            &self,
+            run_id: &str,
+            name: &str,
+            spec: &str,
+            rounds: u32,
+        ) -> Result<Value> {
+            if name == "dup" {
+                return Err(anyhow::anyhow!("UNIQUE constraint failed: tasks.id")
+                    .context("creating task 'dup-build' in run 'run-1'"));
+            }
+            Ok(json!({
+                "run_id": run_id,
+                "name": name,
+                "spec": spec,
+                "rounds": rounds,
+                "created": 1 + (rounds as usize) * 2,
+                "tasks": []
             }))
         }
 
@@ -1814,5 +1922,178 @@ mod tests {
             recorded[1],
             ("1".to_string(), Some("use read-only first".to_string()))
         );
+    }
+
+    #[tokio::test]
+    async fn test_orch_review_loop_validation_created_and_429_mapping() {
+        let (state, _) = test_state();
+        let mut rx = state.events_tx.subscribe();
+        let app = build_router(state.clone());
+        let auth = format!("Bearer {}", state.auth_token);
+
+        // 1. Overlong name (> 55 chars) -> 400
+        let overlong_name = "a".repeat(56);
+        let req_long = Request::builder()
+            .method(Method::POST)
+            .uri("/api/orch/review-loop")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"run_id":"run-1","name":"{overlong_name}","spec":"Check"}}"#
+            )))
+            .unwrap();
+        let res = app.clone().oneshot(req_long).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Empty spec -> 400
+        let req_empty_spec = Request::builder()
+            .method(Method::POST)
+            .uri("/api/orch/review-loop")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"run_id":"run-1","name":"auth","spec":"   "}"#,
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(req_empty_spec).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Out-of-range rounds (0 and 4) -> 400
+        for bad_rounds in [0, 4] {
+            let req_bad_rounds = Request::builder()
+                .method(Method::POST)
+                .uri("/api/orch/review-loop")
+                .header(header::AUTHORIZATION, &auth)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"run_id":"run-1","name":"auth","spec":"Do review","rounds":{bad_rounds}}}"#
+                )))
+                .unwrap();
+            let res = app.clone().oneshot(req_bad_rounds).await.unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // 4. Unknown field rejected by deny_unknown_fields
+        let req_unknown = Request::builder()
+            .method(Method::POST)
+            .uri("/api/orch/review-loop")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"run_id":"run-1","name":"auth","spec":"Do review","extra":1}"#,
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(req_unknown).await.unwrap();
+        assert!(res.status().is_client_error());
+
+        // 5. Valid request -> 201 Created, defaults rounds=1, broadcasts orch ONCE
+        let req_ok = Request::builder()
+            .method(Method::POST)
+            .uri("/api/orch/review-loop")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"run_id":"run-1","name":"auth","spec":"Review auth"}"#,
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(req_ok).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created_json: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(created_json["rounds"], 1);
+        assert_eq!(created_json["created"], 3);
+        assert_eq!(rx.try_recv().unwrap()["type"], "orch");
+        assert!(rx.try_recv().is_err());
+
+        // 6. Wrapped SQLite UNIQUE constraint error -> 409 Conflict
+        let req_dup = Request::builder()
+            .method(Method::POST)
+            .uri("/api/orch/review-loop")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"run_id":"run-1","name":"dup","spec":"Review dup"}"#,
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(req_dup).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+
+        // 7. Guardrail pause on spawn -> 429 Too Many Requests
+        let req_429 = Request::builder()
+            .method(Method::POST)
+            .uri("/api/orch/spawn")
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"task_id":"t-1","profile":"paused-profile","worktree":false}"#,
+            ))
+            .unwrap();
+        let res = app.oneshot(req_429).await.unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // 8. Direct map_bridge_error checks for 429, 409, 404, 400, and 501 phrases
+        for phrase in [
+            "quota paused: 5h at 96%",
+            "budget paused: daily limit hit",
+            "guardrail pause: exhausted",
+            "too many requests from upstream",
+        ] {
+            assert_eq!(
+                map_bridge_error(anyhow::anyhow!(phrase)).status(),
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+        assert_eq!(
+            map_bridge_error(anyhow::anyhow!("task already exists")).status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            map_bridge_error(
+                anyhow::anyhow!("UNIQUE constraint failed: tasks.id")
+                    .context("creating task 'unsupported-build' in run 'run-1'")
+            )
+            .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            map_bridge_error(anyhow::anyhow!("run 'unsupported' not found")).status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            map_bridge_error(anyhow::anyhow!("unsupported: orchestration diff not wired")).status(),
+            StatusCode::NOT_IMPLEMENTED
+        );
+    }
+
+    #[tokio::test]
+    async fn test_orch_review_loop_rejects_colon_percent_and_numeric_only_ids() {
+        let (state, _) = test_state();
+        let app = build_router(state.clone());
+        let auth = format!("Bearer {}", state.auth_token);
+
+        for (run_id, name) in [
+            ("run:1", "auth"),
+            ("run-1", "feat:1"),
+            ("%42", "auth"),
+            ("run-1", "%42"),
+            ("12345", "auth"),
+            ("run-1", "98765"),
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/orch/review-loop")
+                .header(header::AUTHORIZATION, &auth)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"run_id":"{run_id}","name":"{name}","spec":"Review"}}"#
+                )))
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for run_id='{run_id}' name='{name}'"
+            );
+        }
     }
 }

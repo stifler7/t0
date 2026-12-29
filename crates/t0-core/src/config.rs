@@ -101,6 +101,39 @@ impl FromStr for AccessMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BillingMode {
+    #[default]
+    Auto,
+    Subscription,
+    ApiKey,
+}
+
+impl BillingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Subscription => "subscription",
+            Self::ApiKey => "api_key",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Subscription => "Subscription",
+            Self::ApiKey => "API Key",
+        }
+    }
+}
+
+impl fmt::Display for BillingMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum LaunchMode {
     #[default]
@@ -137,6 +170,8 @@ pub struct GeneralConfig {
     pub default_access_mode: AccessMode,
     #[serde(default = "default_db_path")]
     pub db_path: String,
+    #[serde(default = "default_true")]
+    pub enforce_quota_guardrails: bool,
 }
 
 fn default_terminal() -> String {
@@ -147,6 +182,10 @@ fn default_db_path() -> String {
     "~/.t0/t0.db".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
@@ -154,6 +193,7 @@ impl Default for GeneralConfig {
             default_mode: LaunchMode::Work,
             default_access_mode: AccessMode::default(),
             db_path: default_db_path(),
+            enforce_quota_guardrails: true,
         }
     }
 }
@@ -268,6 +308,10 @@ pub struct ProfileConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub access_mode: AccessMode,
+    #[serde(default)]
+    pub billing_mode: BillingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_token_budget: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,14 +376,9 @@ impl T0Config {
     pub fn discover() -> Self {
         let home = home_dir();
         let mut profiles = Vec::new();
-        // Single-char keys avoiding TUI navigation/layout/action keys and shell keys 7/8/9.
-        let key_pool: &[char] = &['1', '2', '3', '4', '5', '6', 'w', 'z', '0'];
+        // Single-char keys avoiding TUI navigation/layout/action keys (including 'z' for Zoom) and shell keys 7/8/9.
         let mut key_idx: usize = 0;
-        let mut next_key = || -> String {
-            let k = key_pool.get(key_idx).copied().unwrap_or('z');
-            key_idx += 1;
-            k.to_string()
-        };
+        let mut next_key = || next_profile_key(&mut key_idx);
 
         #[cfg(windows)]
         let win_shell: &'static str = if command_exists("pwsh") {
@@ -398,6 +437,8 @@ impl T0Config {
                 home: Some(tilde_home),
                 env,
                 access_mode: AccessMode::default(),
+                billing_mode: BillingMode::Auto,
+                daily_token_budget: None,
             });
         }
 
@@ -434,6 +475,8 @@ impl T0Config {
                 home: Some(tilde_home),
                 env,
                 access_mode: AccessMode::default(),
+                billing_mode: BillingMode::Auto,
+                daily_token_budget: None,
             });
         }
 
@@ -449,6 +492,8 @@ impl T0Config {
                 home: Some("~/.gemini/antigravity-cli".into()),
                 env: BTreeMap::new(),
                 access_mode: AccessMode::default(),
+                billing_mode: BillingMode::Auto,
+                daily_token_budget: None,
             });
         }
 
@@ -526,6 +571,17 @@ impl T0Config {
             projects: Vec::new(),
         }
     }
+}
+
+const DISCOVER_KEY_POOL: &[char] = &['1', '2', '3', '4', '5', '6', 'w', '0'];
+
+fn next_profile_key(key_idx: &mut usize) -> String {
+    let key = DISCOVER_KEY_POOL
+        .get(*key_idx)
+        .map(|c| c.to_string())
+        .unwrap_or_default();
+    *key_idx = key_idx.saturating_add(1);
+    key
 }
 
 fn collect_extra_profile_dirs(home: &Path, dot_prefix: &str) -> Vec<String> {
@@ -776,7 +832,7 @@ terminal = "auto"
     #[test]
     fn discover_key_pool_avoids_cockpit_action_and_navigation_keys() {
         let cfg = T0Config::discover();
-        let forbidden = ["b", "f", "h", "i", "m", "n", "v", "y"];
+        let forbidden = ["b", "f", "h", "i", "m", "n", "v", "y", "z"];
         for p in &cfg.profiles {
             let lower = p.key.to_ascii_lowercase();
             assert!(
@@ -786,5 +842,64 @@ terminal = "auto"
                 p.key
             );
         }
+    }
+
+    #[test]
+    fn billing_mode_and_guardrail_defaults_on_legacy_toml() {
+        let legacy_toml = r#"
+[general]
+terminal = "auto"
+
+[[profiles]]
+key = "1"
+group = "CLAUDE"
+name = "claude"
+provider = "claude"
+shell_command = "claude"
+spawn_args = ["claude"]
+"#;
+        let cfg: T0Config = toml::from_str(legacy_toml).expect("legacy TOML must parse");
+        assert!(cfg.general.enforce_quota_guardrails);
+        assert_eq!(cfg.profiles[0].billing_mode, BillingMode::Auto);
+        assert_eq!(cfg.profiles[0].daily_token_budget, None);
+
+        assert_eq!(BillingMode::Auto.as_str(), "auto");
+        assert_eq!(BillingMode::Auto.label(), "Auto");
+        assert_eq!(BillingMode::Subscription.as_str(), "subscription");
+        assert_eq!(BillingMode::Subscription.label(), "Subscription");
+        assert_eq!(BillingMode::ApiKey.as_str(), "api_key");
+        assert_eq!(BillingMode::ApiKey.label(), "API Key");
+        assert_eq!(BillingMode::ApiKey.to_string(), "api_key");
+
+        let explicit_toml = r#"
+[general]
+enforce_quota_guardrails = false
+
+[[profiles]]
+key = "2"
+group = "CODEX"
+name = "codex"
+provider = "codex"
+shell_command = "codex"
+spawn_args = ["codex"]
+billing_mode = "api_key"
+daily_token_budget = 250000
+"#;
+        let explicit: T0Config = toml::from_str(explicit_toml).expect("explicit TOML must parse");
+        assert!(!explicit.general.enforce_quota_guardrails);
+        assert_eq!(explicit.profiles[0].billing_mode, BillingMode::ApiKey);
+        assert_eq!(explicit.profiles[0].daily_token_budget, Some(250_000));
+    }
+
+    #[test]
+    fn discover_overflow_profiles_do_not_reuse_z() {
+        let mut idx = 0usize;
+        let mut keys = Vec::new();
+        for _ in 0..14 {
+            keys.push(next_profile_key(&mut idx));
+        }
+        assert_eq!(&keys[..8], &["1", "2", "3", "4", "5", "6", "w", "0"]);
+        assert!(keys[8..].iter().all(|k| k.is_empty()));
+        assert!(!keys.iter().any(|k| k.eq_ignore_ascii_case("z")));
     }
 }
